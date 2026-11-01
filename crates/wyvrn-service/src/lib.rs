@@ -43,6 +43,9 @@ pub mod mediator;
 pub mod named;
 pub mod profile;
 pub mod timestamps;
+/// For tests: services over HTTPS at `.localhost` names, with a development CA.
+#[cfg(feature = "test-tls")]
+pub mod test_tls;
 pub mod voice;
 
 pub use voice::Voice;

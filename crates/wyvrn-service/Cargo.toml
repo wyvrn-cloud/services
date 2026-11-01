@@ -34,5 +34,17 @@ tracing-subscriber = { workspace = true }
 aes-gcm = "0.10"
 hkdf = "0.12"
 
+# For tests: a development CA, and services served over HTTPS at names under
+# `.localhost` (test_tls.rs). Nothing a service is built with.
+rcgen = { version = "0.14", optional = true, default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["aws_lc_rs", "tls12"] }
+hyper-util = { version = "0.1", optional = true, features = ["server-auto", "tokio", "service"] }
+# did:webvh at .localhost names, which are private hosts.
+didcomm-resolver-webvh = { workspace = true, optional = true }
+
 [dev-dependencies]
 didcomm-resolver-peer = { workspace = true }
+
+[features]
+test-tls = ["dep:rcgen", "dep:rustls", "dep:tokio-rustls", "dep:hyper-util", "dep:didcomm-resolver-webvh"]
