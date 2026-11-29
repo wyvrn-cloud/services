@@ -33,13 +33,50 @@ impl Stores {
     /// the only one its process runs: `COMMUNITY_DATABASE_URL` (or `DATABASE_URL`),
     /// `COMMUNITY_STICKERS_DATABASE_URL` and `COMMUNITY_FILES_DATABASE_URL`, each
     /// else its file.
+    ///
+    /// Packs or files' records named to the community's own database (a bare
+    /// `DATABASE_URL`, or the same URL given twice) are kept there under tables of
+    /// their own, `s_<table>` and `f_<table>`, as a community host keeps a
+    /// community's three stores in one database: their tables share names with
+    /// the community's. The community's own tables keep their names.
     pub fn from_env(config: &Config) -> anyhow::Result<Self> {
-        Ok(Self {
-            community: Location::from_env("COMMUNITY", &config.store.path)?,
-            stickers: config.stickers.as_ref().map(|stickers| Location::from_env("COMMUNITY_STICKERS", &stickers.path)).transpose()?,
-            files: config.files.as_ref().map(|files| Location::from_env("COMMUNITY_FILES", &files.dir.join("files.sqlite"))).transpose()?,
-        })
+        let community = Location::from_env("COMMUNITY", &config.store.path)?;
+        let stickers = config.stickers.as_ref().map(|stickers| Location::from_env("COMMUNITY_STICKERS", &stickers.path)).transpose()?;
+        let files = config.files.as_ref().map(|files| Location::from_env("COMMUNITY_FILES", &files.dir.join("files.sqlite"))).transpose()?;
+        Ok(Self::beside(community, stickers, files))
     }
+
+    /// `community`, `stickers` and `files`, with whichever of the last two is the
+    /// community's own MySQL database put under its prefix there (`from_env`).
+    pub fn beside(community: Location, stickers: Option<Location>, files: Option<Location>) -> Self {
+        let apart = |location: Location, prefix: &str| match (&community, &location) {
+            (Location::MySql(own), Location::MySql(other)) if own == other => in_database(own, prefix).unwrap_or(location),
+            _ => location,
+        };
+        let stickers = stickers.map(|location| apart(location, STICKERS_PREFIX));
+        let files = files.map(|location| apart(location, FILES_PREFIX));
+        Self { community, stickers, files }
+    }
+}
+
+/// The prefixes a community's packs' and files' tables have in its own database,
+/// the same as a community host gives them (community-host's `tenants.rs`).
+pub const STICKERS_PREFIX: &str = "s_";
+pub const FILES_PREFIX: &str = "f_";
+
+/// The tables under `prefix` in the database `url` names
+/// (`mysql://user:password@host:port/database[?options]`), on the same server.
+fn in_database(url: &str, prefix: &str) -> Option<Location> {
+    let (path, options) = url.split_once('?').map_or((url, None), |(path, options)| (path, Some(options)));
+    let (server, database) = path.rsplit_once('/')?;
+    if server.ends_with('/') || database.is_empty() {
+        return None;
+    }
+    let server = match options {
+        Some(options) => format!("{server}?{options}"),
+        None => server.to_string(),
+    };
+    Some(Location::Shared { server, database: database.to_string(), prefix: prefix.to_string() })
 }
 
 /// The files members attach, if the community keeps them: what the bucket

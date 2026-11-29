@@ -123,13 +123,12 @@ fn a_folder_without_its_keys_is_refused_before_anything_is_written() {
     assert!(!root.join("data/community.sqlite").exists());
 }
 
-/// Into MySQL (or MariaDB): one database per store, as the server needs
-/// (COMMUNITY_DATABASE_URL, COMMUNITY_STICKERS_DATABASE_URL,
-/// COMMUNITY_FILES_DATABASE_URL). All three in one is refused, and that refusal,
-/// coming after the community's tables were copied, leaves nothing: above all no
-/// keys, which the server would start from as an empty community.
+/// Into MySQL (or MariaDB): one database for all three stores, as a bare
+/// `DATABASE_URL` gives (the packs' and files' tables under `s_` and `f_`, as a
+/// community host keeps them), or one each. A second import into either is
+/// refused, and leaves it as it was.
 #[test]
-fn an_export_comes_into_mysql_a_database_for_each_store() {
+fn an_export_comes_into_mysql_in_one_database_or_one_each() {
     let Some(server) = std::env::var("WYVRN_TEST_DATABASE_URL").ok().filter(|url| !url.is_empty()) else { return };
     let server = server.replacen("mariadb://", "mysql://", 1);
     let made = |what: &str| {
@@ -139,35 +138,33 @@ fn an_export_comes_into_mysql_a_database_for_each_store() {
         admin.query_drop(format!("CREATE DATABASE {database}")).unwrap();
         Location::MySql(format!("{}/{database}", server.trim_end_matches('/')))
     };
-
-    let from = folder("mysql");
-    let keys = exported(&from.join("data"));
-    let root = folder("mysql-to");
-    let config = config(&root);
-    std::fs::create_dir_all(root.join("data/files")).unwrap();
-
     let one = made("one");
-    let all_in_one = Stores { community: one.clone(), stickers: Some(one.clone()), files: Some(one.clone()) };
-    let refused = wyvrn_community::import::from_folder(&config, &all_in_one, &from.join("data")).unwrap_err();
-    assert!(format!("{refused:#}").contains("database of its own"), "{refused:#}");
-    assert!(members(&one).is_empty());
-    assert!(wyvrn_service::identity::load(&one, &root.join("data/none.json"), "community").unwrap().is_none());
-    assert!(from.join("data/community.sqlite").exists(), "nothing set aside");
+    let in_one = Stores::beside(one.clone(), Some(one.clone()), Some(one.clone()));
+    assert!(matches!(&in_one.stickers, Some(Location::Shared { prefix, .. }) if prefix == "s_"), "{:?}", in_one.stickers);
+    assert!(matches!(&in_one.files, Some(Location::Shared { prefix, .. }) if prefix == "f_"), "{:?}", in_one.files);
+    let each = Stores::beside(made("community"), Some(made("stickers")), Some(made("files")));
+    assert!(matches!(&each.stickers, Some(Location::MySql(_))));
 
-    let (community, stickers, files) = (made("community"), made("stickers"), made("files"));
-    let to = Stores { community: community.clone(), stickers: Some(stickers.clone()), files: Some(files.clone()) };
-    let imported = wyvrn_community::import::from_folder(&config, &to, &from.join("data")).unwrap();
-    assert!(imported.copied.iter().any(|(table, rows)| table == "members" && *rows == 2), "{:?}", imported.copied);
-    assert_eq!(members(&community), ["did:peer:2.ana", "did:peer:2.ben"]);
-    // The server's own way of finding its keys: in the database, no file needed.
-    let held = wyvrn_service::identity::load_or_generate(&community, &root.join("data/no-such-identity.json"), "community").unwrap();
-    assert_eq!(held.to_json().unwrap(), keys.to_json().unwrap());
-    wyvrn_stickers::store::Store::open(&stickers).unwrap();
-    wyvrn_files::store::Store::open(&files, &root.join("data/files")).unwrap();
+    for to in [in_one, each] {
+        let from = folder("mysql");
+        let keys = exported(&from.join("data"));
+        let root = folder("mysql-to");
+        let config = config(&root);
+        std::fs::create_dir_all(root.join("data/files")).unwrap();
+        let imported = wyvrn_community::import::from_folder(&config, &to, &from.join("data")).unwrap();
+        assert!(imported.copied.iter().any(|(table, rows)| table == "members" && *rows == 2), "{:?}", imported.copied);
+        assert_eq!(members(&to.community), ["did:peer:2.ana", "did:peer:2.ben"]);
+        // The server's own way of finding its keys: in the database, no file needed.
+        let held = wyvrn_service::identity::load_or_generate(&to.community, &root.join("data/no-such-identity.json"), "community").unwrap();
+        assert_eq!(held.to_json().unwrap(), keys.to_json().unwrap());
+        // Each store opens where the server will open it.
+        wyvrn_community::store::Store::open(&to.community).unwrap();
+        wyvrn_stickers::store::Store::open(to.stickers.as_ref().unwrap()).unwrap();
+        wyvrn_files::store::Store::open(to.files.as_ref().unwrap(), &root.join("data/files")).unwrap();
 
-    // A second import into it is refused, and leaves it as it was.
-    let again = folder("mysql-again");
-    exported(&again.join("data"));
-    assert!(wyvrn_community::import::from_folder(&config, &to, &again.join("data")).is_err());
-    assert_eq!(members(&community), ["did:peer:2.ana", "did:peer:2.ben"]);
+        let again = folder("mysql-again");
+        exported(&again.join("data"));
+        assert!(wyvrn_community::import::from_folder(&config, &to, &again.join("data")).is_err());
+        assert_eq!(members(&to.community), ["did:peer:2.ana", "did:peer:2.ben"]);
+    }
 }

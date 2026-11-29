@@ -70,7 +70,7 @@ impl Default for WebConfig {
 /// Files members attach (community/1.0's "Files, stickers…"): where they are kept,
 /// and how much. Their records are in `dir/files.sqlite`, unless the environment
 /// names a database for them (`COMMUNITY_FILES_DATABASE_URL`; with only
-/// `DATABASE_URL` set they share the community's).
+/// `DATABASE_URL` set they share the community's, under `f_`: serve.rs's `Stores`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct FilesConfig {

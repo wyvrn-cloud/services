@@ -334,7 +334,7 @@ impl Host {
     fn export_readme(&self, name: &str) -> anyhow::Result<String> {
         let address = self.address(name)?.map(|address| address.did_web);
         let mut text = format!(
-            "This is the community {name}, as it was kept at {host}c/{name}/: its keys (data/identity.json, which are the community: keep them safe), everything it keeps, and a configuration.\n\nTo run it at your own domain:\n\n1. Put this folder on your server, and have HTTPS in front of it.\n2. In config/default.toml, set public_url to where it is reached.\n3. Run wyvrn-community in this folder (or its Docker image, with this folder as /app). Its keys and secrets are here unsealed: to keep them sealed (WYVRN_SEAL_KEY), start it the first time with WYVRN_SEAL_ADOPT_PLAIN=true as well.\n",
+            "This is the community {name}, as it was kept at {host}c/{name}/: its keys (data/identity.json, which are the community: keep them safe), everything it keeps, and a configuration.\n\nTo run it at your own domain:\n\n1. Put this folder on your server, and have HTTPS in front of it.\n2. In config/default.toml, set public_url to where it is reached.\n3. Run wyvrn-community in this folder (or its Docker image, with this folder as /app). Its keys and secrets are here unsealed: to keep them sealed (WYVRN_SEAL_KEY), start it the first time with WYVRN_SEAL_ADOPT_PLAIN=true as well.\n   To keep it in MySQL or MariaDB rather than these SQLite files, set DATABASE_URL and, before it is ever started with it, run `wyvrn-community import data` once: started on an empty database first, it would come up as an empty community at its address.\n",
             host = self.config.server.public_url
         );
         if let Some(address) = address {
