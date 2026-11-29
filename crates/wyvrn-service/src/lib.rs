@@ -79,6 +79,15 @@ pub trait Service: Send + Sync + 'static {
     /// Acts on one message, however it got here (posted to the endpoint, or
     /// collected from a mediator), and returns what to answer it with, if anything.
     fn answer(&self, incoming: &Incoming<'_>) -> impl Future<Output = anyhow::Result<Option<Value>>> + Send;
+
+    /// [`answer`](Self::answer) for a message posted to the endpoint, whose answer
+    /// goes on the connection: the bytes of its attachments may be kept beside it
+    /// (by attachment id), and then go raw on the CBOR profile, base64 only where
+    /// the asker reads JSON. A service sending a lot of bytes overrides it; the
+    /// rest answer as `answer` does.
+    fn answer_with_binaries(&self, incoming: &Incoming<'_>) -> impl Future<Output = anyhow::Result<Option<(Value, didcomm_agent::Binaries)>>> + Send {
+        async move { Ok(self.answer(incoming).await?.map(|answer| (answer, didcomm_agent::Binaries::new()))) }
+    }
 }
 
 /// Now, in seconds since the epoch: what DIDComm's `created_time` counts in.

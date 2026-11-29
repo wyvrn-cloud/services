@@ -18,8 +18,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use base64::Engine;
-use didcomm_agent::{Agent, AgentError, Identity};
+use didcomm_agent::{Agent, AgentError, Binaries, Identity};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -246,7 +245,7 @@ pub async fn move_in(config: &Config, to: &Stores, code: Option<&str>, options: 
         // answers are taken in that order, so a file is still written from its
         // start and what is held is still where a run picks up.
         let files_dir = config.files.as_ref().map(|files| files.dir.clone());
-        let mut asked: Vec<(Value, fn(&Value) -> anyhow::Result<()>)> = Vec::new();
+        let mut asked: Vec<(Value, fn(&Value, &Binaries) -> anyhow::Result<()>)> = Vec::new();
         // An empty table's one piece is known from the manifest (no rows): not
         // asked for, but kept as taken, a store's all at once.
         for (name, db) in &stores {
@@ -288,7 +287,7 @@ pub async fn move_in(config: &Config, to: &Stores, code: Option<&str>, options: 
             }))
             .buffered(window)
         };
-        let mut next = async || -> anyhow::Result<Value> { answers.next().await.ok_or_else(|| anyhow::anyhow!("an answer went missing"))?? };
+        let mut next = async || -> anyhow::Result<(Value, Binaries)> { answers.next().await.ok_or_else(|| anyhow::anyhow!("an answer went missing"))?? };
 
         for (table, held) in manifest.tables.iter().zip(&tables_held) {
             let db = stores.get(table.store.as_str()).ok_or_else(|| anyhow::anyhow!("this server keeps no {} store", table.store))?;
@@ -296,7 +295,7 @@ pub async fn move_in(config: &Config, to: &Stores, code: Option<&str>, options: 
                 if options.stop_after.is_some_and(|most| taken >= most) {
                     return Ok(Outcome::Stopped { pieces: taken });
                 }
-                let answer = next().await?;
+                let (answer, _) = next().await?;
                 anyhow::ensure!(answer["body"]["table"] == table.name.as_str() && answer["body"]["piece"] == number, "the old server sent another piece than {}'s {number}", table.name);
                 keep_rows(db, &table.name, number, &answer["body"])?;
                 taken += 1;
@@ -320,9 +319,9 @@ pub async fn move_in(config: &Config, to: &Stores, code: Option<&str>, options: 
                 if options.stop_after.is_some_and(|most| taken >= most) {
                     return Ok(Outcome::Stopped { pieces: taken });
                 }
-                let answer = next().await?;
+                let (answer, mut binaries) = next().await?;
                 anyhow::ensure!(answer["body"]["file"] == file.path.as_str() && answer["body"]["offset"].as_u64() == Some(offset), "the old server sent another piece of {}", file.path);
-                let bytes = attachment_bytes(&answer)?;
+                let bytes = attachment_bytes(&answer, &mut binaries)?;
                 anyhow::ensure!(!bytes.is_empty() && (bytes.len() as u64 == manifest.piece_bytes || offset + bytes.len() as u64 == file.size), "the old server sent a piece of {} of the wrong size", file.path);
                 writing.write_all(&bytes)?;
                 writing.sync_data()?;
@@ -477,23 +476,27 @@ fn held_pieces(db: &Db, table: &str) -> anyhow::Result<HashMap<u64, [u8; 32]>> {
 }
 
 /// A table's piece checked as it came: its rows hash as it says.
-fn check_rows(answer: &Value) -> anyhow::Result<()> {
+fn check_rows(answer: &Value, _: &Binaries) -> anyhow::Result<()> {
     let rows = answer["body"]["rows"].as_array().ok_or_else(|| anyhow::anyhow!("a piece without rows"))?;
     anyhow::ensure!(hex(&piece_hash(rows)) == answer["body"]["sha256"].as_str().unwrap_or_default(), "a piece came in changed (its hash doesn't match)");
     Ok(())
 }
 
 /// A file's piece checked as it came.
-fn check_bytes(answer: &Value) -> anyhow::Result<()> {
-    let bytes = attachment_bytes(answer)?;
+fn check_bytes(answer: &Value, binaries: &Binaries) -> anyhow::Result<()> {
+    let bytes = binaries.attachment_bytes(piece_attachment(answer)?).ok_or_else(|| anyhow::anyhow!("a piece without its bytes"))?;
     anyhow::ensure!(answer["body"]["length"].as_u64() == Some(bytes.len() as u64), "a piece came in cut short");
     anyhow::ensure!(hex(&Sha256::digest(&bytes)) == answer["body"]["sha256"].as_str().unwrap_or_default(), "a piece came in changed (its hash doesn't match)");
     Ok(())
 }
 
-fn attachment_bytes(answer: &Value) -> anyhow::Result<Vec<u8>> {
-    let data = answer["attachments"].as_array().and_then(|attachments| attachments.iter().find(|a| a["id"] == "piece")).and_then(|a| a["data"]["base64"].as_str()).ok_or_else(|| anyhow::anyhow!("a piece without its bytes"))?;
-    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(data.trim_end_matches('='))?)
+fn piece_attachment(answer: &Value) -> anyhow::Result<&Value> {
+    answer["attachments"].as_array().and_then(|attachments| attachments.iter().find(|a| a["id"] == "piece")).ok_or_else(|| anyhow::anyhow!("a piece without its bytes"))
+}
+
+/// A piece's bytes: moved out of `binaries` (CBOR), or from its `data.base64`.
+fn attachment_bytes(answer: &Value, binaries: &mut Binaries) -> anyhow::Result<Vec<u8>> {
+    binaries.take_attachment_bytes(piece_attachment(answer)?).ok_or_else(|| anyhow::anyhow!("a piece without its bytes"))
 }
 
 /// A table's piece kept, and noted as held, in one transaction.
@@ -553,21 +556,23 @@ struct Asking {
 
 impl Asking {
     async fn ask(&self, kind: &str, body: Value) -> anyhow::Result<Value> {
-        self.ask_checked(kind, body, |_| Ok(())).await
+        Ok(self.ask_checked(kind, body, |_, _| Ok(())).await?.0)
     }
 
     /// `kind` asked with `body`, and the answer once `check` takes it. A refusal
     /// is the end of it, but being told to wait; anything else (a dropped
     /// connection, a timeout, a piece that came in changed) is tried again, waiting
     /// longer each time, for up to `patience`.
-    async fn ask_checked(&self, kind: &str, body: Value, check: impl Fn(&Value) -> anyhow::Result<()>) -> anyhow::Result<Value> {
+    /// The answer comes with the bytes of its attachments beside it, where the
+    /// old server sent them so (raw on the CBOR profile, no base64 anywhere).
+    async fn ask_checked(&self, kind: &str, body: Value, check: impl Fn(&Value, &Binaries) -> anyhow::Result<()>) -> anyhow::Result<(Value, Binaries)> {
         let started = Instant::now();
         let mut wait = Duration::from_millis(500);
         loop {
             let message = json!({ "type": format!("{PIURI}/{kind}"), "id": uuid::Uuid::new_v4().to_string(), "body": body });
-            let failed = match self.agent.request(&self.to, &message).await {
-                Ok(answer) => match check(&answer.message) {
-                    Ok(()) => return Ok(answer.message),
+            let failed = match self.agent.request_keeping_binaries(&self.to, &message).await {
+                Ok((answer, binaries)) => match check(&answer.message, &binaries) {
+                    Ok(()) => return Ok((answer.message, binaries)),
                     Err(error) => error,
                 },
                 Err(AgentError::Problem { code, comment, .. }) if code != "e.p.req.busy" && code != "e.p.req.not-ready" => {
