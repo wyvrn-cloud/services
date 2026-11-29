@@ -63,8 +63,9 @@ pub struct AppState {
     /// Members' live connections, by number: where to put what is sent them there.
     pub live: Mutex<HashMap<u64, (String, mpsc::Sender<Value>)>>,
     /// The live connections that are watching (community/1.0's `watch`): sent every
-    /// post and change, which then don't go through their mediator.
-    pub watching: Mutex<HashSet<u64>>,
+    /// post and change, which then don't go through their mediator. Kept by DID, so
+    /// a delivery to every member looks up each one's, not every watcher's.
+    pub watching: Mutex<Watching>,
     pub next_live: AtomicU64,
     /// Live pages and connections open now, by address and by member (WYV-51).
     pub live_open: crate::web::posting::LiveCounts,
@@ -103,7 +104,7 @@ impl AppState {
             deliver_first: Mutex::new(Vec::new()),
             rooms: Rooms::default(),
             live: Mutex::new(HashMap::new()),
-            watching: Mutex::new(HashSet::new()),
+            watching: Mutex::new(Watching::default()),
             next_live: AtomicU64::new(1),
             live_open: Default::default(),
             assistant: None,
@@ -136,28 +137,28 @@ impl AppState {
         self.live.lock().unwrap_or_else(|p| p.into_inner()).get(&id).map(|(_, out)| out.clone())
     }
 
-    /// Whether `did` is watching over a live connection.
-    fn is_watching(&self, did: &str) -> bool {
+    /// The watching connections of `did`'s that are live (by its own lookup, not a
+    /// walk over everyone watching).
+    fn watching_of(&self, did: &str) -> Vec<u64> {
         let live = self.live.lock().unwrap_or_else(|p| p.into_inner());
         let watching = self.watching.lock().unwrap_or_else(|p| p.into_inner());
-        watching.iter().any(|id| live.get(id).is_some_and(|(holder, _)| holder == did))
+        watching.of(did).filter(|id| live.get(id).is_some_and(|(holder, _)| holder == did)).collect()
+    }
+
+    /// Whether `did` is watching over a live connection.
+    pub fn is_watching(&self, did: &str) -> bool {
+        !self.watching_of(did).is_empty()
     }
 
     /// Puts `message` on every watching connection of `did`'s. Whether any took it:
     /// one that can't is no longer watching, and the message goes as if it weren't.
-    fn to_watching(&self, did: &str, message: &Value) -> bool {
-        let ids: Vec<u64> = {
-            let live = self.live.lock().unwrap_or_else(|p| p.into_inner());
-            let watching = self.watching.lock().unwrap_or_else(|p| p.into_inner());
-            watching.iter().filter(|id| live.get(id).is_some_and(|(holder, _)| holder == did)).copied().collect()
-        };
+    pub fn to_watching(&self, did: &str, message: &Value) -> bool {
+        let ids = self.watching_of(did);
         let mut sent = false;
         for id in ids {
             match self.live_sender(id) {
                 Some(out) if out.try_send(message.clone()).is_ok() => sent = true,
-                _ => {
-                    self.watching.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
-                }
+                _ => self.watching.lock().unwrap_or_else(|p| p.into_inner()).remove(id),
             }
         }
         sent
@@ -169,6 +170,53 @@ impl AppState {
         for out in senders {
             let _ = out.try_send(message.clone());
         }
+    }
+}
+
+/// The live connections watching, by the DID whose they are ([`AppState::watching`]).
+#[derive(Default)]
+pub struct Watching {
+    by_did: HashMap<String, HashSet<u64>>,
+    holder: HashMap<u64, String>,
+}
+
+impl Watching {
+    /// Connection `id`, `did`'s, watches.
+    pub fn insert(&mut self, id: u64, did: &str) {
+        if let Some(was) = self.holder.insert(id, did.to_string()) {
+            self.drop_from(&was, id);
+        }
+        self.by_did.entry(did.to_string()).or_default().insert(id);
+    }
+
+    /// Connection `id` no longer watches.
+    pub fn remove(&mut self, id: u64) {
+        if let Some(did) = self.holder.remove(&id) {
+            self.drop_from(&did, id);
+        }
+    }
+
+    fn drop_from(&mut self, did: &str, id: u64) {
+        if let Some(ids) = self.by_did.get_mut(did) {
+            ids.remove(&id);
+            if ids.is_empty() {
+                self.by_did.remove(did);
+            }
+        }
+    }
+
+    /// The connections of `did`'s watching.
+    pub fn of(&self, did: &str) -> impl Iterator<Item = u64> + '_ {
+        self.by_did.get(did).into_iter().flatten().copied()
+    }
+
+    /// How many connections watch.
+    pub fn len(&self) -> usize {
+        self.holder.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.holder.is_empty()
     }
 }
 
@@ -1037,9 +1085,9 @@ fn watch(state: &Arc<AppState>, live: u64, sender: &str, message: &Value) -> any
     state.community.store.settle_notify_level(sender, DEFAULT_LEVEL)?;
     let mut watching = state.watching.lock().unwrap_or_else(|p| p.into_inner());
     if message["body"]["stop"].as_bool() == Some(true) {
-        watching.remove(&live);
+        watching.remove(live);
     } else {
-        watching.insert(live);
+        watching.insert(live, sender);
     }
     drop(watching);
     Ok(Some(community::reply_to(message, community::COMMUNITY, state.community.community(&member)?)))
@@ -1249,7 +1297,7 @@ async fn live_connection(state: Arc<AppState>, socket: WebSocket, client: Option
         }
     }
     state.live.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
-    state.watching.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+    state.watching.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
     if let Some(held) = &holder {
         match state.community.live_changed(held, false) {
             Ok(Some(notice)) => state.to_every_live(&notice),
