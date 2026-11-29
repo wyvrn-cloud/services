@@ -48,6 +48,12 @@ const CODE_PREFIX: &str = "wcm1.";
 pub const PIECE_BYTES: usize = 4 * 1024 * 1024;
 /// The most a piece may be, whatever a sender says (the spec's 16 MiB).
 pub const MOST_PIECE_BYTES: usize = 16 * 1024 * 1024;
+/// How many requests this server lets a receiver have outstanding at once: each
+/// is answered on a task of its own, so the link stays full while one is read
+/// and sealed.
+pub const SEND_WINDOW: u32 = 8;
+/// The most requests a receiver has outstanding at once, whatever a manifest says.
+pub const MOST_WINDOW: u32 = 64;
 /// The most rows in one piece, however small.
 const MOST_ROWS: usize = 10_000;
 /// Wrong secrets for one code before it is spent.
@@ -201,6 +207,10 @@ pub trait Departure: Send + Sync {
     fn piece_bytes(&self) -> usize {
         PIECE_BYTES
     }
+    /// How many requests a receiver may have outstanding (`SEND_WINDOW`, but in tests).
+    fn window(&self) -> u32 {
+        SEND_WINDOW
+    }
 }
 
 /// What is kept in memory of a move going on: its manifest and its snapshot's
@@ -208,6 +218,8 @@ pub trait Departure: Send + Sync {
 #[derive(Default)]
 pub struct Sending {
     preparing: AtomicBool,
+    /// Told when a snapshot is made (or failed): a `get-manifest` waiting for it.
+    prepared: tokio::sync::Notify,
     open: Mutex<Option<Open>>,
 }
 
@@ -371,7 +383,7 @@ pub fn plain_path(path: &str) -> bool {
 }
 
 /// The manifest of the snapshot at `dir`, of the community `community`. Blocks.
-pub fn describe(dir: &Path, community: &str, piece_bytes: usize) -> anyhow::Result<Manifest> {
+pub fn describe(dir: &Path, community: &str, piece_bytes: usize, window: u32) -> anyhow::Result<Manifest> {
     let mut tables = Vec::new();
     for (store, service) in STORES {
         let Some(location) = snapshot_store(dir, store) else { continue };
@@ -413,7 +425,7 @@ pub fn describe(dir: &Path, community: &str, piece_bytes: usize) -> anyhow::Resu
         walk(&files_dir, &files_dir, &mut files)?;
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
-    let mut manifest = Manifest { community: community.to_string(), piece_bytes: piece_bytes as u64, window: default_window(), tables, files, digest: String::new() };
+    let mut manifest = Manifest { community: community.to_string(), piece_bytes: piece_bytes as u64, window, tables, files, digest: String::new() };
     manifest.digest = manifest.computed_digest();
     Ok(manifest)
 }
@@ -468,7 +480,7 @@ fn prepare(state: &Arc<AppState>, departure: &dyn Departure, out: &Outgoing) -> 
     }
     crate::sealing::unseal_all(&copy, &state.community.sealing())?;
     drop(copy);
-    let manifest = describe(&out.snapshot, &state.agent.did(), departure.piece_bytes().clamp(1024, MOST_PIECE_BYTES))?;
+    let manifest = describe(&out.snapshot, &state.agent.did(), departure.piece_bytes().clamp(1024, MOST_PIECE_BYTES), departure.window().clamp(1, MOST_WINDOW))?;
     std::fs::write(out.snapshot.join("manifest.json"), serde_json::to_vec(&manifest)?)?;
     let rows: u64 = manifest.tables.iter().map(|table| table.rows).sum();
     let bytes: u64 = manifest.files.iter().map(|file| file.size).sum();
@@ -507,6 +519,7 @@ fn start_preparing(state: &Arc<AppState>, out: Outgoing) {
             Err(error) => tracing::error!(%error, "making a move's snapshot stopped"),
         }
         state.moving_out.preparing.store(false, Ordering::SeqCst);
+        state.moving_out.prepared.notify_waiters();
     });
 }
 
@@ -595,7 +608,12 @@ pub async fn answer(state: &Arc<AppState>, received: &Received) -> anyhow::Resul
         };
     }
     match kind.as_str() {
-        "get-manifest" => manifest_reply(state, received, &out),
+        "get-manifest" => {
+            // Held a while for the snapshot rather than answered "preparing" at
+            // once: the receiver isn't left waiting its retry_after for nothing.
+            let out = if out.state == "preparing" { ready_soon(state, out).await? } else { out };
+            manifest_reply(state, received, &out)
+        }
         "get-piece" => {
             if out.state == "preparing" {
                 return refuse("e.p.req.not-ready", "The snapshot is still being made.");
@@ -727,11 +745,38 @@ fn request(state: &Arc<AppState>, departure: &dyn Departure, received: &Received
     manifest_reply(state, received, &out)
 }
 
+/// How long a `get-manifest` is held for a snapshot being made: well inside
+/// the 30 s a sender waits for an answer on its connection.
+const MANIFEST_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// `out` as it is once its snapshot is made, or after [`MANIFEST_WAIT`].
+async fn ready_soon(state: &Arc<AppState>, out: Outgoing) -> anyhow::Result<Outgoing> {
+    start_preparing(state, out.clone());
+    let until = tokio::time::Instant::now() + MANIFEST_WAIT;
+    loop {
+        let prepared = state.moving_out.prepared.notified();
+        tokio::pin!(prepared);
+        prepared.as_mut().enable();
+        match transfer_kept(&state.community.store)? {
+            Some(kept) if kept.transfer == out.transfer && kept.state == "preparing" && !state.moving_out.preparing.load(Ordering::SeqCst) => {
+                // Not being made (it failed): made again, waited for again.
+                start_preparing(state, kept);
+            }
+            Some(kept) if kept.transfer == out.transfer && kept.state != "preparing" => return Ok(kept),
+            Some(_) => {}
+            None => return Ok(out),
+        }
+        if tokio::time::timeout_at(until, prepared).await.is_err() {
+            return Ok(transfer_kept(&state.community.store)?.filter(|kept| kept.transfer == out.transfer).unwrap_or(out));
+        }
+    }
+}
+
 fn manifest_reply(state: &Arc<AppState>, received: &Received, out: &Outgoing) -> anyhow::Result<Option<Value>> {
     let kind = format!("{PIURI}/manifest");
     if out.state == "preparing" {
         start_preparing(state, out.clone());
-        return Ok(Some(received.reply(&kind, json!({ "transfer": out.transfer, "state": "preparing", "retry_after": 2 }))));
+        return Ok(Some(received.reply(&kind, json!({ "transfer": out.transfer, "state": "preparing", "retry_after": 0 }))));
     }
     let (manifest, _) = state.moving_out.opened(out)?;
     let mut body = serde_json::to_value(manifest.as_ref())?;
@@ -778,11 +823,13 @@ pub struct Standalone {
     pub holding: Mutex<Option<tokio::task::AbortHandle>>,
     /// How big a piece is: `PIECE_BYTES`, smaller in tests.
     pub piece_bytes: usize,
+    /// The manifest's `window`: `SEND_WINDOW`, other in tests.
+    pub window: u32,
 }
 
 impl Standalone {
     pub fn new(config: crate::config::Config, stores: crate::serve::Stores) -> Self {
-        Self { config, stores, holding: Mutex::new(None), piece_bytes: PIECE_BYTES }
+        Self { config, stores, holding: Mutex::new(None), piece_bytes: PIECE_BYTES, window: SEND_WINDOW }
     }
 }
 
@@ -811,6 +858,10 @@ impl Departure for Standalone {
 
     fn piece_bytes(&self) -> usize {
         self.piece_bytes
+    }
+
+    fn window(&self) -> u32 {
+        self.window
     }
 
     fn handed_off(&self, _state: &Arc<AppState>, _moved_to: &Value) -> anyhow::Result<Option<i64>> {
