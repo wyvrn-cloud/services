@@ -37,6 +37,8 @@ pub mod import;
 pub mod linked_summary;
 pub mod member_ids;
 pub mod moderation;
+pub mod moving;
+pub mod moving_in;
 pub mod outgoing;
 pub mod picture_sizes;
 pub mod posting;

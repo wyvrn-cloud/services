@@ -110,7 +110,7 @@ pub struct MoveOut {
 
 impl Pages for MoveOut {
     fn pages(&self) -> Vec<Page> {
-        vec![Page { id: MOVE_OUT, title: "Move to your own server", summary: "Take this community to a server you run, keeping its members, posts and address.", events: &["begin", "export", "cancel"] }]
+        vec![Page { id: MOVE_OUT, title: "Move to your own server", summary: "Take this community to a server you run, keeping its members, posts and address.", events: &["begin", "export", "cancel", "code"] }]
     }
 
     fn view(&self, _page: &str, _owner: &str, now: i64) -> anyhow::Result<Vec<Value>> {
@@ -118,10 +118,37 @@ impl Pages for MoveOut {
         let Some(record) = host.registry.get(&self.community)? else { return Ok(vec![]) };
         let address = host.address(&self.community)?.map(|address| address.did_web);
         let mut items = vec![json!({ "type": "text", "text": "Your community can move to a server you run yourself (wyvrn-community), and stay the same community: its members, channels, posts, roles and address go with it, and members' apps follow it without doing anything." })];
+        // A move server to server (community-move/1.0), with a code: what it stands at.
+        let tenant = host.loaded(&self.community);
+        let store = tenant.as_ref().map(|tenant| &tenant.state.community.store);
+        let transfer = store.and_then(|store| wyvrn_community::moving::outgoing(store).ok().flatten());
+        let code_out = store.is_some_and(|store| store.setting(wyvrn_community::moving::CODE_SETTING).ok().flatten().is_some());
         match record.state {
             Standing::Active => {
                 items.push(json!({ "type": "text", "text": "While it moves it is read-only here: people can read it, and nobody can post or change anything, until your server takes over. You can call it off until then." }));
                 items.push(button("Begin moving", "begin", json!({})));
+                items.push(json!({ "type": "text", "text": "Or let your server take it straight from here: make a migration code, and start your server (wyvrn-community) with COMMUNITY_MOVE_CODE set to it. Nothing changes here until your server uses the code; then it is read-only here while everything is sent, and once your server has it all, this copy stays read-only for a while, saying where the community went." }));
+                if code_out {
+                    items.push(json!({ "type": "information", "text": "A migration code is out, not yet used. A new one replaces it." }));
+                    items.push(button("Forget the code", "cancel", json!({})));
+                }
+                items.push(button("Make a migration code", "code", json!({})));
+            }
+            Standing::Moving if transfer.is_some() => {
+                let transfer = transfer.unwrap_or_else(|| unreachable!());
+                let state = match transfer.state.as_str() {
+                    "preparing" => "Your server used the code. Everything is being gathered to send.",
+                    "sending" => "Your server is taking everything.",
+                    _ => "Your server has everything and its keys, and is finishing.",
+                };
+                items.push(json!({ "type": "information", "text": format!("It is moving, and read-only here. {state}") }));
+                items.push(button("Call it off", "cancel", json!({})));
+            }
+            Standing::MovedOut => {
+                let moved = store.and_then(|store| store.setting(wyvrn_community::moving::MOVED_TO_SETTING).ok().flatten()).and_then(|text| serde_json::from_str::<Value>(&text).ok());
+                let to = moved.as_ref().and_then(|moved| moved["url"].as_str()).unwrap_or("your server");
+                let until = record.sealed_until.map(|until| format!(" It is removed from here {}.", chrono_free_date(until))).unwrap_or_default();
+                items.push(json!({ "type": "information", "text": format!("It has moved to {to}, and is read-only here.{until}") }));
             }
             Standing::Moving => {
                 items.push(json!({ "type": "information", "text": "It is moving, and read-only here." }));
@@ -159,8 +186,30 @@ impl Pages for MoveOut {
             }
             ("cancel", Standing::Moving) => {
                 host.exports.forget(&self.community);
-                host.set_state(&self.community, Standing::Active, None).map_err(failed)?;
+                match host.loaded(&self.community) {
+                    // Its departure opens it again (moving.rs).
+                    Some(tenant) if wyvrn_community::moving::outgoing(&tenant.state.community.store).map_err(failed)?.is_some() => {
+                        wyvrn_community::moving::cancel(&tenant.state).map_err(failed)?;
+                    }
+                    _ => {
+                        host.set_state(&self.community, Standing::Active, None).map_err(failed)?;
+                    }
+                }
                 "Called off: it is open here again."
+            }
+            ("cancel", Standing::Active) => {
+                if let Some(tenant) = host.loaded(&self.community) {
+                    wyvrn_community::moving::forget_code(&tenant.state.community.store).map_err(failed)?;
+                }
+                "The code is forgotten: it can't be used."
+            }
+            ("code", Standing::Active) => {
+                let code = tokio::task::block_in_place(|| host.move_code(&self.community, wyvrn_community::moving::CODE_FOR)).map_err(failed)?;
+                tracing::info!(community = %self.community, by = %owner, "the owner made a migration code");
+                return Ok(Some(format!(
+                    "Your migration code, good for an hour and once (it isn't shown again; whoever holds it can move the community):\n\n{}\n\nStart your server with COMMUNITY_MOVE_CODE set to it.",
+                    code.text()
+                )));
             }
             _ => return Err("That can't be done now.".into()),
         };
@@ -401,4 +450,20 @@ pub async fn download(State(state): State<Arc<AppState>>, UrlPath(token): UrlPat
         let _ = std::fs::remove_file(file);
     });
     response
+}
+
+/// `at` (seconds since the epoch) as a UTC date, `YYYY-MM-DD`.
+fn chrono_free_date(at: i64) -> String {
+    // Days to a civil date (Howard Hinnant's algorithm).
+    let days = at.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("on {year:04}-{month:02}-{day:02}")
 }

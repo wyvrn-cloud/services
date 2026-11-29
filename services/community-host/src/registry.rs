@@ -128,6 +128,10 @@ pub enum State {
     Moving,
     /// Taken over by that server: stopped, and kept until `sealed_until`.
     Moved,
+    /// Moved to another server over DIDComm (community-move/1.0), which holds it
+    /// now: still served here, read-only and saying where it went, until
+    /// `sealed_until` (none: until a host admin removes it).
+    MovedOut,
     /// Removed by a host admin: stopped, and kept until `sealed_until`.
     Deleted,
 }
@@ -139,6 +143,7 @@ impl State {
             Self::Suspended => "suspended",
             Self::Moving => "moving",
             Self::Moved => "moved",
+            Self::MovedOut => "moved-out",
             Self::Deleted => "deleted",
         }
     }
@@ -149,6 +154,7 @@ impl State {
             "suspended" => Self::Suspended,
             "moving" => Self::Moving,
             "moved" => Self::Moved,
+            "moved-out" => Self::MovedOut,
             "deleted" => Self::Deleted,
             _ => return None,
         })
@@ -156,7 +162,12 @@ impl State {
 
     /// Whether it is served: answered, and loaded when spoken to.
     pub fn served(self) -> bool {
-        matches!(self, Self::Active | Self::Moving)
+        matches!(self, Self::Active | Self::Moving | Self::MovedOut)
+    }
+
+    /// Whether it is read-only: moving, or moved away and kept a while.
+    pub fn read_only(self) -> bool {
+        matches!(self, Self::Moving | Self::MovedOut)
     }
 }
 
@@ -283,7 +294,7 @@ impl Registry {
 
     /// The served communities that are to be opened by now.
     pub fn due(&self, now: i64) -> anyhow::Result<Vec<Record>> {
-        Ok(self.db.lock().query(&format!("SELECT {COLUMNS} FROM communities WHERE wake_at IS NOT NULL AND wake_at <= ?1 AND state IN ('active', 'moving') ORDER BY wake_at"), params![now], record)?)
+        Ok(self.db.lock().query(&format!("SELECT {COLUMNS} FROM communities WHERE wake_at IS NOT NULL AND wake_at <= ?1 AND state IN ('active', 'moving', 'moved-out') ORDER BY wake_at"), params![now], record)?)
     }
 
     pub fn set_state(&self, name: &str, state: State, sealed_until: Option<i64>) -> anyhow::Result<bool> {

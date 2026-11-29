@@ -19,6 +19,18 @@ wyvrn-community [--config <path>] import <folder>      bring the community in <f
                                                        it (DATABASE_URL, else its files), then its files into the bucket if
                                                        it has one; refused where anything is kept already. Server stopped.
 
+Moving server to server (community-move/1.0):
+wyvrn-community [--config <path>] move-code [<minutes>] a migration code for this community, good for <minutes> (60; at most
+                                                       a day): start the new server with it. The running server takes it within
+                                                       half a minute; the community goes read-only when the new server uses it.
+wyvrn-community [--config <path>] move-status          the code out and the move going on, if any
+wyvrn-community [--config <path>] move-cancel          call the move off (and forget the code): open again as it was
+wyvrn-community [--config <path>] move-in [<code>]     move the community the code names here (or COMMUNITY_MOVE_CODE), or carry
+                                                       on with the move stopped here; `serve` does it too, before starting
+wyvrn-community [--config <path>] move-in --abandon    give up the move going on here, emptying what it brought
+wyvrn-community [--config <path>] remove-moved         remove for good what is left of a community that moved away: its tables,
+                                                       files and keys. Server stopped.
+
 The config path is --config, else $COMMUNITY_CONFIG, else config/default.toml.
 Only someone let in is answered. A DID is the ID their app shows for them.";
 
@@ -75,6 +87,27 @@ async fn main() -> anyhow::Result<()> {
         ["bucket-check", origin] => wyvrn_files::commands::bucket_check(&files_of(&config)?.host.store, origin).await,
         ["move-files-to-bucket"] => wyvrn_files::commands::move_to_bucket(&files_of(&config)?.host.store).await,
         ["import", folder] => import(&config, std::path::Path::new(folder)).await,
+        ["move-code"] => move_code(&config, wyvrn_community::moving::CODE_FOR),
+        ["move-code", minutes] => move_code(&config, minutes.parse::<i64>().map_err(|_| anyhow::anyhow!("{minutes} isn't a number of minutes"))? * 60),
+        ["move-status"] => move_status(&config),
+        ["move-cancel"] => {
+            let stores = wyvrn_community::serve::Stores::from_env(&config)?;
+            println!("{}", wyvrn_community::moving::cancel_offline(&config, &stores)?);
+            Ok(())
+        }
+        ["move-in", "--abandon"] => {
+            let stores = wyvrn_community::serve::Stores::from_env(&config)?;
+            let given_up = wyvrn_community::moving_in::abandon(&config, &stores)?;
+            println!("{}", if given_up { "given up: what it brought is gone (call it off on the old server too)" } else { "no move is going on here" });
+            Ok(())
+        }
+        ["move-in"] => move_in(&config, None).await,
+        ["move-in", code] => move_in(&config, Some(code)).await,
+        ["remove-moved"] => {
+            let stores = wyvrn_community::serve::Stores::from_env(&config)?;
+            println!("{}", wyvrn_community::moving::remove_moved(&config, &stores)?);
+            Ok(())
+        }
         ["help" | "--help" | "-h"] => {
             println!("{USAGE}");
             Ok(())
@@ -120,6 +153,47 @@ async fn import(config: &Config, folder: &std::path::Path) -> anyhow::Result<()>
         }
     }
     println!("the keys are kept with the store now: identity.json may be removed once the server runs");
+    Ok(())
+}
+
+/// A migration code, printed once: it is the community's to whoever holds it.
+fn move_code(config: &Config, valid_for: i64) -> anyhow::Result<()> {
+    let stores = wyvrn_community::serve::Stores::from_env(config)?;
+    let did = wyvrn_community::moving::community_did(config, &stores)?;
+    let store = wyvrn_community::store::Store::open(&stores.community)?;
+    let code = wyvrn_community::moving::make_code(&store, &did, &config.server.public_url, valid_for, now())?;
+    println!("{}", code.text());
+    eprintln!("A migration code for {did}, good for {} minutes and once. Whoever holds it can move the community: give it only to whoever runs the new server, and start that with COMMUNITY_MOVE_CODE set to it.", valid_for / 60);
+    Ok(())
+}
+
+fn move_status(config: &Config) -> anyhow::Result<()> {
+    let stores = wyvrn_community::serve::Stores::from_env(config)?;
+    let store = wyvrn_community::store::Store::open(&stores.community)?;
+    for line in wyvrn_community::moving::status(&store, now())? {
+        println!("{line}");
+    }
+    if wyvrn_community::moving_in::in_progress(&stores)? {
+        println!("a move here is going on: `move-in` (or starting the server) carries on with it");
+    }
+    Ok(())
+}
+
+async fn move_in(config: &Config, code: Option<&str>) -> anyhow::Result<()> {
+    wyvrn_service::logging::init();
+    let stores = wyvrn_community::serve::Stores::from_env(config)?;
+    let code = code.map(str::to_string).or_else(|| std::env::var("COMMUNITY_MOVE_CODE").ok().filter(|code| !code.trim().is_empty()));
+    match wyvrn_community::moving_in::move_in(config, &stores, code.as_deref(), Default::default()).await? {
+        wyvrn_community::moving_in::Outcome::Done { tables, rows, files, bytes, did, handed_off } => {
+            println!("moved here: {tables} tables, {rows} rows, {files} files ({bytes} bytes), as {did}");
+            if !handed_off {
+                println!("the old server didn't say it handed off: check it is read-only there");
+            }
+            wyvrn_community::moving_in::files_to_bucket(config).await?;
+            println!("start the server, point the community's domain here (or let it take up its public address), and remove COMMUNITY_MOVE_CODE");
+        }
+        wyvrn_community::moving_in::Outcome::Stopped { pieces } => println!("stopped after {pieces} pieces: run again to carry on"),
+    }
     Ok(())
 }
 

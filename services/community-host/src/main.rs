@@ -21,6 +21,15 @@ wyvrn-community-host [--config <path>] reseal                     every communit
 wyvrn-community-host [--config <path>] create <name> <owner-did> [<storage>] [<title>]
                                                                   make one (storage: sqlite, mysql-db, mysql-shared)
 wyvrn-community-host [--config <path>] suspend|resume <name>      stop answering for one, or start again
+wyvrn-community-host [--config <path>] move-code <name> [<minutes>]
+                                                                  a migration code for one (community-move/1.0),
+                                                                  good for <minutes> (60; a day at most): start
+                                                                  its new server (wyvrn-community) with it. Taken
+                                                                  by the running host within half a minute.
+wyvrn-community-host [--config <path>] move-status|move-cancel <name>
+                                                                  where its move stands, or call it off
+wyvrn-community-host [--config <path>] keep <name>                one that moved away (moved-out) kept, read-only,
+                                                                  past its [host] moved_out_days (7)
 wyvrn-community-host [--config <path>] delete|restore <name>      remove one (kept 30 days), or bring it back
 wyvrn-community-host [--config <path>] limits <name> <members> <channels>
                                                                   what one may hold
@@ -209,6 +218,28 @@ async fn main() -> anyhow::Result<()> {
             let title = rest.get(1).copied().unwrap_or(name);
             let record = registry(&config)?.create(name, title, storage, owner, "the command line", now())?;
             println!("{} is made, at {}c/{}/ (opened by the host to take up its address)", record.name, config.server.public_url, record.name);
+            Ok(())
+        }
+        ["move-code", name] => move_code(&config, name, wyvrn_community::moving::CODE_FOR),
+        ["move-code", name, minutes] => move_code(&config, name, minutes.parse::<i64>().map_err(|_| anyhow::anyhow!("{minutes} isn't a number of minutes"))? * 60),
+        ["move-status", name] => {
+            let host = Host::new(config.clone(), registry(&config)?);
+            for line in host.move_status(name)? {
+                println!("{line}");
+            }
+            Ok(())
+        }
+        ["move-cancel", name] => {
+            let host = Host::new(config.clone(), registry(&config)?);
+            println!("{}", host.move_cancel(name)?);
+            Ok(())
+        }
+        ["keep", name] => {
+            let registry = registry(&config)?;
+            let record = registry.get(name)?.with_context(|| format!("there is no community called {name}"))?;
+            anyhow::ensure!(record.state == State::MovedOut, "{name} is {}: only a community that moved away is kept so", record.state.as_str());
+            registry.set_state(name, State::MovedOut, None)?;
+            println!("{name} is kept, read-only, until it is removed (delete {name})");
             Ok(())
         }
         ["suspend", name] => state_of(name, State::Suspended, None),
@@ -438,4 +469,13 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     tokio::spawn(host.clone().watch_hand_overs(Arc::from(didcomm_quickstart::default_resolver())));
     let state = Arc::new(AppState { agent, host, did_document, resolver: didcomm_quickstart::default_resolver(), admin: Default::default(), open: wyvrn_community_host::creating::open_pages(), made: Default::default() });
     wyvrn_service::http::serve_with(&bind, server::router(state), proxies).await
+}
+
+/// A migration code for `name`, printed once.
+fn move_code(config: &Config, name: &str, valid_for: i64) -> anyhow::Result<()> {
+    let host = Host::new(config.clone(), registry(config)?);
+    let code = tokio::task::block_in_place(|| host.move_code(name, valid_for))?;
+    println!("{}", code.text());
+    eprintln!("A migration code for {name} ({}), good for {} minutes and once. Whoever holds it can move the community: give it only to whoever runs the new server, and start that with COMMUNITY_MOVE_CODE set to it.", code.community, valid_for / 60);
+    Ok(())
 }

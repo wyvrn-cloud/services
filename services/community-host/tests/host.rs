@@ -934,3 +934,88 @@ async fn a_communitys_files_go_to_the_hosts_bucket_or_its_owners_and_come_down_i
     assert_eq!(own.list("").await.unwrap().into_iter().map(|(key, _)| key).collect::<Vec<_>>(), vec![own.key("theirs.txt")]);
     own.delete_all().await.unwrap();
 }
+
+/// Moved server to server over DIDComm (community-move/1.0): the owner makes a
+/// migration code on their page, a single `wyvrn-community` started with it takes
+/// everything, and the copy here stays read-only, saying where it went, until its
+/// days run out and housekeeping removes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_owner_moves_their_community_to_their_own_server_with_a_migration_code() {
+    let running = start_host(600).await;
+    let (owner, member) = (Peer::start().await, Peer::start().await);
+    running.host.registry.create("leaving", "Leaving", Storage::Sqlite, &owner.did(), "test", 1).unwrap();
+    let did = running.did_of("leaving").await;
+    owner.community(&did, "join", json!({})).await;
+    let channel = owner.community(&did, "create-channel", json!({ "name": "general" })).await["body"]["created"].as_str().unwrap().to_string();
+    owner.community(&did, "post", json!({ "channel": channel, "id": "x1", "content": "goes with it" })).await;
+    owner.community(&did, "set-member", json!({ "did": member.did(), "role": "member" })).await;
+    member.community(&did, "join", json!({})).await;
+
+    // The code, from the owner's page; nothing changes here yet.
+    owner.ask(&did, &format!("{W}start"), json!({ "template_id": "admin-move-out", "instance_id": "o" })).await;
+    let made = owner.ask(&did, &format!("{W}advance"), json!({ "instance_id": "o", "event": "code", "input": {} })).await;
+    let mut shown = Vec::new();
+    page_text(&made["body"]["ui"], &mut shown);
+    let code = shown.iter().flat_map(|text| text.split_whitespace()).find(|word| word.starts_with("wcm1.")).unwrap_or_else(|| panic!("a code in {made}")).to_string();
+    assert_eq!(running.host.registry.get("leaving").unwrap().unwrap().state, Standing::Active);
+    assert_eq!(wyvrn_community::moving::Code::parse(&code).unwrap().community, did);
+
+    // A server of the owner's own, started with it.
+    let root = running._dir.join("own-server");
+    std::fs::create_dir_all(root.join("data/files")).unwrap();
+    std::fs::write(
+        root.join("default.toml"),
+        format!(
+            "[server]\nbind = \"unused\"\npublic_url = \"https://makers.example/\"\n[identity]\npath = {:?}\n[store]\npath = {:?}\n[community]\nname = \"Leaving\"\n[stickers]\npath = {:?}\n[files]\ndir = {:?}\n",
+            root.join("data/identity.json"),
+            root.join("data/community.sqlite"),
+            root.join("data/stickers.sqlite"),
+            root.join("data/files"),
+        ),
+    )
+    .unwrap();
+    let config = wyvrn_community::config::Config::load(root.join("default.toml")).unwrap();
+    let stores = wyvrn_community::serve::Stores {
+        community: wyvrn_service::db::Location::Sqlite(root.join("data/community.sqlite")),
+        stickers: Some(wyvrn_service::db::Location::Sqlite(root.join("data/stickers.sqlite"))),
+        files: Some(wyvrn_service::db::Location::Sqlite(root.join("data/files/files.sqlite"))),
+    };
+    let options = wyvrn_community::moving_in::Options { patience: std::time::Duration::from_secs(20), stop_after: None };
+    let outcome = wyvrn_community::moving_in::move_in(&config, &stores, Some(&code), options).await.unwrap();
+    assert!(matches!(outcome, wyvrn_community::moving_in::Outcome::Done { handed_off: true, .. }), "{outcome:?}");
+
+    // There: the same keys, owner, members and posts.
+    let opened = wyvrn_community::serve::open(&config, &stores, Default::default()).await.unwrap();
+    let community = &opened.state.community;
+    assert!(!community.moving().unwrap());
+    assert_eq!(community.owner().unwrap().as_deref(), Some(owner.did().as_str()));
+    assert!(community.store.member(&member.did()).unwrap().is_some());
+    assert_eq!(community.store.post_by_id("x1").unwrap().unwrap().content, "goes with it");
+    let hosted = running.host.tenant("leaving").await.unwrap().unwrap();
+    assert_eq!(opened.state.agent.identity().to_json().unwrap(), hosted.state.agent.identity().to_json().unwrap());
+    drop(hosted);
+
+    // Here: moved out, read-only, telling members where it went, for 7 days.
+    let record = running.host.registry.get("leaving").unwrap().unwrap();
+    assert_eq!(record.state, Standing::MovedOut);
+    let until = record.sealed_until.unwrap();
+    assert!((until - wyvrn_service::now() - 7 * 86_400).abs() < 60, "{until}");
+    let told = loop {
+        let message = tokio::time::timeout(std::time::Duration::from_secs(10), member.inbox.lock().await.recv()).await.expect("told where it went").unwrap();
+        if kind(&message) == "community" && message["body"]["moved_to"].is_object() {
+            break message;
+        }
+    };
+    assert_eq!(told["body"]["moved_to"]["url"], "https://makers.example/");
+    assert_eq!(told["body"]["moving"], true);
+    // Opened again (without its address) and still answering, read-only.
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    assert_eq!(member.community(&did, "post", json!({ "channel": channel, "id": "x2", "content": "too late" })).await["body"]["code"], "e.p.req.moving");
+
+    // Kept until its days run out, then removed for good.
+    running.host.housekeeping(until - 1).await;
+    assert!(running.host.registry.get("leaving").unwrap().is_some());
+    running.host.housekeeping(until).await;
+    assert!(running.host.registry.get("leaving").unwrap().is_none(), "removed once its days ran out");
+    assert!(running.host.leftover("leaving").is_none());
+}
