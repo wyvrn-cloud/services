@@ -14,6 +14,10 @@ wyvrn-community [--config <path>] bucket-check [<origin>]
                                                        write, read back and remove a test file in the files' bucket, and say
                                                        whether a page at <origin> (http://tauri.localhost unless given) may fetch from it
 wyvrn-community [--config <path>] move-files-to-bucket move every attached file not in the bucket there, hashes checked before and after
+wyvrn-community [--config <path>] import <folder>      bring the community in <folder> (an export's data/: identity.json,
+                                                       community.sqlite, stickers.sqlite, files/) into where this server keeps
+                                                       it (DATABASE_URL, else its files), then its files into the bucket if
+                                                       it has one; refused where anything is kept already. Server stopped.
 
 The config path is --config, else $COMMUNITY_CONFIG, else config/default.toml.
 Only someone let in is answered. A DID is the ID their app shows for them.";
@@ -70,6 +74,7 @@ async fn main() -> anyhow::Result<()> {
         ["bucket-check"] => wyvrn_files::commands::bucket_check(&files_of(&config)?.host.store, "http://tauri.localhost").await,
         ["bucket-check", origin] => wyvrn_files::commands::bucket_check(&files_of(&config)?.host.store, origin).await,
         ["move-files-to-bucket"] => wyvrn_files::commands::move_to_bucket(&files_of(&config)?.host.store).await,
+        ["import", folder] => import(&config, std::path::Path::new(folder)).await,
         ["help" | "--help" | "-h"] => {
             println!("{USAGE}");
             Ok(())
@@ -96,6 +101,28 @@ async fn serve(config: Config) -> anyhow::Result<()> {
 }
 
 /// The files members attach, or why there are none.
+async fn import(config: &Config, folder: &std::path::Path) -> anyhow::Result<()> {
+    let stores = wyvrn_community::serve::Stores::from_env(config)?;
+    let (config_now, folder_now) = (config.clone(), folder.to_path_buf());
+    let imported = tokio::task::spawn_blocking(move || wyvrn_community::import::from_folder(&config_now, &stores, &folder_now)).await??;
+    let rows: usize = imported.copied.iter().map(|(_, rows)| rows).sum();
+    println!("brought in: {} tables, {rows} rows, {} files", imported.copied.len(), imported.files);
+    for (table, rows) in &imported.copied {
+        println!("\t{table}\t{rows}");
+    }
+    for path in &imported.set_aside {
+        println!("set aside (no longer read; remove it once the server runs): {}", path.display());
+    }
+    if let Some(files) = wyvrn_community::serve::open_files(config)? {
+        if files.host.store.bucket().is_some() {
+            println!("moving the files to the bucket");
+            wyvrn_files::commands::move_to_bucket(&files.host.store).await?;
+        }
+    }
+    println!("the keys are kept with the store now: identity.json may be removed once the server runs");
+    Ok(())
+}
+
 fn files_of(config: &Config) -> anyhow::Result<wyvrn_community::files::Files> {
     wyvrn_community::serve::open_files(config)?.ok_or_else(|| anyhow::anyhow!("this community keeps no files ([files], or COMMUNITY_FILES_DIR)"))
 }

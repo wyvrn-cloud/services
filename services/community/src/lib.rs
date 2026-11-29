@@ -33,6 +33,7 @@ pub mod config;
 pub mod expressions;
 pub mod files;
 pub mod gates;
+pub mod import;
 pub mod linked_summary;
 pub mod member_ids;
 pub mod moderation;

@@ -116,6 +116,10 @@ the server can read them. A channel here is not end-to-end encrypted between its
 members; each member's messages are encrypted to the server, and the server's to
 each member.
 
+**In MySQL or MariaDB**, each store needs a database of its own, since their tables share names: `COMMUNITY_DATABASE_URL` (the community, and its keys), `COMMUNITY_STICKERS_DATABASE_URL` (its packs) and `COMMUNITY_FILES_DATABASE_URL` (its files' records), each `mysql://` or `mariadb://user:password@host/database`. A store whose URL isn't set stays in its SQLite file. A bare `DATABASE_URL` is taken by all three, which is refused when the server starts.
+
+**Bringing SQLite files into a database** (a community moved out of a community host, whose export is SQLite, or one that started on SQLite): with the server stopped and the URLs above set, `wyvrn-community import <folder>`, where `<folder>` holds `identity.json`, `community.sqlite`, and `stickers.sqlite` and `files/` if it has them (an export's `data/`). Its keys, every table, its packs and its files' records are copied; the files themselves too where `<folder>/files` isn't the configured files folder, and then into the bucket if there is one. A database already holding keys or rows is refused, and an import that fails leaves nothing: the keys go in last, and the tables copied before a failure are emptied again. Never start the server with its URLs set before importing: it would take the keys from `identity.json` and come up as an empty community. The SQLite files copied are renamed `<name>.imported`, and `identity.json` is no longer read; remove them once it runs.
+
 **Linked accounts** (community/1.0's Profiles): of a member's profile, up to 12
 linked-account credentials (64 KiB), kept only once the profile's public address
 is shown to be theirs, and the pictures they refer to, sent beside them and
