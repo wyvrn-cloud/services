@@ -1589,7 +1589,13 @@ impl Session<'_> {
         let Some(cache) = self.cache else { return self.say_to_database(sql, params) };
         if let Some(table) = table_written(sql) {
             let said = self.say_to_database(sql, params);
-            cache.written(&table);
+            // A write that changed no row (a DELETE of what isn't there, an INSERT
+            // OR IGNORE of what is) leaves what was read as it was: kept. A
+            // community's look every 30 seconds at whether to tell its members
+            // anything (a DELETE from `settings`) let go of everything read from it.
+            if !matches!(&said, Ok(outcome) if outcome.affected == 0 && !table.is_empty()) {
+                cache.written(&table);
+            }
             return said;
         }
         if self.in_transaction {
@@ -2026,6 +2032,14 @@ mod tests {
         // A query reading a table not named is never kept.
         other.lock().execute("UPDATE things SET size = 5 WHERE name = ?1", params!["a"]).unwrap();
         assert_eq!(cached.lock().query_value::<i64>("SELECT COUNT(*) FROM sqlite_master WHERE name = ?1", params!["things"]).unwrap(), 1);
+
+        // A write of this process's that changed no row lets go of nothing: the
+        // other's 5 is still not seen.
+        cached.lock().execute("DELETE FROM things WHERE name = ?1", params!["nobody"]).unwrap();
+        cached.lock().execute("INSERT OR IGNORE INTO things (name, size) VALUES (?1, 9)", params!["a"]).unwrap();
+        assert_eq!(size(&cached), 3, "kept");
+        cached.lock().execute("UPDATE things SET size = 7 WHERE name = ?1", params!["a"]).unwrap();
+        assert_eq!(size(&cached), 7);
         drop((cached, other));
         let _ = std::fs::remove_dir_all(dir);
     }
