@@ -726,6 +726,10 @@ const CACHED_TABLES: &[&str] = &[
     "presence",
     // Read for every post (automod.rs), changed only from the admin pages.
     "automod_rules",
+    // Read whole every two seconds (outgoing.rs: events' reminders, announcement
+    // channels' followers), with nothing happening.
+    "events",
+    "follows",
 ];
 
 /// How long an answer read from [`CACHED_TABLES`] is kept.
