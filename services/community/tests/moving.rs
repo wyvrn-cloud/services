@@ -82,8 +82,15 @@ struct Old {
 const PIECE: usize = 16 * 1024;
 
 async fn open_old(config: &Config, stores: &Stores, listener: tokio::net::TcpListener) -> Old {
+    open_old_cut(config, stores, listener, PIECE).await
+}
+
+async fn open_old_cut(config: &Config, stores: &Stores, listener: tokio::net::TcpListener, piece: usize) -> Old {
     let mut departure = Standalone::new(config.clone(), stores.clone());
-    departure.piece_bytes = PIECE;
+    departure.piece_bytes = piece;
+    if let Some(window) = std::env::var("WYVRN_MOVE_WINDOW").ok().and_then(|n| n.parse().ok()) {
+        departure.window = window;
+    }
     let opening = Opening { departure: Some(Arc::new(departure)), ..Default::default() };
     let opened = serve::open(config, stores, opening).await.unwrap();
     let state = opened.state;
@@ -141,6 +148,14 @@ async fn old_server(root: &Path, stores: Stores) -> Old {
 /// About 50 kB that doesn't repeat: four pieces of PIECE.
 fn big_file() -> Vec<u8> {
     (0..50_000u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8).collect()
+}
+
+/// How many pieces of tables a receiver asks for: an empty table's one piece
+/// isn't asked for.
+fn table_pieces_asked(old: &Old) -> usize {
+    let out = moving::outgoing(&old.state.community.store).unwrap().unwrap();
+    let manifest: moving::Manifest = serde_json::from_slice(&std::fs::read(out.snapshot.join("manifest.json")).unwrap()).unwrap();
+    manifest.tables.iter().filter(|table| table.rows > 0).map(|table| table.pieces as usize).sum()
 }
 
 /// The new server: a configuration and stores of its own, nothing in them.
@@ -246,7 +261,8 @@ async fn a_move_stopped_part_way_picks_up_where_it_left_off_after_either_side_re
     assert!(moving_in::in_progress(&stores).unwrap());
     assert!(old.state.community.moving().unwrap(), "read-only once the transfer began");
     // Further on, into the files: a file part-way in.
-    let stopped = moving_in::move_in(&config, &stores, None, Options { stop_after: Some(30), ..quick() }).await.unwrap();
+    let into_files = table_pieces_asked(&old) - 5 + 2;
+    let stopped = moving_in::move_in(&config, &stores, None, Options { stop_after: Some(into_files), ..quick() }).await.unwrap();
     assert!(matches!(stopped, Outcome::Stopped { .. }), "{stopped:?}");
 
     // The old server restarted meanwhile: the transfer, its snapshot and its
@@ -327,8 +343,9 @@ async fn a_file_that_comes_in_other_than_its_hash_says_is_not_kept() {
     let code = old.code(600);
     let (config, stores) = new_server(&folder("new"), None);
     // The tables in, and the snapshot made.
-    let tables = 25;
-    moving_in::move_in(&config, &stores, Some(&code.text()), Options { stop_after: Some(tables), ..quick() }).await.unwrap();
+    moving_in::move_in(&config, &stores, Some(&code.text()), Options { stop_after: Some(0), ..quick() }).await.unwrap();
+    let tables = table_pieces_asked(&old);
+    moving_in::move_in(&config, &stores, None, Options { stop_after: Some(tables), ..quick() }).await.unwrap();
     let out = moving::outgoing(&old.state.community.store).unwrap().unwrap();
     // A file of the snapshot changed under it (as a sender sending what it never
     // described would): the same size, other bytes.
@@ -370,4 +387,53 @@ async fn a_community_moves_out_of_and_into_mysql() {
     // The keys in the database, where the server finds them with no file.
     let held = wyvrn_service::identity::load_or_generate(&stores.community, &new_root.join("no-such-identity.json"), "community").unwrap();
     assert_eq!(held.to_json().unwrap(), old.state.agent.identity().to_json().unwrap());
+}
+
+/// How fast a move of some size goes, at the real piece size: not run by
+/// default (`cargo test --release --test moving -- --ignored --nocapture
+/// how_fast`). WYVRN_MOVE_MIB (256) of files in 16 MiB files, and
+/// WYVRN_MOVE_POSTS (50000) posts.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn how_fast_a_move_goes() {
+    let mib: usize = std::env::var("WYVRN_MOVE_MIB").ok().and_then(|n| n.parse().ok()).unwrap_or(256);
+    let posts: usize = std::env::var("WYVRN_MOVE_POSTS").ok().and_then(|n| n.parse().ok()).unwrap_or(50_000);
+    let piece: usize = std::env::var("WYVRN_MOVE_PIECE_MIB").ok().and_then(|n| n.parse::<usize>().ok()).map(|n| n * 1024 * 1024).unwrap_or(moving::PIECE_BYTES);
+    let root = folder("speed-old");
+    let stores = files_of(&root);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let config = config(&root, &url);
+    std::fs::create_dir_all(root.join("data/files")).unwrap();
+    let old = open_old_cut(&config, &stores, listener, piece).await;
+    let store = &old.state.community.store;
+    store.set_member("did:peer:2.ana", Role::Admin, 1).unwrap();
+    store.add_channel("general", "general", "Everything", "did:peer:2.ana", 3).unwrap();
+    let ana = store.member("did:peer:2.ana").unwrap().unwrap();
+    for n in 0..posts {
+        store.add_post("general", &format!("p{n}"), &format!("Post {n}: {}", "words ".repeat(n % 40)), &ana, None, None, 10 + n as i64).unwrap();
+    }
+    let files = old.state.community.files.as_ref().unwrap();
+    let mut left = mib * 1024 * 1024;
+    let mut n = 0u32;
+    while left > 0 {
+        let size = left.min(16 * 1024 * 1024);
+        let bytes: Vec<u8> = (0..size as u32).map(|i| (i.wrapping_add(n).wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        files.keep_bytes("did:peer:2.ana", &format!("f{n}.bin"), "application/octet-stream", &bytes, 21).unwrap();
+        left -= size;
+        n += 1;
+    }
+    let code = old.code(3600);
+    let new_root = folder("speed-new");
+    let (new_config, new_stores) = new_server(&new_root, None);
+    let started = std::time::Instant::now();
+    let outcome = moving_in::move_in(&new_config, &new_stores, Some(&code.text()), Options { patience: Duration::from_secs(120), stop_after: None }).await.unwrap();
+    let took = started.elapsed();
+    assert!(matches!(outcome, Outcome::Done { handed_off: true, .. }), "{outcome:?}");
+    println!("moved {mib} MiB of files and {posts} posts in {:.2}s: {:.1} MiB/s", took.as_secs_f64(), mib as f64 / took.as_secs_f64());
+    // Both servers are this process: the most memory it has held.
+    let peak = std::fs::read_to_string("/proc/self/status").unwrap_or_default().lines().find(|l| l.starts_with("VmHWM")).unwrap_or("").to_string();
+    println!("{peak}");
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&new_root);
 }

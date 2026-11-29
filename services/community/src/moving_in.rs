@@ -15,17 +15,19 @@
 use std::collections::HashMap;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
 use didcomm_agent::{Agent, AgentError, Identity};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use wyvrn_service::db::{Db, Location, Schema, Value as Cell};
 
 use crate::config::Config;
-use crate::moving::{plain_path, piece_hash, row_cells, table_hash, Code, Manifest, LONG_FORMS, MOST_PIECE_BYTES, PIURI, STORES};
+use crate::moving::{plain_path, piece_hash, row_cells, table_hash, Code, Manifest, LONG_FORMS, MOST_PIECE_BYTES, MOST_WINDOW, PIURI, STORES};
 use crate::serve::Stores;
 
 /// What is held of a move, in each store it fills.
@@ -180,7 +182,7 @@ pub async fn move_in(config: &Config, to: &Stores, code: Option<&str>, options: 
     };
     let agent = Agent::new(Identity::from_json(&session.identity)?)?;
     tracing::info!(community = %session.community, as_did = %agent.did(), "moving a community here");
-    let mut asking = Asking { agent: &agent, to: session.community.clone(), patience: options.patience };
+    let mut asking = Asking { agent: Arc::new(agent), to: session.community.clone(), patience: options.patience };
 
     // The transfer, and its manifest once it is ready.
     if session.state == "requested" {
@@ -213,7 +215,8 @@ pub async fn move_in(config: &Config, to: &Stores, code: Option<&str>, options: 
             if answer["body"]["state"] == "ready" {
                 session.manifest = Some(manifest_of(&answer["body"])?);
             } else {
-                let wait = answer["body"]["retry_after"].as_u64().unwrap_or(2).clamp(1, 60);
+                // 0 is "ask again now": the next get-manifest is held until it is ready.
+                let wait = answer["body"]["retry_after"].as_u64().unwrap_or(2).min(60);
                 tokio::time::sleep(Duration::from_secs(wait)).await;
             }
         }
@@ -237,65 +240,116 @@ pub async fn move_in(config: &Config, to: &Stores, code: Option<&str>, options: 
     }
     let mut taken = 0usize;
     if session.state == "receiving" {
-        // The tables, a piece at a time: what is held already isn't asked again.
+        // What is still to be asked for, in the order it is kept: the tables'
+        // pieces not held, then the files from where each left off. Up to the
+        // manifest's `window` are asked at once, each on its own task, and the
+        // answers are taken in that order, so a file is still written from its
+        // start and what is held is still where a run picks up.
+        let files_dir = config.files.as_ref().map(|files| files.dir.clone());
+        let mut asked: Vec<(Value, fn(&Value) -> anyhow::Result<()>)> = Vec::new();
+        // An empty table's one piece is known from the manifest (no rows): not
+        // asked for, but kept as taken, a store's all at once.
+        for (name, db) in &stores {
+            let empty: Vec<&str> = manifest.tables.iter().filter(|table| table.store == *name && table.rows == 0 && table.pieces == 1).map(|table| table.name.as_str()).collect();
+            keep_empty(db, &empty)?;
+        }
+        let mut tables_held = Vec::new();
         for table in &manifest.tables {
             let db = stores.get(table.store.as_str()).ok_or_else(|| anyhow::anyhow!("this server keeps no {} store", table.store))?;
             let held = held_pieces(db, &table.name)?;
-            for number in 0..table.pieces {
-                if held.contains_key(&number) {
-                    continue;
-                }
+            for number in (0..table.pieces).filter(|number| !held.contains_key(number)) {
+                asked.push((json!({ "transfer": transfer, "store": table.store, "table": table.name, "piece": number }), check_rows));
+            }
+            tables_held.push(held);
+        }
+        let mut files_from = Vec::new();
+        for file in &manifest.files {
+            let dir = files_dir.clone().ok_or_else(|| anyhow::anyhow!("this server keeps no files ([files])"))?;
+            if progress(&own, &format!("f:{}", file.path))?.is_some() {
+                files_from.push(None);
+                continue;
+            }
+            let part = PathBuf::from(format!("{}{PART}", dir.join(&file.path).display()));
+            let had = std::fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0).min(file.size);
+            let from = had - had % manifest.piece_bytes;
+            let mut offset = from;
+            while offset < file.size {
+                asked.push((json!({ "transfer": transfer, "file": file.path, "offset": offset }), check_bytes));
+                offset += manifest.piece_bytes;
+            }
+            files_from.push(Some(from));
+        }
+        let window = manifest.window.clamp(1, MOST_WINDOW) as usize;
+        let mut answers = {
+            let asking = asking.clone();
+            futures_util::stream::iter(asked.into_iter().map(move |(body, check)| {
+                let asking = asking.clone();
+                tokio::spawn(async move { asking.ask_checked("get-piece", body, check).await })
+            }))
+            .buffered(window)
+        };
+        let mut next = async || -> anyhow::Result<Value> { answers.next().await.ok_or_else(|| anyhow::anyhow!("an answer went missing"))?? };
+
+        for (table, held) in manifest.tables.iter().zip(&tables_held) {
+            let db = stores.get(table.store.as_str()).ok_or_else(|| anyhow::anyhow!("this server keeps no {} store", table.store))?;
+            for number in (0..table.pieces).filter(|number| !held.contains_key(number)) {
                 if options.stop_after.is_some_and(|most| taken >= most) {
                     return Ok(Outcome::Stopped { pieces: taken });
                 }
-                let answer = asking.ask_checked("get-piece", json!({ "transfer": transfer, "store": table.store, "table": table.name, "piece": number }), |answer| check_rows(answer)).await?;
+                let answer = next().await?;
+                anyhow::ensure!(answer["body"]["table"] == table.name.as_str() && answer["body"]["piece"] == number, "the old server sent another piece than {}'s {number}", table.name);
                 keep_rows(db, &table.name, number, &answer["body"])?;
                 taken += 1;
             }
         }
         // The files, each beside its place until all of it is in and it checks.
-        let files_dir = config.files.as_ref().map(|files| files.dir.clone());
-        for file in &manifest.files {
+        for (file, from) in manifest.files.iter().zip(files_from) {
+            let Some(mut offset) = from else { continue };
             let dir = files_dir.clone().ok_or_else(|| anyhow::anyhow!("this server keeps no files ([files])"))?;
-            let done = format!("f:{}", file.path);
-            if progress(&own, &done)?.is_some() {
-                continue;
-            }
             let place = dir.join(&file.path);
             let part = PathBuf::from(format!("{}{PART}", place.display()));
             if let Some(parent) = place.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let mut offset = std::fs::metadata(&part).map(|meta| meta.len()).unwrap_or(0);
-            offset -= offset % manifest.piece_bytes;
             let mut writing = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&part)?;
             writing.set_len(offset)?;
+            writing.seek(SeekFrom::Start(offset))?;
+            // Hashed as it is written, when it is written from its start.
+            let mut hashing = (offset == 0).then(Sha256::new);
             while offset < file.size {
                 if options.stop_after.is_some_and(|most| taken >= most) {
                     return Ok(Outcome::Stopped { pieces: taken });
                 }
-                let answer = asking.ask_checked("get-piece", json!({ "transfer": transfer, "file": file.path, "offset": offset }), check_bytes).await?;
+                let answer = next().await?;
+                anyhow::ensure!(answer["body"]["file"] == file.path.as_str() && answer["body"]["offset"].as_u64() == Some(offset), "the old server sent another piece of {}", file.path);
                 let bytes = attachment_bytes(&answer)?;
-                anyhow::ensure!(answer["body"]["offset"].as_u64() == Some(offset), "the old server sent another piece of {}", file.path);
-                writing.seek(SeekFrom::Start(offset))?;
+                anyhow::ensure!(!bytes.is_empty() && (bytes.len() as u64 == manifest.piece_bytes || offset + bytes.len() as u64 == file.size), "the old server sent a piece of {} of the wrong size", file.path);
                 writing.write_all(&bytes)?;
                 writing.sync_data()?;
+                if let Some(hash) = hashing.as_mut() {
+                    hash.update(&bytes);
+                }
                 offset += bytes.len() as u64;
                 taken += 1;
-                anyhow::ensure!(!bytes.is_empty() || offset == file.size, "the old server sent nothing of {}", file.path);
             }
             drop(writing);
-            let mut hash = Sha256::new();
-            std::io::copy(&mut std::fs::File::open(&part)?, &mut hash)?;
-            let got = hex(&hash.finalize());
+            let got = match hashing {
+                Some(hash) => hex(&hash.finalize()),
+                None => {
+                    let mut hash = Sha256::new();
+                    std::io::copy(&mut std::fs::File::open(&part)?, &mut hash)?;
+                    hex(&hash.finalize())
+                }
+            };
             if got != file.sha256 {
                 std::fs::remove_file(&part)?;
                 anyhow::bail!("{} came in other than the manifest says (its hash doesn't match): run again to take it again", file.path);
             }
             anyhow::ensure!(!place.exists(), "{} is there already", place.display());
             std::fs::rename(&part, &place)?;
-            note(&own, &done, &got)?;
+            note(&own, &format!("f:{}", file.path), &got)?;
         }
+        drop(next);
 
         // Everything checked against the manifest before the keys are asked for.
         for table in &manifest.tables {
@@ -472,15 +526,33 @@ fn keep_rows(db: &Db, table: &str, number: u64, body: &Value) -> anyhow::Result<
     Ok(())
 }
 
+/// The empty tables `names` kept as taken: each one piece of no rows.
+fn keep_empty(db: &Db, names: &[&str]) -> anyhow::Result<()> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let hash = hex(&piece_hash(&[]));
+    db.lock().as_they_are(|s| {
+        s.transaction(|s| {
+            for name in names {
+                s.execute("INSERT OR IGNORE INTO wyvrn_moving_in (what, value) VALUES (?1, ?2)", &[Cell::Text(format!("t:{name}:0")), Cell::Text(hash.clone())])?;
+            }
+            Ok::<_, wyvrn_service::db::Error>(())
+        })
+    })?;
+    Ok(())
+}
+
 /// Asking the old server, again and again while it fails for a while.
-struct Asking<'a> {
-    agent: &'a Agent,
+#[derive(Clone)]
+struct Asking {
+    agent: Arc<Agent>,
     to: String,
     patience: Duration,
 }
 
-impl Asking<'_> {
-    async fn ask(&mut self, kind: &str, body: Value) -> anyhow::Result<Value> {
+impl Asking {
+    async fn ask(&self, kind: &str, body: Value) -> anyhow::Result<Value> {
         self.ask_checked(kind, body, |_| Ok(())).await
     }
 
@@ -488,7 +560,7 @@ impl Asking<'_> {
     /// is the end of it, but being told to wait; anything else (a dropped
     /// connection, a timeout, a piece that came in changed) is tried again, waiting
     /// longer each time, for up to `patience`.
-    async fn ask_checked(&mut self, kind: &str, body: Value, check: impl Fn(&Value) -> anyhow::Result<()>) -> anyhow::Result<Value> {
+    async fn ask_checked(&self, kind: &str, body: Value, check: impl Fn(&Value) -> anyhow::Result<()>) -> anyhow::Result<Value> {
         let started = Instant::now();
         let mut wait = Duration::from_millis(500);
         loop {
