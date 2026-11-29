@@ -83,6 +83,12 @@ pub struct AppState {
     /// How an issuer's DID document and status list are fetched, to check a linked
     /// account (claims.rs): [`fetch_small_json`] unless a test serves them.
     pub fetch_json: std::sync::RwLock<Option<JsonFetch>>,
+    /// What moving the community to another server (community-move/1.0) needs of
+    /// whoever runs it: a single server's own, or its host's (moving.rs). None for
+    /// a server that can't send it anywhere.
+    pub departure: Option<Arc<dyn crate::moving::Departure>>,
+    /// A move going on: what is kept of it in memory (moving.rs).
+    pub moving_out: crate::moving::Sending,
 }
 
 /// Gets a URL's JSON, as [`fetch_small_json`] does.
@@ -113,6 +119,8 @@ impl AppState {
             web: None,
             clients: Default::default(),
             fetch_json: Default::default(),
+            departure: None,
+            moving_out: Default::default(),
         }
     }
 
@@ -273,7 +281,9 @@ pub fn build_agent_for(config: &Config, identity: Identity, profile_env: Option<
         .with_protocol(community::MESSAGE_PINS, &["participant"])
         // A member that speaks as its public address is followed there (community/1.0,
         // "A member may move to its public address").
-        .with_protocol(wyvrn_service::named::DID_HOSTING, &[wyvrn_service::named::CORRESPONDENT]);
+        .with_protocol(wyvrn_service::named::DID_HOSTING, &[wyvrn_service::named::CORRESPONDENT])
+        // Moved to another server, server to server (moving.rs).
+        .with_protocol(crate::moving::PIURI, &["sender"]);
     // Voice channels, where the server has them; and the live connection they
     // need, listed after the address messages are posted to.
     let features = if config.voice.is_some() { features.with_protocol(voice::PIURI, &["server"]) } else { features };
@@ -449,6 +459,15 @@ fn send_later(state: &Arc<AppState>, did: String, message: Value) {
     });
 }
 
+/// Every joined member sent the community as it stands now (its `moving`, its
+/// `moved_to`), from the address it speaks as.
+pub fn tell_members_community(state: &Arc<AppState>) -> anyhow::Result<()> {
+    for (did, notice) in state.community.community_notices()? {
+        send_later(state, did, notice);
+    }
+    Ok(())
+}
+
 /// Begins a move to another server, or calls it off, and tells every joined member
 /// (community/1.0's "Hosted communities, and moving"). Sent unasked, so from the
 /// address the community speaks as, with the `from_prior` that brings whoever knew
@@ -481,6 +500,11 @@ impl Service for CommunityService {
     /// anything here reads it, and the answer into member ids for whoever asked.
     async fn answer(&self, incoming: &Incoming<'_>) -> anyhow::Result<Option<Value>> {
         let state = &self.0;
+        // A server moving the community away (community-move/1.0): its own
+        // exchange, with nobody's member ids in it, and answered while moving.
+        if incoming.received.message_type().starts_with(crate::moving::PIURI) {
+            return crate::moving::answer(state, incoming.received).await;
+        }
         let mut received = incoming.received.clone();
         if let Some(sender) = &received.sender {
             received.message = state.community.untold_dids_dropped(sender, &received.message)?;

@@ -111,6 +111,9 @@ pub struct Opening {
     pub assistant: Option<Assistant>,
     /// Pages its host adds for its owner alone (see `AppState::owner_pages`).
     pub owner_pages: Option<Arc<dyn wyvrn_service::admin::Pages>>,
+    /// What moving it to another server needs of whoever runs it
+    /// (community-move/1.0, moving.rs); none, and it can't be moved so.
+    pub departure: Option<Arc<dyn crate::moving::Departure>>,
 }
 
 /// A community, opened: its state, which [`server::router`] serves, and its hold
@@ -167,6 +170,7 @@ pub async fn open(config: &Config, stores: &Stores, opening: Opening) -> anyhow:
         None => rooms,
     };
     state.owner_pages = opening.owner_pages;
+    state.departure = opening.departure;
     state.web = web;
     // Read whether or not the web view is on (WYV-98).
     state.clients = crate::clients::Clients::new(&config.trusted_proxies())?;
@@ -215,10 +219,15 @@ pub async fn serve(config: Config, assistant: Option<Assistant>) -> anyhow::Resu
     wyvrn_service::logging::init();
 
     let stores = Stores::from_env(&config)?;
+    // Moving here from another server first (COMMUNITY_MOVE_CODE), or carrying on
+    // with a move that was stopped: before the keys are made, which would make it
+    // an empty community at the address.
+    move_in_first(&config, &stores).await?;
     // A public address at a DID host, if it is set to hold one (COMMUNITY_PUBLIC_ADDRESS):
     // taken up once the service is serving, and kept up to date from then on.
     let address = Address::from_env("COMMUNITY")?;
-    let opening = Opening { profile_env: Some("COMMUNITY"), address, voice_tokens: String::new(), assistant, owner_pages: None };
+    let departure = Arc::new(crate::moving::Standalone::new(config.clone(), stores.clone()));
+    let opening = Opening { profile_env: Some("COMMUNITY"), address, voice_tokens: String::new(), assistant, owner_pages: None, departure: Some(departure.clone()) };
     let Opened { state, holding } = open(&config, &stores, opening).await?;
     if let Some(mediator) = &config.mediator {
         wyvrn_service::mediator::register(&state.agent, mediator).await?;
@@ -229,7 +238,14 @@ pub async fn serve(config: Config, assistant: Option<Assistant>) -> anyhow::Resu
         tracing::warn!("nobody is let in yet: set COMMUNITY_ADMINS, or run `wyvrn-community add <did> admin`");
     }
     if let Some(holding) = holding {
-        tokio::spawn(holding.run());
+        let store = &state.community.store;
+        if store.setting(crate::moving::MOVED_TO_SETTING)?.is_some() {
+            // Moved away: the address is the new server's to write.
+            tracing::warn!("this community has moved away: read-only here, and its address left to the new server (`wyvrn-community remove-moved` removes it)");
+        } else {
+            let task = if crate::moving::outgoing(store)?.is_some() { tokio::spawn(holding.keep_speaking()) } else { tokio::spawn(holding.run()) };
+            *departure.holding.lock().unwrap_or_else(|p| p.into_inner()) = Some(task.abort_handle());
+        }
     }
     tokio::spawn(server::run_deliveries(state.clone()));
     tokio::spawn(crate::outgoing::run_outgoing(state.clone()));
@@ -246,6 +262,39 @@ pub async fn serve(config: Config, assistant: Option<Assistant>) -> anyhow::Resu
     // The same proxies as every other limit by address here (WYV-73's DID fetches).
     let proxies = wyvrn_service::client_address::Proxies::parse(&config.trusted_proxies())?;
     wyvrn_service::http::serve_with(&config.server.bind, server::router(state), proxies).await
+}
+
+/// The move to this server, if one is to be made or carried on: with the code in
+/// `COMMUNITY_MOVE_CODE` (or the file `COMMUNITY_MOVE_CODE_FILE` names), while the
+/// server holds no keys yet. Once it has them the code is nothing to it.
+pub async fn move_in_first(config: &Config, stores: &Stores) -> anyhow::Result<()> {
+    let code = match std::env::var("COMMUNITY_MOVE_CODE_FILE").ok().filter(|path| !path.trim().is_empty()) {
+        Some(path) => Some(std::fs::read_to_string(path.trim()).context("COMMUNITY_MOVE_CODE_FILE")?),
+        None => std::env::var("COMMUNITY_MOVE_CODE").ok(),
+    }
+    .map(|code| code.trim().to_string())
+    .filter(|code| !code.is_empty());
+    let held = wyvrn_service::identity::load(&stores.community, &config.identity.path, "community")?.is_some();
+    let going_on = crate::moving_in::in_progress(stores)?;
+    if held && !going_on {
+        if code.is_some() {
+            tracing::warn!("COMMUNITY_MOVE_CODE is set, and this server holds its community already: the code is nothing to it now, remove it");
+        }
+        return Ok(());
+    }
+    if code.is_none() && !going_on {
+        return Ok(());
+    }
+    loop {
+        match crate::moving_in::move_in(config, stores, code.as_deref(), Default::default()).await? {
+            crate::moving_in::Outcome::Done { tables, rows, files, did, handed_off, .. } => {
+                tracing::warn!(%did, tables, rows, files, handed_off, "the community moved here: serving it now. Point its domain here, and remove COMMUNITY_MOVE_CODE");
+                crate::moving_in::files_to_bucket(config).await?;
+                return Ok(());
+            }
+            crate::moving_in::Outcome::Stopped { .. } => continue,
+        }
+    }
 }
 
 /// The seed of `identity`'s Ed25519 key, from its saved form.

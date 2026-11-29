@@ -424,7 +424,10 @@ impl Host {
             )),
             Arc::new(crate::buckets::OwnBucketPage { host: self.me.clone(), community: record.name.clone() }),
         ));
-        let opening = Opening { profile_env: None, address: self.address(&record.name)?, voice_tokens: format!("{}.", record.name), assistant: None, owner_pages: Some(owner_pages) };
+        // Moved away, its address is the new server's: not spoken as, nor written, here.
+        let address = if record.state == State::MovedOut { None } else { self.address(&record.name)? };
+        let departure: Arc<dyn wyvrn_community::moving::Departure> = Arc::new(crate::moving::HostDeparture { host: self.me.clone(), community: record.name.clone() });
+        let opening = Opening { profile_env: None, address, voice_tokens: format!("{}.", record.name), assistant: None, owner_pages: Some(owner_pages), departure: Some(departure) };
         let Opened { state, holding } = serve::open(&config, &stores, opening).await?;
         // The long forms the registry's own shortening wrote down for this
         // community's members, in its table rather than theirs (until it kept to
@@ -437,7 +440,7 @@ impl Host {
         // Whether the host is full, as every community here is told (WYV-22).
         let _ = state.community.host_full.set(self.full.clone());
         // What the host says of it stands over what it says of itself.
-        state.community.set_moving(record.state == State::Moving)?;
+        state.community.set_moving(record.state.read_only())?;
         let mut tasks = vec![
             tokio::spawn(server::run_deliveries(state.clone())),
             tokio::spawn(server::run_pruning(state.clone())),
@@ -519,7 +522,7 @@ impl Host {
         // Deleted or moved, and kept as long as it was to be: gone for good.
         match self.registry.all() {
             Ok(all) => {
-                for record in all.into_iter().filter(|r| matches!(r.state, State::Deleted | State::Moved) && r.sealed_until.is_some_and(|until| until <= now)) {
+                for record in all.into_iter().filter(|r| matches!(r.state, State::Deleted | State::Moved | State::MovedOut) && r.sealed_until.is_some_and(|until| until <= now)) {
                     if let Err(error) = self.purge(&record) {
                         tracing::warn!(community = %record.name, error = %format!("{error:#}"), "couldn't purge a community whose time ran out");
                     }
@@ -738,7 +741,7 @@ impl Host {
         if !state.served() {
             self.unload(name);
         } else if let Some(tenant) = self.loaded(name) {
-            server::set_moving(&tenant.state, state == State::Moving)?;
+            server::set_moving(&tenant.state, state.read_only())?;
         }
         Ok(true)
     }

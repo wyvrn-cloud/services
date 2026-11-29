@@ -1730,6 +1730,28 @@ impl Session<'_> {
         }
     }
 
+    /// At most `limit` rows of `table` from the `offset`th on, as [`Session::dump`]
+    /// reads them, in the order they were written: the same rows each time it is
+    /// asked of a store nothing writes to (community-move/1.0 cuts its pieces so,
+    /// from a snapshot). SQLite only: its rows have an order of their own (`rowid`),
+    /// and MySQL's don't.
+    pub fn dump_page(&mut self, table: &str, offset: usize, limit: usize) -> Result<(Vec<String>, Vec<Vec<Value>>)> {
+        let sql = match self.naming {
+            Some(naming) => renamed(&format!("SELECT * FROM \"{table}\" ORDER BY rowid LIMIT {limit} OFFSET {offset}"), naming),
+            None => format!("SELECT * FROM \"{table}\" ORDER BY rowid LIMIT {limit} OFFSET {offset}"),
+        };
+        match &mut *self.backend {
+            Backend::Sqlite(connection) => {
+                let mut statement = connection.prepare(&sql)?;
+                let columns: Vec<String> = statement.column_names().into_iter().map(str::to_string).collect();
+                let count = columns.len();
+                let rows = statement.query_map([], |row| from_sqlite(row, count))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok((columns, rows.into_iter().map(|row| row.0).collect()))
+            }
+            _ => Err(Error::Other("a table is read a page at a time only from SQLite".into())),
+        }
+    }
+
     /// Says a statement as it is written, its table names untouched.
     fn as_written(&mut self, sql: &str, params: &[Value]) -> Result<Outcome> {
         let naming = self.naming.take();

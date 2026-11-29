@@ -118,6 +118,11 @@ pub struct PathConfig {
 pub struct HostConfig {
     /// Who may make, change and remove communities here: DIDs, or public addresses.
     pub admins: Vec<String>,
+    /// How many days a community that moved to another server over DIDComm
+    /// (community-move/1.0) stays here read-only, saying where it went, before it
+    /// is removed for good: 7 unless set (`COMMUNITY_HOST_MOVED_OUT_DAYS`); 0
+    /// keeps it until a host admin removes it.
+    pub moved_out_days: Option<u32>,
     /// The domain of the DID host each community holds its public address at
     /// (`community:<name>`); empty for none.
     pub did_host: String,
@@ -288,6 +293,9 @@ impl Config {
         }
         if let Some(issuers) = env("COMMUNITY_HOST_LINKED_ACCOUNT_ISSUERS") {
             config.host.linked_account_issuers = dids(&issuers);
+        }
+        if let Some(days) = env("COMMUNITY_HOST_MOVED_OUT_DAYS") {
+            config.host.moved_out_days = Some(days.parse().map_err(|_| anyhow::anyhow!("COMMUNITY_HOST_MOVED_OUT_DAYS is a number of days"))?);
         }
         if let Some(did_host) = env("COMMUNITY_HOST_DID_HOST") {
             config.host.did_host = did_host;

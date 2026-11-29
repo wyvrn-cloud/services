@@ -108,7 +108,7 @@ impl Pages for AppState {
             id: COMMUNITIES,
             title: "Communities",
             summary: "Every community kept here; make one, set what it may hold, suspend or remove it.",
-            events: &["create", "suspend", "resume", "delete", "restore", "limits", "move", "handed", "creating", "code", "revoke_code", "backup"],
+            events: &["create", "suspend", "resume", "delete", "restore", "limits", "move", "handed", "creating", "code", "revoke_code", "backup", "keep"],
         }]
     }
 
@@ -185,6 +185,13 @@ impl Pages for AppState {
                     row.push(button("Remove", "delete", named.clone()));
                 }
                 State::Deleted | State::Moved => row.push(button("Restore", "restore", named.clone())),
+                // Moved to another server over DIDComm, and read-only here a while.
+                State::MovedOut => {
+                    if record.sealed_until.is_some() {
+                        row.push(button("Keep it", "keep", named.clone()));
+                    }
+                    row.push(button("Remove", "delete", named.clone()));
+                }
             }
             items.push(json!({ "type": "row", "children": row }));
             // Its DIDs, to copy (asked 2026-11-18: only the URL was shown, and
@@ -327,6 +334,10 @@ impl Pages for AppState {
             "backup" => {
                 let made = tokio::task::block_in_place(|| host.back_up(&name, now)).map_err(|error| format!("It couldn't be backed up: {error}"))?;
                 format!("{name} is backed up: {}", made.display())
+            }
+            "keep" if record.state == State::MovedOut => {
+                host.set_state(&name, State::MovedOut, None).map_err(failed)?;
+                format!("{name} is kept here, read-only, until it is removed.")
             }
             "handed" if record.state == State::Moving => {
                 host.exports.forget(&name);

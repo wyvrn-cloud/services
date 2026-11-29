@@ -833,6 +833,10 @@ impl Community {
             }
             if self.moving()? {
                 body["moving"] = json!(true);
+                // Moved, and this a read-only copy: where it is now (community-move/1.0).
+                if let Some(moved) = self.store.setting(crate::moving::MOVED_TO_SETTING)?.and_then(|text| serde_json::from_str::<Value>(&text).ok()) {
+                    body["moved_to"] = moved;
+                }
             }
             if let Some(url) = &self.web_url {
                 body["web"] = crate::web::community_body(url, &self.store);

@@ -53,6 +53,7 @@ wyvrn-community-host create <name> <owner-did> [sqlite|mysql-db|mysql-shared] [<
 wyvrn-community-host list
 wyvrn-community-host suspend|resume|delete|restore <name>
 wyvrn-community-host limits <name> <members> <channels>
+wyvrn-community-host move-code|move-status|move-cancel|keep <name>
 ```
 
 A community's owner is its first admin. A removed community is kept for 30 days and can be restored until then.
@@ -86,6 +87,10 @@ A community's owner (its owner in community/1.0's sense, which follows them when
 4. The host checks every minute. Once the address no longer names this copy, it is stopped and kept for 30 days (`moved`), and a host admin can restore it. Without a DID host, a host admin marks it handed over.
 
 Called off before then, it is open here again as it was.
+
+### Server to server, with a migration code
+
+The same page has **Make a migration code** ([community-move/1.0](https://github.com/wyvrn-cloud/protocols/blob/master/protocols/community-move/1.0/readme.md)), as has a host admin's `wyvrn-community-host move-code <name> [<minutes>]`. The owner starts their own `wyvrn-community` with `COMMUNITY_MOVE_CODE` set to it (see its README): it takes the community straight from here over DIDComm, files brought down from any bucket on the way. Nothing changes here until the code is used; from then the community is `moving` (read-only, members told), and once the new server has everything and its keys, `moved-out`: still served here, read-only, its `community` naming where it went, without its public address (the new server's to write), for `[host] moved_out_days` (7; `COMMUNITY_HOST_MOVED_OUT_DAYS`; 0 keeps it until removed), and then removed for good by housekeeping. A host admin keeps it longer with **Keep it** on the admin page or `keep <name>`, or removes it sooner. `move-status <name>` says where a move stands; `move-cancel <name>`, or the owner's **Call it off**, opens it again.
 
 ## Limits
 

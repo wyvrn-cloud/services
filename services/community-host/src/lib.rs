@@ -30,6 +30,7 @@ pub mod export;
 pub mod expressions;
 pub mod history;
 pub mod import;
+pub mod moving;
 pub mod registry;
 pub mod server;
 pub mod tenants;

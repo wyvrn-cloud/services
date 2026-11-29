@@ -1,0 +1,373 @@
+//! A community moved from one server to another over DIDComm
+//! (community-move/1.0): two servers run here, the old one serving its HTTP
+//! endpoint, the new one pulling everything from it. On SQLite always; into and
+//! out of MySQL or MariaDB too where WYVRN_TEST_DATABASE_URL names a server
+//! (`mysql://user:password@host:port`, or `mariadb://`).
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use sha2::{Digest, Sha256};
+use wyvrn_community::{
+    config::Config,
+    moving::{self, Standalone},
+    moving_in::{self, Options, Outcome},
+    serve::{self, Opening, Stores},
+    server::AppState,
+    store::Role,
+};
+use wyvrn_service::db::Location;
+use wyvrn_service::now;
+
+fn unique() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!("{}_{}_{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(), NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+fn folder(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("wyvrn-move-{name}-{}", unique()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A single server's configuration at `root`, reached at `url`.
+fn config(root: &Path, url: &str) -> Config {
+    let path = root.join("default.toml");
+    let at = |rest: &str| root.join(rest).display().to_string();
+    std::fs::write(
+        &path,
+        format!(
+            "[server]\nbind = \"127.0.0.1:0\"\npublic_url = {url:?}\n\n[identity]\npath = {:?}\n\n[store]\npath = {:?}\n\n[community]\nname = \"The Workshop\"\n\n[stickers]\npath = {:?}\n\n[files]\ndir = {:?}\n",
+            at("data/identity.json"),
+            at("data/community.sqlite"),
+            at("data/stickers.sqlite"),
+            at("data/files"),
+        ),
+    )
+    .unwrap();
+    Config::load(&path).unwrap()
+}
+
+/// Its stores as SQLite files, as its configuration names them.
+fn files_of(root: &Path) -> Stores {
+    Stores {
+        community: Location::Sqlite(root.join("data/community.sqlite")),
+        stickers: Some(Location::Sqlite(root.join("data/stickers.sqlite"))),
+        files: Some(Location::Sqlite(root.join("data/files/files.sqlite"))),
+    }
+}
+
+/// A database of its own on the test MySQL server, if there is one.
+fn mysql_database(what: &str) -> Option<Location> {
+    let server = std::env::var("WYVRN_TEST_DATABASE_URL").ok().filter(|url| !url.is_empty())?.replacen("mariadb://", "mysql://", 1);
+    use mysql::prelude::Queryable;
+    let database = format!("wyvrn_test_move_{what}_{}", unique());
+    let mut admin = mysql::Conn::new(mysql::Opts::from_url(&server).unwrap()).unwrap();
+    admin.query_drop(format!("CREATE DATABASE {database}")).unwrap();
+    Some(Location::MySql(format!("{}/{database}", server.trim_end_matches('/'))))
+}
+
+/// The old server, serving at its address.
+struct Old {
+    state: Arc<AppState>,
+    config: Config,
+    stores: Stores,
+    listener_at: std::net::SocketAddr,
+    serving: tokio::task::JoinHandle<()>,
+}
+
+/// The pieces a test's move is cut into: small, so a table and a file are several.
+const PIECE: usize = 16 * 1024;
+
+async fn open_old(config: &Config, stores: &Stores, listener: tokio::net::TcpListener) -> Old {
+    let mut departure = Standalone::new(config.clone(), stores.clone());
+    departure.piece_bytes = PIECE;
+    let opening = Opening { departure: Some(Arc::new(departure)), ..Default::default() };
+    let opened = serve::open(config, stores, opening).await.unwrap();
+    let state = opened.state;
+    let listener_at = listener.local_addr().unwrap();
+    let app = wyvrn_community::server::router(state.clone());
+    let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Old { state, config: config.clone(), stores: stores.clone(), listener_at, serving }
+}
+
+impl Old {
+    /// Stopped and started again at the same address, from what it keeps.
+    async fn restart(self) -> Old {
+        self.serving.abort();
+        let _ = self.serving.await;
+        drop(self.state);
+        let listener = loop {
+            match tokio::net::TcpListener::bind(self.listener_at).await {
+                Ok(listener) => break listener,
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        };
+        open_old(&self.config, &self.stores, listener).await
+    }
+
+    fn code(&self, valid_for: i64) -> moving::Code {
+        moving::make_code(&self.state.community.store, &self.state.agent.did(), &self.config.server.public_url, valid_for, now()).unwrap()
+    }
+}
+
+/// A community with members, a channel and posts, packs, and files (one of
+/// several pieces), kept at `stores`.
+async fn old_server(root: &Path, stores: Stores) -> Old {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let config = config(root, &url);
+    std::fs::create_dir_all(root.join("data/files")).unwrap();
+    let old = open_old(&config, &stores, listener).await;
+    let store = &old.state.community.store;
+    store.set_member("did:peer:2.ana", Role::Admin, 1).unwrap();
+    for n in 0..120 {
+        store.set_member(&format!("did:peer:2.member{n}"), Role::Member, 2).unwrap();
+    }
+    store.add_channel("general", "general", "Everything", "did:peer:2.ana", 3).unwrap();
+    let ana = store.member("did:peer:2.ana").unwrap().unwrap();
+    for n in 0..300 {
+        store.add_post("general", &format!("p{n}"), &format!("Post {n}: {}", "words ".repeat(n % 40)), &ana, None, None, 10 + n as i64).unwrap();
+    }
+    wyvrn_stickers::store::Store::open(stores.stickers.as_ref().unwrap()).unwrap().set_reserved_names(Some(&["workshop".to_string()])).unwrap();
+    let files = old.state.community.files.as_ref().unwrap();
+    files.keep_bytes("did:peer:2.ana", "small.txt", "text/plain", b"a small file", 20).unwrap();
+    files.keep_bytes("did:peer:2.ana", "big.bin", "application/octet-stream", &big_file(), 21).unwrap();
+    old
+}
+
+/// About 50 kB that doesn't repeat: four pieces of PIECE.
+fn big_file() -> Vec<u8> {
+    (0..50_000u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8).collect()
+}
+
+/// The new server: a configuration and stores of its own, nothing in them.
+fn new_server(root: &Path, stores: Option<Stores>) -> (Config, Stores) {
+    let config = config(root, "http://127.0.0.1:9/");
+    std::fs::create_dir_all(root.join("data/files")).unwrap();
+    (config, stores.unwrap_or_else(|| files_of(root)))
+}
+
+fn quick() -> Options {
+    Options { patience: Duration::from_secs(20), stop_after: None }
+}
+
+/// Every file under `dir` but the records' database, with its hash.
+fn hashes(dir: &Path) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if path.is_dir() {
+            found.extend(hashes(&path).into_iter().map(|(inner, hash)| (format!("{name}/{inner}"), hash)));
+        } else if !name.starts_with("files.sqlite") {
+            found.push((name, format!("{:x}", Sha256::digest(std::fs::read(&path).unwrap()))));
+        }
+    }
+    found.sort();
+    found
+}
+
+/// The new server holds all of the old one's community, and the old one is
+/// read-only, saying where it went.
+async fn moved_whole(old: &Old, config: &Config, stores: &Stores, outcome: Outcome) {
+    let Outcome::Done { handed_off, files, .. } = outcome else { panic!("not done: {outcome:?}") };
+    assert!(handed_off);
+    assert_eq!(files, 2);
+    let new = serve::open(config, stores, Opening::default()).await.unwrap();
+    let community = &new.state.community;
+    // The same keys, members, posts, packs and files.
+    assert_eq!(new.state.agent.identity().to_json().unwrap(), old.state.agent.identity().to_json().unwrap());
+    assert_eq!(community.store.members().unwrap().len(), 121);
+    assert_eq!(community.store.member("did:peer:2.ana").unwrap().unwrap().role, Role::Admin);
+    assert_eq!(community.store.post_by_id("p299").unwrap().unwrap().content, old.state.community.store.post_by_id("p299").unwrap().unwrap().content);
+    assert_eq!(community.store.channels().unwrap().len(), old.state.community.store.channels().unwrap().len());
+    assert_eq!(wyvrn_stickers::store::Store::open(stores.stickers.as_ref().unwrap()).unwrap().reserved_names().unwrap(), Some(vec!["workshop".to_string()]));
+    let (old_files, new_files) = (old.state.community.files.as_ref().unwrap(), community.files.as_ref().unwrap());
+    assert_eq!(new_files.host.store.every_file().unwrap().len(), old_files.host.store.every_file().unwrap().len());
+    assert_eq!(hashes(&config.files.as_ref().unwrap().dir), hashes(&old.config.files.as_ref().unwrap().dir));
+    // Served there, not moving, and nothing of the move left.
+    assert!(!community.moving().unwrap());
+    for setting in [moving::CODE_SETTING, moving::OUT_SETTING, moving::MOVED_TO_SETTING] {
+        assert_eq!(community.store.setting(setting).unwrap(), None, "{setting}");
+    }
+    assert!(!moving_in::in_progress(stores).unwrap());
+
+    // The old one: read-only, naming where it went, its snapshot gone.
+    let left = &old.state.community;
+    assert!(left.moving().unwrap());
+    let ana = left.store.member("did:peer:2.ana").unwrap().unwrap();
+    assert_eq!(left.community(&ana).unwrap()["moved_to"]["url"], config.server.public_url);
+    assert!(moving::outgoing(&left.store).unwrap().is_none());
+    assert!(std::fs::read_dir(moving::snapshots_beside(&old.config)).map(|dir| dir.count()).unwrap_or(0) == 0);
+    // And no new code is made there.
+    assert!(moving::make_code(&left.store, "did:x", "http://x/", 60, now()).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_community_moves_to_another_server_with_everything_and_the_old_one_stays_read_only() {
+    let root = folder("old");
+    let old = old_server(&root, files_of(&root)).await;
+    let code = old.code(600);
+    let new_root = folder("new");
+    let (config, stores) = new_server(&new_root, None);
+
+    let outcome = moving_in::move_in(&config, &stores, Some(&code.text()), quick()).await.unwrap();
+    moved_whole(&old, &config, &stores, outcome).await;
+
+    // The code is spent: another server with it is refused, and keeps nothing.
+    let other = folder("other");
+    let (config, stores) = new_server(&other, None);
+    let refused = moving_in::move_in(&config, &stores, Some(&code.text()), quick()).await.unwrap_err();
+    assert!(format!("{refused:#}").contains("e.p.req.handed-off"), "{refused:#}");
+    assert!(!moving_in::in_progress(&stores).unwrap());
+
+    // What is left of it removed by its operator.
+    old.serving.abort();
+    let said = moving::remove_moved(&old.config, &old.stores).unwrap();
+    assert!(said.contains("removed"), "{said}");
+    assert!(!old.config.identity.path.exists());
+    assert!(!root.join("data/community.sqlite").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_stopped_part_way_picks_up_where_it_left_off_after_either_side_restarts() {
+    let root = folder("old");
+    let old = old_server(&root, files_of(&root)).await;
+    let code = old.code(600);
+    let new_root = folder("new");
+    let (config, stores) = new_server(&new_root, None);
+
+    // Stopped after a few pieces, as if the new server had been stopped.
+    let stopped = moving_in::move_in(&config, &stores, Some(&code.text()), Options { stop_after: Some(5), ..quick() }).await.unwrap();
+    assert!(matches!(stopped, Outcome::Stopped { pieces: 5 }), "{stopped:?}");
+    assert!(moving_in::in_progress(&stores).unwrap());
+    assert!(old.state.community.moving().unwrap(), "read-only once the transfer began");
+    // Further on, into the files: a file part-way in.
+    let stopped = moving_in::move_in(&config, &stores, None, Options { stop_after: Some(30), ..quick() }).await.unwrap();
+    assert!(matches!(stopped, Outcome::Stopped { .. }), "{stopped:?}");
+
+    // The old server restarted meanwhile: the transfer, its snapshot and its
+    // manifest are what they were.
+    let old = old.restart().await;
+    // The rest, with no code: carried on from what is held.
+    let outcome = moving_in::move_in(&config, &stores, None, quick()).await.unwrap();
+    moved_whole(&old, &config, &stores, outcome).await;
+    // Nothing twice.
+    let new = wyvrn_community::store::Store::open(&stores.community).unwrap();
+    assert_eq!(new.members().unwrap().len(), 121);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_expired_replaced_or_used_code_is_refused_and_nothing_is_kept() {
+    let root = folder("old");
+    let old = old_server(&root, files_of(&root)).await;
+    let store = &old.state.community.store;
+    let refused = |error: anyhow::Error| {
+        let said = format!("{error:#}");
+        assert!(said.contains("code-refused"), "{said}");
+    };
+
+    // A wrong secret.
+    let mut wrong = old.code(600);
+    wrong.secret = "AAAA".repeat(10) + "AAA";
+    let (config, stores) = new_server(&folder("wrong"), None);
+    refused(moving_in::move_in(&config, &stores, Some(&wrong.text()), quick()).await.unwrap_err());
+    assert!(!moving_in::in_progress(&stores).unwrap());
+    assert!(!old.state.community.moving().unwrap(), "nothing begun");
+    // Five wrong secrets spend it: the right one is no good after.
+    for _ in 0..4 {
+        refused(moving_in::move_in(&config, &stores, Some(&wrong.text()), quick()).await.unwrap_err());
+    }
+    assert!(store.setting(moving::CODE_SETTING).unwrap().is_none(), "spent");
+
+    // Run out, by the old server's clock.
+    let mut expired = moving::make_code(store, &old.state.agent.did(), "http://x/", 60, now() - 120).unwrap();
+    expired.exp = now() + 600;
+    let error = moving_in::move_in(&config, &stores, Some(&expired.text()), quick()).await.unwrap_err();
+    assert!(format!("{error:#}").contains("run out"), "{error:#}");
+    // Run out by the new one's: not even asked.
+    let mut late = old.code(600);
+    late.exp = now() - 1;
+    assert!(format!("{:#}", moving_in::move_in(&config, &stores, Some(&late.text()), quick()).await.unwrap_err()).contains("run out"));
+
+    // Replaced by a newer one.
+    let first = old.code(600);
+    let second = old.code(600);
+    refused(moving_in::move_in(&config, &stores, Some(&first.text()), quick()).await.unwrap_err());
+
+    // Used by one server: refused to another while that one's transfer goes on.
+    let (config_a, stores_a) = new_server(&folder("first"), None);
+    let stopped = moving_in::move_in(&config_a, &stores_a, Some(&second.text()), Options { stop_after: Some(1), ..quick() }).await.unwrap();
+    assert!(matches!(stopped, Outcome::Stopped { .. }));
+    let (config_b, stores_b) = new_server(&folder("second"), None);
+    refused(moving_in::move_in(&config_b, &stores_b, Some(&second.text()), quick()).await.unwrap_err());
+    assert!(!moving_in::in_progress(&stores_b).unwrap());
+    let empty = wyvrn_community::store::Store::open(&stores_b.community).unwrap();
+    assert!(empty.members().unwrap().is_empty());
+    assert!(wyvrn_service::identity::load(&stores_b.community, &config_b.identity.path, "community").unwrap().is_none());
+
+    // Called off on the old server: open again, and the first server's carrying
+    // on is refused; given up there, it is empty again.
+    assert!(moving::cancel(&old.state).unwrap());
+    assert!(!old.state.community.moving().unwrap());
+    let error = moving_in::move_in(&config_a, &stores_a, None, quick()).await.unwrap_err();
+    assert!(format!("{error:#}").contains("transfer-unknown"), "{error:#}");
+    assert!(moving_in::abandon(&config_a, &stores_a).unwrap());
+    assert!(!moving_in::in_progress(&stores_a).unwrap());
+    assert!(wyvrn_community::store::Store::open(&stores_a.community).unwrap().members().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_comes_in_other_than_its_hash_says_is_not_kept() {
+    let root = folder("old");
+    let old = old_server(&root, files_of(&root)).await;
+    let code = old.code(600);
+    let (config, stores) = new_server(&folder("new"), None);
+    // The tables in, and the snapshot made.
+    let tables = 25;
+    moving_in::move_in(&config, &stores, Some(&code.text()), Options { stop_after: Some(tables), ..quick() }).await.unwrap();
+    let out = moving::outgoing(&old.state.community.store).unwrap().unwrap();
+    // A file of the snapshot changed under it (as a sender sending what it never
+    // described would): the same size, other bytes.
+    let manifest: moving::Manifest = serde_json::from_slice(&std::fs::read(out.snapshot.join("manifest.json")).unwrap()).unwrap();
+    let big = manifest.files.iter().find(|file| file.size > PIECE as u64).unwrap().clone();
+    let at = out.snapshot.join("files").join(&big.path);
+    let mut bytes = std::fs::read(&at).unwrap();
+    bytes[PIECE + 7] ^= 0xff;
+    std::fs::write(&at, &bytes).unwrap();
+    let error = moving_in::move_in(&config, &stores, None, quick()).await.unwrap_err();
+    assert!(format!("{error:#}").contains("hash doesn't match"), "{error:#}");
+    let place = config.files.as_ref().unwrap().dir.join(&big.path);
+    assert!(!place.exists(), "a file that doesn't check isn't kept");
+    assert!(wyvrn_service::identity::load(&stores.community, &config.identity.path, "community").unwrap().is_none(), "nor the keys asked for");
+    // Put right, it comes in whole.
+    bytes[PIECE + 7] ^= 0xff;
+    std::fs::write(&at, &bytes).unwrap();
+    let outcome = moving_in::move_in(&config, &stores, None, quick()).await.unwrap();
+    moved_whole(&old, &config, &stores, outcome).await;
+    assert_eq!(std::fs::read(&place).unwrap(), big_file());
+}
+
+/// Out of MySQL (or MariaDB) and into it: the old server's three stores in one
+/// database (`s_` and `f_`), the new one's each in a database of its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_community_moves_out_of_and_into_mysql() {
+    let Some(one) = mysql_database("old") else { return };
+    let root = folder("old");
+    let old_stores = Stores::beside(one.clone(), Some(one.clone()), Some(one));
+    let old = old_server(&root, old_stores).await;
+    let code = old.code(600);
+    let new_root = folder("new");
+    let stores = Stores::beside(mysql_database("community").unwrap(), Some(mysql_database("stickers").unwrap()), Some(mysql_database("files").unwrap()));
+    let (config, stores) = new_server(&new_root, Some(stores));
+    let stopped = moving_in::move_in(&config, &stores, Some(&code.text()), Options { stop_after: Some(7), ..quick() }).await.unwrap();
+    assert!(matches!(stopped, Outcome::Stopped { .. }));
+    let outcome = moving_in::move_in(&config, &stores, None, quick()).await.unwrap();
+    moved_whole(&old, &config, &stores, outcome).await;
+    // The keys in the database, where the server finds them with no file.
+    let held = wyvrn_service::identity::load_or_generate(&stores.community, &new_root.join("no-such-identity.json"), "community").unwrap();
+    assert_eq!(held.to_json().unwrap(), old.state.agent.identity().to_json().unwrap());
+}
