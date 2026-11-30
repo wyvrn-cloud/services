@@ -211,6 +211,9 @@ pub const TABS: &str = "ui:tabs";
 pub const LIST_DETAIL: &str = "ui:list-detail";
 pub const SAVE_BAR: &str = "ui:save-bar";
 
+/// A `member-or-role` field's value when a role was chosen: `role:` and its id.
+const ROLE_CHOSEN: &str = "role:";
+
 fn can_draw(flow: &Flow, capability: &str) -> bool {
     flow.data["capabilities"].as_array().is_some_and(|all| all.iter().any(|c| c == capability))
 }
@@ -597,7 +600,11 @@ impl Community {
         } else {
             button("Make private", "private", json!({}))
         });
-        for role in self.store.roles().map_err(failed)? {
+        // Everyone, and only the roles something is set for here; the rest are
+        // added by searching for them (below), as members are.
+        let roles = self.store.roles().map_err(failed)?;
+        let set_for = |id: &str| overrides.iter().any(|o| o.role == id && (!o.allow.is_empty() || !o.deny.is_empty()));
+        for role in roles.iter().filter(|role| role.id == EVERYONE_ROLE || set_for(&role.id)) {
             let said = overrides.iter().find(|o| o.role == role.id);
             let describe = |list: &[String]| list.iter().map(|p| label_of(p)).collect::<Vec<_>>().join(", ");
             let text = match said {
@@ -624,9 +631,22 @@ impl Community {
             };
             items.push(json!({ "type": "row", "children": [{ "type": "text", "text": text }, button("Edit", "edit", json!({ "member": o.did }))] }));
         }
+        // Who else it can be set for: a role ranked below this person's with
+        // nothing set here yet, or any member (community/1.0, "member-or-role").
+        let addable: Vec<Value> = roles
+            .iter()
+            .filter(|role| role.id != EVERYONE_ROLE && !set_for(&role.id) && powers.above(role.position))
+            .map(|role| {
+                let mut entry = json!({ "id": role.id, "name": role.name });
+                if let Some(color) = &role.color {
+                    entry["color"] = json!(color);
+                }
+                entry
+            })
+            .collect();
         items.push(json!({ "type": "form", "children": [
-            { "type": "text-input", "form-id": "member", "format": "member", "label": "Set it for one member: their member id", "placeholder": "m…", "required": true },
-            button("Set for them", "edit", json!({}))
+            { "type": "text-input", "form-id": "who", "format": "member-or-role", "roles": addable, "label": "Add a role or a member", "placeholder": "Search by name, or a member id", "required": true },
+            button("Add", "edit", json!({}))
         ] }));
         items.push(button("Done", "done", json!({})));
         Ok(Value::Array(items))
@@ -660,11 +680,16 @@ impl Community {
             }
         }
         fields.push(button("Save", "save", json!({})));
+        let mut form = json!({ "type": "form", "children": fields });
+        if can_draw(flow, SAVE_BAR) {
+            // Saved, or put back, from a bar at the top while it is changed.
+            form["save-bar"] = json!({ "event": "save" });
+        }
         let neither = if flow.data["member"].is_string() { "Neither ticked: as their roles give it here." } else { "Neither ticked: as the role has it everywhere." };
         Ok(json!([
             { "type": "title", "text": format!("{name} in {}", target.title) },
             { "type": "text", "text": neither },
-            { "type": "form", "children": fields },
+            form,
             button("Back", "back", json!({}))
         ]))
     }
@@ -1140,10 +1165,13 @@ impl Community {
                 self.audit(now, &flow.owner, "channel.permissions", Some(&target.key), Some(json!({ "role": EVERYONE_ROLE, said: on })));
                 true
             }
-            (CHANNEL_PERMISSIONS_FLOW, "roles", "edit") if input["member"].is_string() => {
+            (CHANNEL_PERMISSIONS_FLOW, "roles", "edit") if input["member"].is_string() || input["who"].as_str().is_some_and(|who| !who.trim().starts_with(ROLE_CHOSEN)) => {
                 // One member, by member id (made a DID on the way in); or an imported
                 // Discord author an override names already. No rank rule.
-                let did = input["member"].as_str().unwrap_or_default().trim().to_string();
+                let did = input["member"].as_str().or(input["who"].as_str()).unwrap_or_default().trim().to_string();
+                if did.is_empty() {
+                    return Err(refused("Choose a role or a member."));
+                }
                 let target = self.flow_target(&flow)?;
                 let named = self.store.member_overrides(&target.key).map_err(failed)?.iter().any(|o| o.did == did);
                 if !did.starts_with("did:") || (!named && self.store.member(&did).map_err(failed)?.is_none()) {
@@ -1156,7 +1184,7 @@ impl Community {
             }
             (CHANNEL_PERMISSIONS_FLOW, "roles", "edit") => {
                 flow.data.as_object_mut().map(|data| data.remove("member"));
-                let id = input["role"].as_str().unwrap_or_default();
+                let id = input["role"].as_str().or_else(|| input["who"].as_str().and_then(|who| who.trim().strip_prefix(ROLE_CHOSEN))).unwrap_or_default();
                 let role = self.store.role(id).map_err(failed)?.ok_or_else(|| refused("There is no such role."))?;
                 if role.id != EVERYONE_ROLE && !powers.above(role.position) {
                     return Err(not_allowed("You can only set this for roles ranked below your own."));

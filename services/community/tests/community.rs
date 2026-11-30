@@ -1856,13 +1856,18 @@ async fn a_channel_can_be_made_read_only_and_rank_limits_moderators() {
     // Read-only: members can't post; a role the channel allows still can.
     let opened = owner.workflow("start", json!({ "template_id": "channel-permissions", "instance_id": "c1", "context": { "channel": channel } })).await;
     assert_eq!(opened["body"]["state"], "roles", "{opened}");
+    // Listed: everyone, and only roles something is set for; the rest are offered to add.
+    let ui = opened["body"]["ui"].to_string();
+    assert!(ui.contains("everyone: as everywhere") && !ui.contains("Moderator: as everywhere"), "{opened}");
+    let adding = opened["body"]["ui"].as_array().unwrap().iter().find_map(|item| item["children"].as_array()?.iter().find(|c| c["format"] == "member-or-role").cloned()).expect("a field to add a role or member");
+    assert!(adding["roles"].as_array().unwrap().iter().any(|r| r["id"] == "moderator"), "{adding}");
     let locked = advance(&owner, "c1", "read_only", json!({})).await;
     assert!(locked["body"]["ui"].to_string().contains("Let everyone post"), "{locked}");
     assert_eq!(member.community("post", json!({ "channel": channel, "content": "hi" })).await["body"]["code"], "e.p.trust.not-authorized");
     let told = member.community("join", json!({})).await["body"].clone();
     assert_eq!(told["channels"][0]["read_only"], true);
     assert!(!told["channels"][0]["permissions"].as_array().unwrap().contains(&json!("post")));
-    advance(&owner, "c1", "edit", json!({ "role": "moderator" })).await;
+    advance(&owner, "c1", "edit", json!({ "who": "role:moderator" })).await;
     assert_eq!(advance(&owner, "c1", "save", json!({ "allow-post": true, "deny-post": true })).await["body"]["code"], "guard_failed");
     let saved = advance(&owner, "c1", "save", json!({ "allow-post": true })).await;
     assert!(saved["body"]["ui"].to_string().contains("Moderator: allows Post"), "{saved}");
