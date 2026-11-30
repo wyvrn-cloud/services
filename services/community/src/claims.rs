@@ -214,9 +214,18 @@ impl Store {
         Ok(rows.into_iter().filter_map(|(did, address, linked)| Some((did, address, serde_json::from_str::<Vec<Value>>(&linked).ok()?))).collect())
     }
 
-    /// Whether anything was imported under the Discord account `discord_id`.
+    /// Whether anything was imported under the Discord account `discord_id` and
+    /// is still to be taken over: posts, or what was kept of the account (its
+    /// roles, its overrides, discord_roles.rs) not yet given anyone. Most of a
+    /// server's members never posted in what was imported, and are still owed
+    /// their roles.
     pub fn has_imported_from(&self, discord_id: &str) -> wyvrn_service::db::Result<bool> {
-        Ok(self.db.lock().query_row("SELECT 1 FROM posts WHERE author_did = ?1 LIMIT 1", params![format!("{AUTHOR_PREFIX}{discord_id}")], |_| Ok(()))?.is_some())
+        let author = format!("{AUTHOR_PREFIX}{discord_id}");
+        if self.db.lock().query_row("SELECT 1 FROM posts WHERE author_did = ?1 LIMIT 1", params![author], |_| Ok(()))?.is_some() {
+            return Ok(true);
+        }
+        let kept = self.discord_account(discord_id)?.is_some() || !self.member_overrides_of(&author)?.is_empty();
+        Ok(kept && self.discord_given(discord_id)?.is_none())
     }
 
     pub fn claim(&self, discord_id: &str) -> wyvrn_service::db::Result<Option<Claim>> {

@@ -1040,4 +1040,31 @@ mod tests {
         assert!(store.give_discord_account("100", "did:example:ann", None, None, 3).unwrap().is_none(), "never again");
         assert_eq!(store.member_roles("did:example:ann").unwrap(), strings(&["art"]));
     }
+
+    #[test]
+    fn an_account_that_never_posted_is_still_taken_over_with_its_roles() {
+        // Most of a server's members never posted in what was imported: proven,
+        // they are given their roles all the same (seen 2026-11-29: no roles).
+        let store = Store::in_memory().unwrap();
+        store.save_role(&role(EVERYONE_ROLE, "everyone", 0)).unwrap();
+        store.save_role(&role("art", "Artists", 1)).unwrap();
+        store.set_member("did:example:ann", Role::Member, 1).unwrap();
+        assert!(!store.has_imported_from("100").unwrap(), "nothing kept of it yet");
+        store.set_discord_account(&DiscordAccount { discord_id: "100".into(), name: Some("ann".into()), bot: false, roles: strings(&["art"]) }, 1).unwrap();
+        assert!(store.has_imported_from("100").unwrap());
+        let community = Community::new(store, crate::config::CommunityConfig::default(), None).unwrap();
+        assert_eq!(community.proven_discord("did:example:ann", "100", 2).unwrap(), crate::claims::Proven::Claimed { changed: Vec::new(), had_asked: false });
+        assert_eq!(community.store.member_roles("did:example:ann").unwrap(), strings(&["art"]));
+        assert_eq!(community.store.claim("100").unwrap().unwrap().state, "claimed");
+        // Given, there is nothing more to take over.
+        assert!(!community.store.has_imported_from("100").unwrap());
+        assert_eq!(community.proven_discord("did:example:ann", "100", 3).unwrap(), crate::claims::Proven::Nothing);
+    }
+
+    #[test]
+    fn overrides_alone_are_something_to_take_over() {
+        let store = Store::in_memory().unwrap();
+        store.set_member_override("fan", &format!("{AUTHOR_PREFIX}300"), &strings(&["post"]), &[]).unwrap();
+        assert!(store.has_imported_from("300").unwrap());
+    }
 }
