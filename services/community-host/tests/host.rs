@@ -1013,6 +1013,13 @@ async fn an_owner_moves_their_community_to_their_own_server_with_a_migration_cod
     // Its DID too, to a member as to anyone: a server, not a person to mask.
     assert_eq!(told["body"]["moved_to"]["did"], opened.state.agent.did(), "{told}");
     assert!(told["body"]["moved_to"].get("member").is_none(), "{told}");
+    // Asked again (`join`, as an app asks where it stands), a member is told the
+    // same, and nothing changes; someone not let in is still refused.
+    let asked = member.community(&did, "join", json!({})).await;
+    assert_eq!(kind(&asked), "community", "{asked}");
+    assert_eq!(asked["body"]["moved_to"]["did"], opened.state.agent.did(), "{asked}");
+    let stranger = Peer::start().await;
+    assert_eq!(stranger.community(&did, "join", json!({})).await["body"]["code"], "e.p.req.moving");
     assert_eq!(told["body"]["moving"], true);
     // Opened again (without its address) and still answering, read-only.
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;

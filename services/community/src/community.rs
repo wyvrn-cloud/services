@@ -1671,6 +1671,14 @@ impl Community {
             if message_type == PROFILE {
                 return Ok(Outcome::default());
             }
+            // A member asking where they stand (`join`) lets nobody in: told, and
+            // nothing changed. It is how an app hears where a community that moved
+            // went (`moved_to`), past the one `community` sent at the hand-off.
+            if message_type == JOIN {
+                if let Some(member) = self.store.member(sender)? {
+                    return Ok(Outcome::reply(reply_to(message, COMMUNITY, self.community(&member)?)));
+                }
+            }
             return refuse(message, "e.p.req.moving", "This community is moving to another server. It can be read, and nothing changed, until it has.");
         }
         let Some(member) = self.store.member(sender)? else {
