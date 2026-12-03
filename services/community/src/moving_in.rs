@@ -581,8 +581,10 @@ struct Asking {
 /// it says it takes the community back (`return-ready`) is it read-only here,
 /// its public address's next entry written to name the old server (with this
 /// server's keys, which may update it now: they may have changed since it moved),
-/// and the old server told (`returned`), which opens it again there. Run with the
-/// server stopped; run again to carry on where it stopped. `to` is the old
+/// and the old server told (`returned`), which opens it again there. Run beside
+/// the server running (the old server reads its `did:web` document from it), and
+/// restart it after: it goes read-only as it starts. Run again to carry on where
+/// it stopped. `to` is the old
 /// server's DID where this server wasn't told it (a move from before it kept it).
 pub async fn move_back(config: &Config, stores: &Stores, to: Option<&str>) -> anyhow::Result<String> {
     let store = crate::store::Store::open(&stores.community)?;
@@ -656,7 +658,7 @@ pub async fn move_back(config: &Config, stores: &Stores, to: Option<&str>) -> an
     }
     store.delete_setting(crate::moving::MOVED_FROM_SETTING)?;
     tracing::warn!(to = %did, "the community went back to the server it came from: read-only here");
-    Ok(format!("back at {url} ({did}), with its keys as they are now: read-only here from now on. Anything written here since it moved in stays here, and isn't carried back. Start this server again so its members are told, and remove it once they have moved"))
+    Ok(format!("back at {url} ({did}), with its keys as they are now: read-only here from now on. Anything written here since it moved in stays here, and isn't carried back. Restart this server so it goes read-only and its members are told, and remove it once they have moved"))
 }
 
 impl Asking {

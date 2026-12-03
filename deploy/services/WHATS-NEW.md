@@ -26,13 +26,12 @@ A community's WebSocket past its address's 300 messages a minute no longer has t
 
 ## A moved community can go back (new 2026-12-03, new images on both sides)
 
-A community that moved to another server goes back to the server it came from with `wyvrn-community move-back` on the server it went to (community-move/1.0's `return`), and only that way: the old server (a host, or a community run on its own) opens it again only at that server's word, never from its own CLI or admin page. On the server it went to, with the server stopped:
+A community that moved to another server goes back to the server it came from with `wyvrn-community move-back` on the server it went to (community-move/1.0's `return`), and only that way: the old server (a host, or a community run on its own) opens it again only at that server's word, never from its own CLI or admin page. On the server it went to, with the server running (the old server reads its `did:web` document from it), then restarted so it goes read-only:
 
 ```
-docker compose stop community
-docker compose run --rm community wyvrn-community move-back                       # where it moved after this release
-docker compose run --rm community wyvrn-community move-back did:web:c.wyvrn.app:c:<name>   # moved before: name where it came from
-docker compose start community
+docker compose exec community wyvrn-community move-back                       # where it moved after this release
+docker compose exec community wyvrn-community move-back did:web:c.wyvrn.app:c:<name>   # moved before: name where it came from
+docker compose restart community
 ```
 
 It asks the old server first and changes nothing unless it agrees; then goes read-only (pointing back), writes its public address's next entry if it held the address (the old server publishes it), and carries the community's keys back as they are now. The old server is open again within seconds, telling its members (a standalone old server whose keys changed stays read-only until restarted). **Anything written on the server it went to since the move stays there**: it is an undo, not a move in reverse. Both servers need this release. Run it again if it stops part way.
