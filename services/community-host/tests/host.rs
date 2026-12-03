@@ -1010,6 +1010,9 @@ async fn an_owner_moves_their_community_to_their_own_server_with_a_migration_cod
         }
     };
     assert_eq!(told["body"]["moved_to"]["url"], "https://makers.example/");
+    // Its DID too, to a member as to anyone: a server, not a person to mask.
+    assert_eq!(told["body"]["moved_to"]["did"], opened.state.agent.did(), "{told}");
+    assert!(told["body"]["moved_to"].get("member").is_none(), "{told}");
     assert_eq!(told["body"]["moving"], true);
     // Opened again (without its address) and still answering, read-only.
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;

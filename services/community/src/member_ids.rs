@@ -493,7 +493,7 @@ impl Masker<'_> {
                     named.push(did.to_string());
                 }
                 for (field, inner) in fields {
-                    if field == "did" || field == "content" || field == "snippet" || field == "memberStatement" || field == "linkedAccounts" {
+                    if field == "did" || field == "content" || field == "snippet" || field == "memberStatement" || field == "linkedAccounts" || field == "moved_to" {
                         continue;
                     }
                     self.people_in(inner, Some(field.as_str()), named);
@@ -557,8 +557,10 @@ impl Masker<'_> {
                 }
                 for (field, inner) in fields.iter_mut() {
                     // (A member's statement and their credentials are signed: their
-                    // `holder` and the rest are as signed, never a member id.)
-                    if field == "did" || field == "content" || field == "snippet" || field == "memberStatement" || field == "linkedAccounts" {
+                    // `holder` and the rest are as signed, never a member id. Where a
+                    // community moved, `moved_to`, names a server, not a person: its
+                    // `did` is what an app follows.)
+                    if field == "did" || field == "content" || field == "snippet" || field == "memberStatement" || field == "linkedAccounts" || field == "moved_to" {
                         continue;
                     }
                     self.walk(inner, Some(field.as_str()))?;
