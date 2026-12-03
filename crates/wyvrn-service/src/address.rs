@@ -55,6 +55,10 @@ pub struct Published {
     profile: std::sync::Arc<std::sync::RwLock<Option<wyvrn_hosted_did::write::ProfileFields>>>,
     /// Rung when it changes.
     profile_changed: std::sync::Arc<tokio::sync::Notify>,
+    /// The picture an admin set, if one is set: served at
+    /// `profile-picture/<its SHA-256>` ([`routes`]), where the whois says it is.
+    /// Shared likewise.
+    picture: std::sync::Arc<std::sync::RwLock<Option<ServedPicture>>>,
     /// The `did:webvh` of the public address the service holds, if it holds one
     /// ([`crate::hosted_address`]). Shared likewise.
     also: std::sync::Arc<std::sync::RwLock<Option<String>>>,
@@ -77,7 +81,18 @@ pub struct ProfileConfig {
 }
 
 /// A profile is fetched whole by whoever looks the service up, pictures and all.
+/// (This is the limit on a picture the settings name, which goes inside it. One
+/// an admin sets is named by address instead: [`crate::profile::MAX_PICTURE_BYTES`].)
 pub const MAX_PICTURE_BYTES: usize = 200 * 1024;
+
+/// A picture an admin set, as it is served: its media type, its bytes and the
+/// hex SHA-256 of them, which its address and the whois both name.
+#[derive(Debug, Clone)]
+struct ServedPicture {
+    media_type: String,
+    bytes: Vec<u8>,
+    sha256: String,
+}
 
 /// A picture's file as it goes into a profile: inside it, so that showing it
 /// fetches nothing more.
@@ -197,11 +212,34 @@ impl Published {
         if let Some(description) = &changed.description {
             fields.description = Some(description.clone());
         }
-        if let Some(picture) = &changed.picture {
-            fields.image = Some(serde_json::json!({ "contentUrl": picture.data_url(), "encodingFormat": picture.media_type }));
+        // A picture an admin set may be up to a megabyte (an animated GIF), too
+        // much to put inside the whois each lookup fetches whole. It is served
+        // here instead, at an address that names its hash, and the whois names
+        // that address and the hash (schema.org's `sha256`): what the whois's proof
+        // covers is still exactly this picture, as a reader checks what it
+        // fetches against the hash.
+        let served = changed.picture.as_ref().and_then(|picture| {
+            use sha2::Digest;
+            let bytes = picture.bytes()?;
+            let sha256 = sha2::Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+            Some(ServedPicture { media_type: picture.media_type.clone(), bytes, sha256 })
+        });
+        if let Some(served) = &served {
+            fields.image = Some(serde_json::json!({
+                "contentUrl": format!("{}profile-picture/{}", self.public_url, served.sha256),
+                "encodingFormat": served.media_type,
+                "sha256": served.sha256,
+            }));
         }
+        *self.picture.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = served;
         *self.profile.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(fields);
         self.profile_changed.notify_one();
+    }
+
+    /// The picture an admin set, while `sha256` is still its hash: `(media type, bytes)`.
+    fn picture_named(&self, sha256: &str) -> Option<(String, Vec<u8>)> {
+        let picture = self.picture.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        picture.as_ref().filter(|picture| picture.sha256 == sha256.to_ascii_lowercase()).map(|picture| (picture.media_type.clone(), picture.bytes.clone()))
     }
 
     /// Waits for the next change to who the service says it is.
@@ -277,9 +315,9 @@ pub fn build_agent(identity: Identity, public_url: &str, method: DidMethod) -> a
                     if let Some(services) = document["service"].as_array_mut() {
                         services.push(serde_json::json!({ "id": format!("{did}#linked-domains"), "type": "LinkedDomains", "serviceEndpoint": origin }));
                     }
-                    Published { document, did: did.clone(), origin, public_url: with_slash(public_url), signing_jwk, settings: None, profile: Default::default(), profile_changed: Default::default(), also: Default::default() }
+                    Published { document, did: did.clone(), origin, public_url: with_slash(public_url), signing_jwk, settings: None, profile: Default::default(), profile_changed: Default::default(), picture: Default::default(), also: Default::default() }
                 }
-                None => Published { document, did: did.clone(), origin: String::new(), public_url: with_slash(public_url), signing_jwk, settings: None, profile: Default::default(), profile_changed: Default::default(), also: Default::default() },
+                None => Published { document, did: did.clone(), origin: String::new(), public_url: with_slash(public_url), signing_jwk, settings: None, profile: Default::default(), profile_changed: Default::default(), picture: Default::default(), also: Default::default() },
             };
             (Agent::with_did(identity, &did), Some(published))
         }
@@ -309,11 +347,13 @@ pub fn did_web_for(url: &str) -> anyhow::Result<String> {
 /// The routes that say who a service is: `GET /did` (the DID, as text), and its DID
 /// document at `/.well-known/did.json` and `/did.json` -- where a `did:web` at the
 /// root of a host, or under a path, is looked for -- and, beside it, its
-/// `/.well-known/did-configuration.json` and its `/whois.vp` (who it says it is).
-/// A service that isn't a `did:web` has none of them, and says so.
+/// `/.well-known/did-configuration.json` and its `/whois.vp` (who it says it is),
+/// with the picture an admin set at `/profile-picture/<its SHA-256>`, where the
+/// whois says it is. A service that isn't a `did:web` has none of them, and says so.
 pub fn routes<S: Clone + Send + Sync + 'static>(did: String, published: Option<Published>) -> Router<S> {
     let documented = published.clone();
     let whois_of = published.clone();
+    let picture_of = published.clone();
     let serve_document = move || {
         let published = documented.clone();
         async move {
@@ -347,8 +387,27 @@ pub fn routes<S: Clone + Send + Sync + 'static>(did: String, published: Option<P
             }
         }
     };
+    let serve_picture = move |axum::extract::Path(sha256): axum::extract::Path<String>| {
+        let published = picture_of.clone();
+        async move {
+            match published.and_then(|published| published.picture_named(&sha256)) {
+                // Named by its hash, so never anything else: kept for good.
+                Some((media_type, bytes)) => (
+                    [
+                        (axum::http::header::CONTENT_TYPE, media_type),
+                        (axum::http::header::CACHE_CONTROL, "public, max-age=31536000, immutable".to_string()),
+                        (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
+                    ],
+                    bytes,
+                )
+                    .into_response(),
+                None => (StatusCode::NOT_FOUND, "no such picture").into_response(),
+            }
+        }
+    };
     Router::new()
         .route("/whois.vp", get(serve_whois))
+        .route("/profile-picture/{sha256}", get(serve_picture))
         .route("/did", get(move || async move { did }))
         .route("/.well-known/did.json", get(serve_document.clone()))
         .route("/did.json", get(serve_document))
@@ -388,6 +447,37 @@ mod tests {
         assert!(local.unwrap().with_profile(&profile).unwrap().whois(0).await.unwrap().is_none());
         let (_, silent) = build_agent(Identity::generate().unwrap(), "https://quiet.example/", DidMethod::Web).unwrap();
         assert!(silent.unwrap().with_profile(&ProfileConfig::default()).unwrap().whois(0).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_picture_an_admin_sets_is_named_in_the_whois_by_address_and_hash_and_served_there() {
+        use base64::Engine;
+        use sha2::Digest;
+        let (_, published) = build_agent(Identity::generate().unwrap(), "https://c.example/c/fish/", DidMethod::Web).unwrap();
+        let published = published.unwrap().with_profile(&ProfileConfig::default().or_plainly("Fish", "All about fish.")).unwrap();
+        // A GIF of more than the settings' limit: kept whole, every frame.
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend(vec![7u8; MAX_PICTURE_BYTES + 10]);
+        let sha256 = sha2::Sha256::digest(&gif).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let picture = crate::profile::Picture { media_type: "image/gif".into(), base64: base64::engine::general_purpose::STANDARD.encode(&gif) };
+        published.changed(&crate::profile::Changed { picture: Some(picture), ..Default::default() });
+
+        let whois = published.whois(1_800_000_000).await.unwrap().unwrap();
+        assert!(whois.to_string().len() < 64 * 1024, "the picture isn't inside the whois");
+        let checked = wyvrn_hosted_did::whois::check(whois.to_string().as_bytes(), "did:web:c.example:c:fish", &published.document).unwrap();
+        let image = wyvrn_hosted_did::whois::profile(&checked, "did:web:c.example:c:fish").unwrap().image.unwrap();
+        assert_eq!(image.url, format!("https://c.example/c/fish/profile-picture/{sha256}"));
+        assert_eq!((image.sha256.as_deref(), image.media_type.as_deref(), image.is_inline()), (Some(sha256.as_str()), Some("image/gif"), false));
+        // Served at that address, the very bytes, while it is the picture.
+        assert_eq!(published.picture_named(&sha256), Some(("image/gif".to_string(), gif)));
+        assert_eq!(published.picture_named(&"0".repeat(64)), None);
+
+        // Taken away: the settings' picture (none here) again, and nothing served.
+        published.changed(&crate::profile::Changed::default());
+        assert_eq!(published.picture_named(&sha256), None);
+        let whois = published.whois(1_800_000_000).await.unwrap().unwrap();
+        let checked = wyvrn_hosted_did::whois::check(whois.to_string().as_bytes(), "did:web:c.example:c:fish", &published.document).unwrap();
+        assert!(wyvrn_hosted_did::whois::profile(&checked, "did:web:c.example:c:fish").unwrap().image.is_none());
     }
 
     #[test]

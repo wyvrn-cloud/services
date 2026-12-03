@@ -6167,3 +6167,41 @@ async fn a_kept_profile_proving_discord_through_the_issuers_public_address_claim
     assert_eq!(imported_author(&server), owner.did());
     assert_eq!(server.state.community.store.claim("111").unwrap().unwrap().state, "claimed");
 }
+
+#[tokio::test]
+async fn someone_new_is_asked_for_their_name_as_they_are_let_in_even_with_a_picture_held_and_everyone_is_told_it() {
+    let server = start_server("").await;
+    let admin = Peer::start(&server).await;
+    server.admit(&[&admin]);
+    admin.community("set-admission", json!({ "admission": "open" })).await;
+    admin.community("join", json!({})).await;
+    // The admin is looking: told of members as they change, over a live connection.
+    let mut live = Live::open(&admin, &server).await;
+    live.send_as(&admin, &format!("{C}watch"), json!({})).await;
+    live.next_typed(&admin, &format!("{C}community")).await;
+    let newcomer = Peer::start(&server).await;
+    // An app sends its profile as it meets the community, before it is a member,
+    // and it isn't kept. A picture held from before (they were here once) is.
+    send_profile(&newcomer, json!({ "displayName": "Nia", "displayPicture": "#pfp" })).await;
+    server.state.community.store.set_member_picture(&newcomer.did(), Some(("image/png", PIXEL)), 1).unwrap();
+    assert_eq!(kind(&newcomer.community("join", json!({})).await), "community");
+    assert_eq!(server.state.community.store.member(&newcomer.did()).unwrap().unwrap().name, None);
+    // Asked at once, picture or not; answered, the name is everyone's.
+    newcomer.next_of("https://didcomm.org/user-profile/1.0/request-profile").await;
+    newcomer.agent.send(&newcomer.server, &json!({ "type": "https://didcomm.org/user-profile/1.0/profile", "body": { "profile": { "displayName": "Nia" } } })).await.unwrap();
+    loop {
+        let changed = live.next_typed(&admin, &format!("{C}member-changed")).await;
+        if changed["body"]["member"]["name"] == "Nia" {
+            break;
+        }
+    }
+    for _ in 0..100 {
+        if server.state.community.store.member(&newcomer.did()).unwrap().unwrap().name.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let listed = admin.community("members-request", json!({})).await;
+    let entry = listed["body"]["members"].as_array().unwrap().iter().find(|m| m["did"] == newcomer.did()).cloned().unwrap_or_else(|| panic!("{listed}"));
+    assert_eq!(entry["name"], "Nia", "{entry}");
+}

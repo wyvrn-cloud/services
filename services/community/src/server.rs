@@ -418,15 +418,20 @@ pub(crate) fn send_changed_later(state: &Arc<AppState>, id: String) {
 /// When each member was last asked for their profile, by DID.
 static PROFILE_ASKED: std::sync::Mutex<Option<std::collections::HashMap<String, i64>>> = std::sync::Mutex::new(None);
 
-/// Asks a member this server holds no picture or profile for to send theirs
-/// (user-profile/1.0's `request-profile`), at most once a day: a member who joined
-/// before the server kept pictures (or whose app sent only a name) is otherwise
-/// never asked again, and is shown without a picture to everyone, on the web too.
+/// Asks a member this server holds no name, or no picture or profile, for to send
+/// theirs (user-profile/1.0's `request-profile`), at most once a day: a member who
+/// joined before the server kept pictures (or whose app sent only a name) is
+/// otherwise never asked again, and is shown without a picture to everyone, on the
+/// web too. A name is asked for whatever else is held: an app sends its profile
+/// as it first meets the community, before it is a member, and only a member's
+/// name is kept, while the picture is -- so a newcomer used to be held with a
+/// picture and no name, never asked, and shown to everyone by their member id.
 fn ask_for_profile(state: &Arc<AppState>, did: &str) {
     let store = &state.community.store;
-    let lacking = matches!(store.member(did), Ok(Some(_)))
-        && matches!(store.member_picture(did), Ok(None))
-        && matches!(store.member_profile(did), Ok(None));
+    let lacking = match store.member(did) {
+        Ok(Some(member)) => member.name.is_none() || (matches!(store.member_picture(did), Ok(None)) && matches!(store.member_profile(did), Ok(None))),
+        _ => false,
+    };
     if !lacking {
         return;
     }
@@ -443,6 +448,17 @@ fn ask_for_profile(state: &Arc<AppState>, did: &str) {
         asked.insert(did.to_string(), at);
     }
     send_later(state, did.to_string(), json!({ "type": community::REQUEST_PROFILE, "id": uuid::Uuid::new_v4().to_string(), "body": {} }));
+}
+
+/// [`ask_for_profile`] for someone just let in: asked at once, however lately they
+/// were asked before (they may have left and come back the same day), so that
+/// everyone sees their name, not their member id, as soon as their app answers --
+/// which is passed on as `member-changed` (Community::handle's `PROFILE`).
+fn ask_newcomer_for_profile(state: &Arc<AppState>, did: &str) {
+    if let Some(asked) = PROFILE_ASKED.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+        asked.remove(did);
+    }
+    ask_for_profile(state, did);
 }
 
 /// Sends `message` to `did` without holding up whoever caused it.
@@ -757,6 +773,8 @@ impl CommunityService {
             _ => None,
         }
         .filter(|did| matches!(state.community.store.waiting_one(did), Ok(Some(_))));
+        // Someone joining who wasn't a member: asked for their profile once let in.
+        let newcomer = message["type"] == community::JOIN && matches!(state.community.store.member(&sender), Ok(None));
         let outcome = state.community.handle(&sender, message, now())?;
         if let Some((address, linked)) = linked_with {
             tokio::spawn(consider_profile(Arc::clone(state), sender.clone(), address, linked));
@@ -764,7 +782,9 @@ impl CommunityService {
         if let Some(admitted) = admitting.filter(|did| matches!(state.community.store.member(did), Ok(Some(_)))) {
             look_again_at_admitted(state, &admitted);
         }
-        if message["type"] != community::PROFILE {
+        if newcomer && matches!(state.community.store.member(&sender), Ok(Some(_))) {
+            ask_newcomer_for_profile(state, &sender);
+        } else if message["type"] != community::PROFILE {
             ask_for_profile(state, &sender);
         }
         Ok(carry_out(state, &sender, outcome))
@@ -780,6 +800,8 @@ fn look_again_at_admitted(state: &Arc<AppState>, did: &str) {
     match (kept.as_ref().and_then(|k| k.public_address.clone()), linked) {
         (Some(address), Some(linked)) => {
             tokio::spawn(consider_profile(Arc::clone(state), did.to_string(), address, linked));
+            // Their name, though, isn't in what was kept: asked for if not had.
+            ask_newcomer_for_profile(state, did);
         }
         _ => send_later(state, did.to_string(), json!({ "type": community::REQUEST_PROFILE, "id": uuid::Uuid::new_v4().to_string(), "body": {} })),
     }
@@ -1779,7 +1801,9 @@ async fn take_message(State(state): State<Arc<AppState>>, request: axum::extract
             return (StatusCode::TOO_MANY_REQUESTS, "Too many messages from this address: wait a minute.").into_response();
         }
     }
-    let body = match axum::body::to_bytes(request.into_body(), 2 * 1024 * 1024).await {
+    // Room for a picture of up to a megabyte (an admin's `set-profile`, a
+    // member's profile) once it is base64 and encrypted.
+    let body = match axum::body::to_bytes(request.into_body(), 4 * 1024 * 1024).await {
         Ok(body) => body,
         Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
     };
