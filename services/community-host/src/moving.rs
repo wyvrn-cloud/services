@@ -74,6 +74,44 @@ impl Departure for HostDeparture {
         });
         Ok(until)
     }
+
+    fn address(&self) -> anyhow::Result<Option<(wyvrn_service::hosted_address::Address, wyvrn_service::db::Location)>> {
+        let host = self.host()?;
+        let Some(address) = host.address(&self.community)? else { return Ok(None) };
+        let record = host.registry.get(&self.community)?.ok_or_else(|| anyhow::anyhow!("there is no community called {}", self.community))?;
+        Ok(Some((address, host.stores(&record, record.storage)?.community)))
+    }
+
+    fn returned(&self, _state: &Arc<AppState>, keys: Option<&didcomm_agent::Identity>) -> anyhow::Result<bool> {
+        self.come_back(keys)?;
+        Ok(true)
+    }
+}
+
+impl HostDeparture {
+    fn come_back(&self, keys: Option<&didcomm_agent::Identity>) -> anyhow::Result<()> {
+        let host = self.host()?;
+        let record = host.registry.get(&self.community)?.ok_or_else(|| anyhow::anyhow!("there is no community called {}", self.community))?;
+        anyhow::ensure!(record.state == State::MovedOut, "{} is {}: only a community that moved away comes back", self.community, record.state.as_str());
+        // Keys that changed while it was away, kept in place of these: it opens
+        // again with them (unloaded below).
+        if let Some(keys) = keys {
+            let stores = host.stores(&record, record.storage)?;
+            wyvrn_service::identity::replace(&stores.community, &host.folder(&self.community).join("identity.json"), "community", keys)?;
+            tracing::warn!(community = %self.community, "its keys changed while it was away: kept here now");
+        }
+        host.set_state(&self.community, State::Active, None)?;
+        tracing::warn!(community = %self.community, "came back from the server it moved to: open here again");
+        // Opened again afresh (writing its address again), once this answer has gone.
+        let (weak, name) = (self.host.clone(), self.community.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            if let Some(host) = weak.upgrade() {
+                host.unload(&name);
+            }
+        });
+        Ok(())
+    }
 }
 
 impl Host {

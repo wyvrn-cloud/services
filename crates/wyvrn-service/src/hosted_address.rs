@@ -157,6 +157,32 @@ static PUBLISHED_WHOIS: std::sync::Mutex<Option<HashMap<String, (String, i64)>>>
 /// anyway: a host that lost it gets it back within a day.
 const WHOIS_AGAIN_AFTER: i64 = 24 * 60 * 60;
 
+/// The key a service's address is updated with: its signing key, as a multikey.
+pub fn update_key(published: &Published) -> anyhow::Result<String> {
+    write::public_multikey(published.signing_jwk()).map_err(|why| anyhow!(why))
+}
+
+/// The keys that may update `log` after its last entry: the latest entry's
+/// `updateKeys` that names any (an entry names them only when they change).
+pub fn latest_update_keys(log: &str) -> Vec<String> {
+    log.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|entry| entry["parameters"]["updateKeys"].as_array().map(|keys| keys.iter().filter_map(|key| key.as_str().map(str::to_string)).collect::<Vec<_>>()))
+        .next_back()
+        .unwrap_or_default()
+}
+
+/// Whether `log` gives the address back to the service at `service_did`,
+/// updated with `update_key`: it carries on from `held` (the log kept here,
+/// entry for entry), its last entry names the service, and the key that may
+/// update it next is the service's alone.
+pub fn handed_back(held: Option<&Log>, log: &Log, service_did: &str, update_key: &str) -> bool {
+    let carries_on = held.is_none_or(|held| held.did == log.did && log.log.trim_end().starts_with(held.log.trim_end()));
+    let last: Value = log.log.lines().last().and_then(|line| serde_json::from_str(line).ok()).unwrap_or_default();
+    let names = last["state"]["alsoKnownAs"].as_array().is_some_and(|also| also.iter().any(|did| did.as_str() == Some(service_did))) && last["state"]["id"].as_str() == Some(log.did.as_str());
+    carries_on && names && latest_update_keys(&log.log) == [update_key.to_string()]
+}
+
 /// A service's hold on its address.
 pub struct Holding {
     pub address: Address,
@@ -286,6 +312,53 @@ impl Holding {
         let signing_jwk = self.published.signing_jwk();
         let whois = write::whois(did, &profile, signing_jwk, &format!("{did}#key-1"), &rfc3339(now - now.rem_euclid(24 * 60 * 60))).await.map_err(|why| anyhow!(why))?;
         self.ask_host("publish-whois", json!({ "name": self.address.name }), Some(signed("whois", "application/vp", whois.to_string().as_bytes(), signing_jwk)?)).await?;
+        Ok(())
+    }
+
+    /// The address's next entry, handing it to another holder (a community going
+    /// back to the server it moved from, community-move/1.0's `return`): it says
+    /// what that holder's own `did:web` document (`service_did`'s `document`) says,
+    /// and lets only `update_key` update it from then on. Signed with this
+    /// service's key, which may update it now (it may have changed since the other
+    /// held it, which is why the holder writes it); published by the other, whose
+    /// keys the document then lists ([`Holding::take_back`]). Nothing is published
+    /// or kept here. Returns the whole log, with that entry last.
+    pub async fn hand_over(&self, document: &Value, service_did: &str, update_key: &str) -> anyhow::Result<Log> {
+        let held = self.kept.load(&self.address)?.ok_or_else(|| anyhow!("no log of {} is kept here", self.address.did_web))?;
+        let next = address_document(document, service_did, &held.did, &self.address);
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let witness = match wyvrn_hosted_did::verify::needs_witness_proofs(&held.log) {
+            true => None,
+            false => self.ask_host("status-request", json!({ "name": self.address.name }), None).await?["body"]["witness"].as_str().map(str::to_string),
+        };
+        let options = write::Options { witness, ttl: None };
+        let written = write::append_with(&held.did, &held.log, &next, self.published.signing_jwk(), Some(&[update_key.to_string()]), &options).await.map_err(|why| anyhow!(why))?;
+        Ok(Log { did: held.did, log: written.log })
+    }
+
+    /// The address taken back from where it was handed to this service
+    /// (`log`, its last entry written there by [`Holding::hand_over`]): refused
+    /// unless it carries on from what is kept here and gives the address to
+    /// `service_did` and the key `signing_jwk` alone (the service's keys, as they
+    /// are now: they may have changed while the address was elsewhere); then
+    /// published at the host (signed with that key, which the entry lists) and
+    /// kept. Already kept so, nothing is done.
+    pub async fn take_back(&self, log: &Log, service_did: &str, signing_jwk: &str) -> anyhow::Result<()> {
+        let held = self.kept.load(&self.address)?;
+        if held.as_ref().is_some_and(|held| held.did == log.did && held.log.trim_end() == log.log.trim_end()) {
+            return Ok(());
+        }
+        let key = write::public_multikey(signing_jwk).map_err(|why| anyhow!(why))?;
+        anyhow::ensure!(handed_back(held.as_ref(), log, service_did, &key), "the log given doesn't give {} to this service", self.address.did_web);
+        let lines: Vec<&str> = log.log.trim_end().lines().collect();
+        let (entry, before) = (lines.last().copied().unwrap_or_default(), lines.len().checked_sub(2).and_then(|at| lines.get(at)).copied());
+        let after = before.and_then(|line| serde_json::from_str::<Value>(line).ok()).and_then(|line| line["versionId"].as_str().map(str::to_string)).unwrap_or_default();
+        let published = self.ask_host("publish", json!({ "name": self.address.name, "after": after }), Some(signed("log", "text/jsonl", entry.as_bytes(), signing_jwk)?)).await?;
+        if let Some(pending) = published["body"].get("pending") {
+            tracing::warn!(did = %log.did, publish_time = %pending["publish_time"], "the address taken back is held back by its host until then");
+        }
+        self.kept.save(&self.address, log)?;
+        tracing::warn!(did = %log.did, "this service's public address is its own again");
         Ok(())
     }
 

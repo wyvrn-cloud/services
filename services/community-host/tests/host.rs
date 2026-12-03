@@ -1015,6 +1015,30 @@ async fn an_owner_moves_their_community_to_their_own_server_with_a_migration_cod
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     assert_eq!(member.community(&did, "post", json!({ "channel": channel, "id": "x2", "content": "too late" })).await["body"]["code"], "e.p.req.moving");
 
+    // Brought back only by the server it moved to: not by its owner, here.
+    let piuri = wyvrn_community::moving::PIURI;
+    for asker in [&owner, &member] {
+        assert_eq!(asker.ask(&did, &format!("{piuri}/returned"), json!({})).await["body"]["code"], "e.p.req.not-moved-there");
+    }
+    assert_eq!(running.host.registry.get("leaving").unwrap().unwrap().state, Standing::MovedOut);
+    drop(opened);
+    let said = wyvrn_community::moving_in::move_back(&config, &stores, None).await.unwrap();
+    assert!(said.contains("read-only here"), "{said}");
+    assert_eq!(running.host.registry.get("leaving").unwrap().unwrap().state, Standing::Active);
+    // Opened again afresh, writable, telling members it is here again.
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    let answered = member.community(&did, "post", json!({ "channel": channel, "id": "x3", "content": "back again" })).await;
+    assert_ne!(answered["body"]["code"], "e.p.req.moving", "{answered}");
+    let hosted = running.host.tenant("leaving").await.unwrap().unwrap();
+    assert!(hosted.state.community.store.setting(wyvrn_community::moving::MOVED_TO_SETTING).unwrap().is_none());
+    drop(hosted);
+    // The owner's server, read-only, says where it went.
+    let there = wyvrn_community::serve::open(&config, &stores, Default::default()).await.unwrap();
+    assert!(there.state.community.moving().unwrap());
+    assert_eq!(there.state.community.store.setting(wyvrn_community::moving::MOVED_TO_SETTING).unwrap().map(|text| text.contains(&did)), Some(true));
+    drop(there);
+    running.host.set_state("leaving", Standing::MovedOut, Some(until)).unwrap();
+
     // Kept until its days run out, then removed for good.
     running.host.housekeeping(until - 1).await;
     assert!(running.host.registry.get("leaving").unwrap().is_some());

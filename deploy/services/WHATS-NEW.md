@@ -24,6 +24,19 @@ Each service believes `X-Forwarded-For` only from its trusted proxies, and with 
 
 A community's WebSocket past its address's 300 messages a minute no longer has the connection closed with 1013: the server reads no more of it until the minute turns, then carries on, so nothing sent on it is lost. A server moving a community in (community-move/1.0) now asks for the pieces on the old server's WebSocket (`wss://`, listed in its DID document) where it has one: one connection, so Caddy's `rate_limit` on `/c/*` and community-host's 600 posts a minute per address see one request, not one per piece. It falls back to HTTPS where the socket can't be used.
 
+## A moved community can go back (new 2026-12-03, new images on both sides)
+
+A community that moved to another server goes back to the server it came from with `wyvrn-community move-back` on the server it went to (community-move/1.0's `return`), and only that way: the old server (a host, or a community run on its own) opens it again only at that server's word, never from its own CLI or admin page. On the server it went to, with the server stopped:
+
+```
+docker compose stop community
+docker compose run --rm community wyvrn-community move-back                       # where it moved after this release
+docker compose run --rm community wyvrn-community move-back did:web:c.wyvrn.app:c:<name>   # moved before: name where it came from
+docker compose start community
+```
+
+It asks the old server first and changes nothing unless it agrees; then goes read-only (pointing back), writes its public address's next entry if it held the address (the old server publishes it), and carries the community's keys back as they are now. The old server is open again within seconds, telling its members (a standalone old server whose keys changed stays read-only until restarted). **Anything written on the server it went to since the move stays there**: it is an undo, not a move in reverse. Both servers need this release. Run it again if it stops part way.
+
 ## Restarting a community: its voice relay too, until each pair shares a network of its own
 
 `community-voice` and `community-host-voice` run in the network of `community` and `community-host` (`network_mode: service:...`). Recreating either community container (a new image) leaves its relay in the old container's network, where nothing reaches it: voice channels say "Can't reach the voice server" (seen 2026-11-07). Recreate the relay with it:

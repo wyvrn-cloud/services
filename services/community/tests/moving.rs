@@ -260,6 +260,69 @@ async fn a_community_moves_to_another_server_with_everything_and_the_old_one_sta
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_community_goes_back_only_at_the_word_of_the_server_it_moved_to() {
+    let root = folder("old");
+    let old = old_server(&root, files_of(&root)).await;
+    let code = old.code(600);
+    let new_root = folder("new");
+    let (config, stores) = new_server(&new_root, None);
+    let outcome = moving_in::move_in(&config, &stores, Some(&code.text()), quick()).await.unwrap();
+    moved_whole(&old, &config, &stores, outcome).await;
+    let old_did = old.state.agent.did();
+
+    // Anyone else asking it back (an admin of it, say, with keys of their own) is
+    // refused, and nothing changes.
+    let someone = didcomm_agent::Agent::with_endpoint(didcomm_agent::Identity::generate().unwrap(), "http://127.0.0.1:9/").unwrap();
+    for kind in ["return", "returned"] {
+        let asked = serde_json::json!({ "type": format!("{}/{kind}", moving::PIURI), "id": format!("rogue-{kind}"), "body": {} });
+        match someone.request(&old_did, &asked).await {
+            Err(didcomm_agent::AgentError::Problem { code, .. }) => assert_eq!(code, "e.p.req.not-moved-there"),
+            other => panic!("{kind} not refused: {other:?}"),
+        }
+    }
+    assert!(old.state.community.moving().unwrap());
+    assert!(old.state.community.store.setting(moving::MOVED_TO_SETTING).unwrap().is_some());
+
+    // From the server it moved to, but with keys that aren't the community's there:
+    // refused (keys are carried back, and only the community's).
+    let there = wyvrn_service::identity::load(&stores.community, &config.identity.path, "community").unwrap().unwrap();
+    let as_there = didcomm_agent::Agent::with_endpoint(there, &config.server.public_url).unwrap();
+    let junk: serde_json::Value = serde_json::from_str(&didcomm_agent::Identity::generate().unwrap().to_json().unwrap()).unwrap();
+    let asked = serde_json::json!({ "type": format!("{}/returned", moving::PIURI), "id": "junk-keys", "body": { "identity": junk } });
+    match as_there.request(&old_did, &asked).await {
+        Err(didcomm_agent::AgentError::Problem { code, .. }) => assert_eq!(code, "e.p.msg.keys-not-the-communitys"),
+        other => panic!("not refused: {other:?}"),
+    }
+    let asked = serde_json::json!({ "type": format!("{}/returned", moving::PIURI), "id": "no-keys", "body": {} });
+    match as_there.request(&old_did, &asked).await {
+        Err(didcomm_agent::AgentError::Problem { code, .. }) => assert_eq!(code, "e.p.msg.keys-missing"),
+        other => panic!("not refused: {other:?}"),
+    }
+    assert!(old.state.community.moving().unwrap());
+
+    // The server it moved to takes it back there.
+    let said = moving_in::move_back(&config, &stores, None).await.unwrap();
+    assert!(said.contains(&old.config.server.public_url), "{said}");
+    let left = &old.state.community;
+    assert!(!left.moving().unwrap());
+    for setting in [moving::OUT_SETTING, moving::MOVED_TO_SETTING, moving::CODE_SETTING] {
+        assert_eq!(left.store.setting(setting).unwrap(), None, "{setting}");
+    }
+    let ana = left.store.member("did:peer:2.ana").unwrap().unwrap();
+    assert!(left.community(&ana).unwrap().get("moved_to").is_none());
+    // A new move may be started from there again.
+    moving::make_code(&left.store, &old_did, &old.config.server.public_url, 60, now()).unwrap();
+
+    // Read-only where it was, naming the old server, and asked again it says so.
+    let back = serve::open(&config, &stores, Opening::default()).await.unwrap();
+    assert!(back.state.community.moving().unwrap());
+    let ana = back.state.community.store.member("did:peer:2.ana").unwrap().unwrap();
+    assert_eq!(back.state.community.community(&ana).unwrap()["moved_to"]["did"], old_did);
+    let again = moving_in::move_back(&config, &stores, None).await.unwrap_err();
+    assert!(format!("{again:#}").contains("isn't kept here") || format!("{again:#}").contains("e.p.req.not-moved"), "{again:#}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_move_stopped_part_way_picks_up_where_it_left_off_after_either_side_restarts() {
     let root = folder("old");
     let old = old_server(&root, files_of(&root)).await;

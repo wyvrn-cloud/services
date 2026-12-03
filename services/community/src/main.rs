@@ -28,6 +28,8 @@ wyvrn-community [--config <path>] move-cancel          call the move off (and fo
 wyvrn-community [--config <path>] move-in [<code>]     move the community the code names here (or COMMUNITY_MOVE_CODE), or carry
                                                        on with the move stopped here; `serve` does it too, before starting
 wyvrn-community [--config <path>] move-in --abandon    give up the move going on here, emptying what it brought
+wyvrn-community [--config <path>] move-back [<did>]     take a community moved here back to the server it came from, once that
+                                                       server agrees (its DID where none is kept). Server stopped.
 wyvrn-community [--config <path>] remove-moved         remove for good what is left of a community that moved away: its tables,
                                                        files and keys. Server stopped.
 
@@ -103,6 +105,12 @@ async fn main() -> anyhow::Result<()> {
         }
         ["move-in"] => move_in(&config, None).await,
         ["move-in", code] => move_in(&config, Some(code)).await,
+        ["move-back"] | ["move-back", _] => {
+            wyvrn_service::logging::init();
+            let stores = wyvrn_community::serve::Stores::from_env(&config)?;
+            println!("{}", wyvrn_community::moving_in::move_back(&config, &stores, args.get(1).copied()).await?);
+            Ok(())
+        }
         ["remove-moved"] => {
             let stores = wyvrn_community::serve::Stores::from_env(&config)?;
             println!("{}", wyvrn_community::moving::remove_moved(&config, &stores)?);

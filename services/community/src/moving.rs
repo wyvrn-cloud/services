@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
-use didcomm_agent::{Binaries, Received};
+use didcomm_agent::{Binaries, Identity, Received};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -42,6 +42,9 @@ pub const OUT_SETTING: &str = "move-out";
 /// Where the community went, once it has (`{ url, did? }`): community/1.0's
 /// `moved_to`.
 pub const MOVED_TO_SETTING: &str = "moved-to";
+/// Where a community moved here came from: the DID it was moved from, which it
+/// goes back to with `move-back` (community-move/1.0's `return`).
+pub const MOVED_FROM_SETTING: &str = "moved-from";
 /// What a code starts with.
 const CODE_PREFIX: &str = "wcm1.";
 /// How many bytes of a file go in one piece, and about how many of a table's.
@@ -203,6 +206,14 @@ pub trait Departure: Send + Sync {
     /// Handed off to `moved_to`: read-only for good, no longer writing its address.
     /// Until when the copy here is kept, where it is removed by itself.
     fn handed_off(&self, state: &Arc<AppState>, moved_to: &Value) -> anyhow::Result<Option<i64>>;
+    /// Its public address, if it holds one, and where its log is kept.
+    fn address(&self) -> anyhow::Result<Option<(wyvrn_service::hosted_address::Address, Location)>>;
+    /// Open again here, at the word of the server it moved to (`returned`), its
+    /// address taken back already; with `keys`, the community's keys as they are
+    /// now, where they changed while it was away, to be kept in place of these.
+    /// Whether it is open at once (else once its server starts again, with them).
+    /// The caller forgets the move and tells every member.
+    fn returned(&self, state: &Arc<AppState>, keys: Option<&Identity>) -> anyhow::Result<bool>;
     /// How big a piece is (`PIECE_BYTES`, but in tests).
     fn piece_bytes(&self) -> usize {
         PIECE_BYTES
@@ -581,6 +592,64 @@ pub fn cancel_offline(config: &crate::config::Config, stores: &crate::serve::Sto
     Ok(format!("called off (transfer {}, {}): open again{}", out.transfer, out.state, if out.state == "keys-sent" { ". Its keys were sent already: the other server holds them too" } else { "" }))
 }
 
+/// A community that moved away coming back (community-move/1.0's `return` and
+/// `returned`): asked only by the community where it went, its `moved_to` DID,
+/// whose keys are the community's there (they may have changed since). Never at
+/// a word from here alone: nobody but the server it moved to can bring it back.
+async fn returning(state: &Arc<AppState>, departure: &dyn Departure, received: &Received, sender: &str, kind: &str, body: &Value) -> anyhow::Result<Option<Value>> {
+    let store = &state.community.store;
+    let refuse = |code: &str, comment: &str| -> anyhow::Result<Option<Value>> { Ok(Some(received.problem_report(code, comment, &[]))) };
+    let Some(moved) = store.setting(MOVED_TO_SETTING)?.and_then(|text| serde_json::from_str::<Value>(&text).ok()) else {
+        return refuse("e.p.req.not-moved", "The community hasn't moved away from here.");
+    };
+    if moved["did"].as_str() != Some(sender) {
+        return refuse("e.p.req.not-moved-there", "Only the community, where it moved to, can bring it back.");
+    }
+    let reply = |kind: &str, body: Value| -> anyhow::Result<Option<Value>> { Ok(Some(received.reply(&format!("{PIURI}/{kind}"), body))) };
+    match kind {
+        // Where it would be, and what lets this server write its address again.
+        "return" => {
+            let mut ready = json!({ "did": state.agent.did(), "url": state.community.public_url });
+            if let Some(published) = &state.did_document {
+                ready["document"] = published.document.clone();
+            }
+            tracing::warn!(from = %sender, "the community, where it moved, asks to come back here");
+            reply("return-ready", ready)
+        }
+        _ => {
+            // The community's keys as they are now: those the DID it moved to lists
+            // (they may have changed while it was away).
+            let Some(keys) = body.get("identity").and_then(|identity| Identity::from_json(&identity.to_string()).ok()) else {
+                return refuse("e.p.msg.keys-missing", "The community's keys didn't come with it.");
+            };
+            if !crate::moving_in::the_communitys(&keys, sender).await? {
+                return refuse("e.p.msg.keys-not-the-communitys", "Those aren't the keys the community has where it moved.");
+            }
+            let log = match (body["address_did"].as_str(), body["address_log"].as_str()) {
+                (Some(did), Some(log)) => Some(wyvrn_service::hosted_address::Log { did: did.to_string(), log: log.to_string() }),
+                _ => None,
+            };
+            if let Err(error) = take_address_back(state, departure, log.as_ref(), &keys).await {
+                tracing::warn!(error = %format!("{error:#}"), "the community's public address couldn't be taken back here");
+                return refuse("e.p.req.address-not-given-back", "Its public address isn't given back to this server.");
+            }
+            let changed = keys.to_json()? != state.agent.identity().to_json()?;
+            let open_now = departure.returned(state, changed.then_some(&keys))?;
+            forget_code(store)?;
+            store.delete_setting(OUT_SETTING)?;
+            store.delete_setting(MOVED_TO_SETTING)?;
+            if open_now {
+                crate::server::set_moving(state, false)?;
+            } else {
+                store.set_setting(crate::community::MOVING_SETTING, "0")?;
+            }
+            store.ask_to_tell_members()?;
+            tracing::warn!(from = %sender, "the community came back here: open again");
+            reply("reopened", json!({ "did": state.agent.did() }))
+        }
+    }
+}
+
 // --- Answering ---------------------------------------------------------------
 
 /// Answers a community-move/1.0 message to the community.
@@ -624,6 +693,9 @@ async fn answering(state: &Arc<AppState>, received: &Received, binaries: &mut Bi
     let store = &state.community.store;
     if kind == "request" {
         return request(state, departure.as_ref(), received, &sender, body);
+    }
+    if kind == "return" || kind == "returned" {
+        return returning(state, departure.as_ref(), received, &sender, &kind, body).await;
     }
     let Some(out) = transfer_kept(store)? else { return refuse("e.p.req.transfer-unknown", "There is no such move.") };
     if body["transfer"].as_str() != Some(out.transfer.as_str()) || out.receiver != sender {
@@ -900,6 +972,40 @@ impl Departure for Standalone {
         }
         Ok(None)
     }
+
+    fn address(&self) -> anyhow::Result<Option<(wyvrn_service::hosted_address::Address, Location)>> {
+        Ok(wyvrn_service::hosted_address::Address::from_env("COMMUNITY")?.map(|address| (address, self.stores.community.clone())))
+    }
+
+    fn returned(&self, _state: &Arc<AppState>, keys: Option<&Identity>) -> anyhow::Result<bool> {
+        if let Some(keys) = keys {
+            wyvrn_service::identity::replace(&self.stores.community, &self.config.identity.path, "community", keys)?;
+            tracing::warn!("the community's keys changed while it was away, and are kept here now: read-only until this server starts again with them");
+            return Ok(false);
+        }
+        if self.address()?.is_some() {
+            tracing::warn!("its public address is its own again: restart the server to speak as it");
+        }
+        Ok(true)
+    }
+}
+
+/// The public address's log a returning community gave back (`log`, its last
+/// entry written by the server it went to), taken back: published at its host and
+/// kept. With none, the server it went to never wrote the address (it sends one
+/// whenever it holds it), so the log kept here is still the address's own.
+async fn take_address_back(state: &Arc<AppState>, departure: &dyn Departure, log: Option<&wyvrn_service::hosted_address::Log>, keys: &Identity) -> anyhow::Result<()> {
+    let (Some((address, location)), Some(log)) = (departure.address()?, log) else { return Ok(()) };
+    let kept = wyvrn_service::hosted_address::Kept::open(&location, "community")?;
+    let published = state.did_document.clone().ok_or_else(|| anyhow::anyhow!("this server has no did:web to hold an address as"))?;
+    let asking = state.clone();
+    let ask: wyvrn_service::hosted_address::Ask = Box::new(move |host, message| {
+        let state = asking.clone();
+        Box::pin(async move { Ok(state.agent.request(&host, &message).await.map_err(|error| anyhow::anyhow!("{error}"))?.message) })
+    });
+    let signing_jwk = serde_json::from_str::<Value>(&keys.to_json()?)?["verification_key"].to_string();
+    let service_did = published.did().to_string();
+    wyvrn_service::hosted_address::Holding::new(address, kept, published, ask)?.take_back(log, &service_did, &signing_jwk).await
 }
 
 /// The community kept at `stores` (files at `files`), into `into` as an export's

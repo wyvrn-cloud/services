@@ -1204,6 +1204,56 @@ async fn a_service_holds_an_address_and_is_found_by_it_from_its_own_domain() {
     holding.publish_whois(&did, 1_800_000_200).await.unwrap();
     let who = wyvrn_hosted_did::whois_of(&found, &files()).await.unwrap().unwrap();
     assert_eq!(who.name.as_deref(), Some("Wyvrn Updates"));
+
+    // Handed to another server (a community going back where it moved from): the
+    // next entry, written here with the key that may update it now, names that
+    // server and lets only its key update. Nothing is published from here.
+    let other_identity = Identity::generate().unwrap();
+    let other_asking = Arc::new(Agent::new(Identity::from_json(&other_identity.to_json().unwrap()).unwrap()).unwrap());
+    let (_, other) = build_agent(other_identity, "https://old.example/", DidMethod::Web).unwrap();
+    let other = other.unwrap().with_profile(&ProfileConfig { name: Some("Wyvrn News, back home".into()), ..Default::default() }).unwrap();
+    let other_key = wyvrn_service::hosted_address::update_key(&other).unwrap();
+    let hosted_before = fetch(&host, "official/news/did.jsonl").await.text().await.unwrap();
+    let log = holding.hand_over(&other.document, other.did(), &other_key).await.unwrap();
+    assert_eq!(log.did, did);
+    assert_eq!(wyvrn_service::hosted_address::latest_update_keys(&log.log), std::slice::from_ref(&other_key));
+    assert_eq!(fetch(&host, "official/news/did.jsonl").await.text().await.unwrap(), hosted_before);
+    // Only for that server and its key.
+    assert!(wyvrn_service::hosted_address::handed_back(None, &log, other.did(), &other_key));
+    assert!(!wyvrn_service::hosted_address::handed_back(None, &log, other.did(), &wyvrn_service::hosted_address::update_key(&published).unwrap()));
+    assert!(!wyvrn_service::hosted_address::handed_back(None, &log, "did:web:someone.example", &other_key));
+
+    // That server takes it back: what it kept from before it was handed on, then
+    // the entry given it, published by it (its keys are the document's now).
+    let address = Address::parse(&format!("did:web:{DOMAIN}:official:news")).unwrap();
+    let theirs_kept = Kept::scratch().unwrap();
+    let mut older = log.log.trim_end().lines().collect::<Vec<_>>();
+    older.pop();
+    theirs_kept.save(&address, &wyvrn_service::hosted_address::Log { did: did.clone(), log: older.join("\n") }).unwrap();
+    let other_ask = {
+        let (asking, host_did) = (other_asking.clone(), host.did.clone());
+        Box::new(move |_to: String, mut message: Value| {
+            let (asking, host_did) = (asking.clone(), host_did.clone());
+            Box::pin(async move {
+                message["return_route"] = json!("all");
+                Ok(asking.send(&host_did, &message).await?.ok_or_else(|| anyhow::anyhow!("no answer"))?.message)
+            }) as std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Value>> + Send>>
+        })
+    };
+    let theirs = Holding::new(address, theirs_kept, other.clone(), other_ask).unwrap();
+    // A log changed on the way (another key to update it) is refused.
+    let mut forged = log.clone();
+    forged.log = forged.log.replace(&other_key, &wyvrn_service::hosted_address::update_key(&published).unwrap());
+    assert!(theirs.take_back(&forged, other.did(), other.signing_jwk()).await.is_err());
+    theirs.take_back(&log, other.did(), other.signing_jwk()).await.unwrap();
+    assert_eq!(fetch(&host, "official/news/did.jsonl").await.text().await.unwrap().trim_end(), log.log.trim_end());
+    theirs.take_back(&log, other.did(), other.signing_jwk()).await.unwrap();
+    // It writes the address from then on, and is found by it.
+    assert_eq!(theirs.hold(1_800_000_300).await.unwrap(), did);
+    let other_web = other.document_now().to_string();
+    let files = || FromHost::new(&host).with("https://old.example/.well-known/did.json", Some(&other_web));
+    let found = wyvrn_hosted_did::resolve("did:web:old.example", &files()).await.unwrap();
+    assert_eq!((found.did.as_str(), found.standing), (did.as_str(), Standing::Verified));
 }
 
 async fn workflow(agent: &Agent, host: &str, kind: &str, body: Value) -> Value {

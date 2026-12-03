@@ -388,6 +388,8 @@ pub async fn move_in(config: &Config, to: &Stores, code: Option<&str>, options: 
         // the community.
         let store = crate::store::Store::open(&to.community)?;
         store.set_setting(crate::community::MOVING_SETTING, "0")?;
+        // Where it came from: what `move-back` returns it to.
+        store.set_setting(crate::moving::MOVED_FROM_SETTING, &session.community)?;
         drop(store);
         wyvrn_service::identity::keep(&to.community, &config.identity.path, "community", &identity)?;
         session.state = "keys-kept".into();
@@ -426,7 +428,7 @@ fn would_be(config: &Config) -> Option<String> {
 
 /// Whether `identity`'s key-agreement key is one the document of `community`
 /// lists: the keys it says are the community's are.
-async fn the_communitys(identity: &Identity, community: &str) -> anyhow::Result<bool> {
+pub(crate) async fn the_communitys(identity: &Identity, community: &str) -> anyhow::Result<bool> {
     let own = identity.did_document("did:example:x", "");
     let wanted: Vec<String> = own["verificationMethod"].as_array().into_iter().flatten().filter_map(|method| method["publicKeyMultibase"].as_str().map(str::to_string)).collect();
     let document = didcomm_quickstart::default_resolver().resolve(community).await.map_err(|error| anyhow::anyhow!("resolving {community}: {error}"))?;
@@ -572,6 +574,89 @@ struct Asking {
     patience: Duration,
     /// The old server's WebSocket, where it has one: tried first.
     socket: Arc<MoveSocket>,
+}
+
+/// Takes a community moved here back to the server it came from
+/// (community-move/1.0's `return`): the old server is asked first, and only once
+/// it says it takes the community back (`return-ready`) is it read-only here,
+/// its public address's next entry written to name the old server (with this
+/// server's keys, which may update it now: they may have changed since it moved),
+/// and the old server told (`returned`), which opens it again there. Run with the
+/// server stopped; run again to carry on where it stopped. `to` is the old
+/// server's DID where this server wasn't told it (a move from before it kept it).
+pub async fn move_back(config: &Config, stores: &Stores, to: Option<&str>) -> anyhow::Result<String> {
+    let store = crate::store::Store::open(&stores.community)?;
+    let moved: Option<Value> = store.setting(crate::moving::MOVED_TO_SETTING)?.and_then(|text| serde_json::from_str(&text).ok());
+    let came_from = store.setting(crate::moving::MOVED_FROM_SETTING)?;
+    let to = to.map(str::to_string).or(came_from).ok_or_else(|| anyhow::anyhow!("where it came from isn't kept here: name the old server's DID (`move-back <did>`)"))?;
+    anyhow::ensure!(to.starts_with("did:"), "{to} isn't a DID");
+    if let Some(moved) = &moved {
+        anyhow::ensure!(moved["did"].as_str() == Some(to.as_str()), "this community has moved away from here, to {}", moved["did"]);
+    }
+    let identity = wyvrn_service::identity::load(&stores.community, &config.identity.path, "community")?.ok_or_else(|| anyhow::anyhow!("no community is kept here"))?;
+    let (agent, published) = wyvrn_service::address::build_agent(identity, &config.server.public_url, config.server.did_method)?;
+    let agent = Arc::new(agent);
+    let ask = |kind: &'static str, body: Value| {
+        let (agent, to) = (agent.clone(), to.clone());
+        async move {
+            let message = json!({ "type": format!("{PIURI}/{kind}"), "id": uuid::Uuid::new_v4().to_string(), "body": body });
+            match agent.request(&to, &message).await {
+                Ok(answer) => Ok(answer.message),
+                Err(AgentError::Problem { code, comment, .. }) => Err(anyhow::anyhow!("the old server refused {kind}: {} ({code})", comment.unwrap_or_default())),
+                Err(error) => Err(anyhow::anyhow!("asking the old server for {kind}: {error}")),
+            }
+        }
+    };
+
+    // Asked first: nothing changes here unless the old server takes it back.
+    let ready = ask("return", json!({})).await?;
+    let ready = &ready["body"];
+    let url = ready["url"].as_str().filter(|url| url.starts_with("https://") || url.starts_with("http://")).ok_or_else(|| anyhow::anyhow!("the old server said nowhere to go back to"))?;
+    let did = ready["did"].as_str().filter(|did| did.starts_with("did:")).unwrap_or(to.as_str());
+
+    // Read-only here from now on, every member told where it went once this server
+    // starts again.
+    if moved.is_none() {
+        store.set_setting(crate::moving::MOVED_TO_SETTING, &json!({ "url": url, "did": did }).to_string())?;
+        store.set_setting(crate::community::MOVING_SETTING, "1")?;
+        store.ask_to_tell_members()?;
+    }
+
+    // Its public address, handed to the old server: written from here, by the
+    // keys that may update it now; and the community's keys as they are now.
+    let identity_now: Value = serde_json::from_str(&agent.identity().to_json()?)?;
+    let mut returned = json!({ "identity": identity_now });
+    let mut handed = None;
+    let address = wyvrn_service::hosted_address::Address::from_env("COMMUNITY")?;
+    let kept = wyvrn_service::hosted_address::Kept::open(&stores.community, "community")?;
+    if let (Some(address), Some(published)) = (address, published) {
+        if kept.load(&address)?.is_some() {
+            let mut document = ready.get("document").filter(|document| document.is_object()).ok_or_else(|| anyhow::anyhow!("the old server sent no document to point {} at", address.did_web))?.clone();
+            // With the community's keys as they are now, which it takes back with it.
+            document["verificationMethod"] = agent.identity().did_document(did, url)["verificationMethod"].clone();
+            let update_key = wyvrn_service::hosted_address::update_key(&published)?;
+            let asking = agent.clone();
+            let ask_host: wyvrn_service::hosted_address::Ask = Box::new(move |host, message| {
+                let agent = asking.clone();
+                Box::pin(async move { Ok(agent.request(&host, &message).await.map_err(|error| anyhow::anyhow!("{error}"))?.message) })
+            });
+            let holding = wyvrn_service::hosted_address::Holding::new(address.clone(), kept, published, ask_host)?;
+            let log = holding.hand_over(&document, did, &update_key).await?;
+            returned["address_did"] = json!(log.did);
+            returned["address_log"] = json!(log.log);
+            handed = Some((address, log));
+        }
+    }
+
+    ask("returned", returned).await?;
+    // Its address's log as the old server published it, so nothing here writes
+    // after it (this server's keys no longer may).
+    if let Some((address, log)) = handed {
+        wyvrn_service::hosted_address::Kept::open(&stores.community, "community")?.save(&address, &log)?;
+    }
+    store.delete_setting(crate::moving::MOVED_FROM_SETTING)?;
+    tracing::warn!(to = %did, "the community went back to the server it came from: read-only here");
+    Ok(format!("back at {url} ({did}), with its keys as they are now: read-only here from now on. Anything written here since it moved in stays here, and isn't carried back. Start this server again so its members are told, and remove it once they have moved"))
 }
 
 impl Asking {

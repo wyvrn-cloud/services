@@ -350,6 +350,27 @@ pub fn keep(location: &Location, path: &Path, service: &str, identity: &Identity
     Ok(())
 }
 
+/// Keeps `identity` at `location` in place of the keys kept there: for a community
+/// whose keys changed while it was away, brought back by the server it moved to
+/// (community-move/1.0's `returned`). Never for keys made here.
+pub fn replace(location: &Location, path: &Path, service: &str, identity: &Identity) -> anyhow::Result<()> {
+    if let Some(held) = load(location, path, service)? {
+        if held.to_json()? == identity.to_json()? {
+            return Ok(());
+        }
+    }
+    match location {
+        Location::Sqlite(_) => write_file(path, &kept_form(identity, &place_of_file(path))?).with_context(|| format!("identity file {}", path.display()))?,
+        Location::MySql(_) | Location::Shared { .. } => {
+            let db = Db::open(location, &schema(), service)?;
+            let mut session = db.lock();
+            session.execute("DELETE FROM wyvrn_identity WHERE id = 1", params![])?;
+            session.execute("INSERT INTO wyvrn_identity (id, identity) VALUES (1, ?1)", params![kept_form(identity, &place_of_db(location, service))?])?;
+        }
+    }
+    Ok(())
+}
+
 fn in_database(db: &Db, location: &Location, path: &Path, service: &str) -> anyhow::Result<Identity> {
     const HELD: &str = "SELECT identity FROM wyvrn_identity WHERE id = 1";
     let at = place_of_db(location, service);
@@ -397,6 +418,25 @@ mod tests {
 
     fn keys(identity: &Identity) -> String {
         identity.to_json().unwrap()
+    }
+
+    #[test]
+    fn keys_brought_back_are_kept_in_place_of_the_old_ones() {
+        let dir = std::env::temp_dir().join(format!("wyvrn-identity-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (old, new) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let file = (Location::Sqlite(dir.join("den.db")), dir.join("identity.json"));
+        // (In a database: the same, under WYVRN_TEST_DATABASE_URL.)
+        let database = std::env::var("WYVRN_TEST_DATABASE_URL").ok().map(|server| (Location::MySql(format!("{}/wyvrn_identity_replace_{}", server.trim_end_matches('/'), std::process::id())), dir.join("unused.json")));
+        for (location, path) in std::iter::once(file).chain(database) {
+            keep(&location, &path, "community", &old).unwrap();
+            assert!(keep(&location, &path, "community", &new).is_err(), "keep never replaces");
+            replace(&location, &path, "community", &new).unwrap();
+            assert_eq!(keys(&load(&location, &path, "community").unwrap().unwrap()), keys(&new));
+            replace(&location, &path, "community", &new).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
