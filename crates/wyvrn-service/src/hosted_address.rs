@@ -315,6 +315,30 @@ impl Holding {
         Ok(())
     }
 
+    /// What this service wrote last, held back at its host (an entry that changes
+    /// where mail goes waits a day at a host that witnesses): withdrawn there and
+    /// dropped from the log kept here, so that the next entry follows the one the
+    /// host has published. Returns whether there was one. A service handing its
+    /// address on within that day writes after what is published, which is all
+    /// the next holder can take (did-hosting/1.0: one pending entry a name).
+    pub async fn withdraw_held_back(&self) -> anyhow::Result<bool> {
+        let Some(held) = self.kept.load(&self.address)? else { return Ok(false) };
+        let status = self.ask_host("status-request", json!({ "name": self.address.name }), None).await?;
+        let Some(pending) = status["body"]["pending"]["version_id"].as_str() else { return Ok(false) };
+        let published = status["body"]["version_id"].as_str().unwrap_or_default();
+        let lines: Vec<&str> = held.log.trim_end().lines().collect();
+        let version = |line: &str| serde_json::from_str::<Value>(line).ok().and_then(|entry| entry["versionId"].as_str().map(str::to_string));
+        anyhow::ensure!(lines.last().and_then(|line| version(line)).as_deref() == Some(pending), "{} has {pending} held back, which isn't the last entry kept here", self.address.did_web);
+        let Some(at) = lines.iter().position(|line| version(line).as_deref() == Some(published)) else {
+            bail!("{} has published {published}, which isn't in the log kept here", self.address.did_web);
+        };
+        self.ask_host("withdraw", json!({ "name": self.address.name, "version_id": pending }), Some(signed("withdraw", "text/plain", pending.as_bytes(), self.published.signing_jwk())?)).await?;
+        let log = lines[..=at].iter().map(|line| format!("{line}\n")).collect::<String>();
+        self.kept.save(&self.address, &Log { did: held.did, log })?;
+        tracing::warn!(version = %pending, "withdrew this service's held-back entry of its public address");
+        Ok(true)
+    }
+
     /// The address's next entry, handing it to another holder (a community going
     /// back to the server it moved from, community-move/1.0's `return`): it says
     /// what that holder's own `did:web` document (`service_did`'s `document`) says,

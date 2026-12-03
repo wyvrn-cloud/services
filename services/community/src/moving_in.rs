@@ -643,6 +643,10 @@ pub async fn move_back(config: &Config, stores: &Stores, to: Option<&str>) -> an
                 Box::pin(async move { Ok(agent.request(&host, &message).await.map_err(|error| anyhow::anyhow!("{error}"))?.message) })
             });
             let holding = wyvrn_service::hosted_address::Holding::new(address.clone(), kept, published, ask_host)?;
+            // What this server wrote to the address and its host still holds back
+            // (moved in within the day) is withdrawn: the old server can only
+            // publish after what is published.
+            holding.withdraw_held_back().await?;
             let log = holding.hand_over(&document, did, &update_key).await?;
             returned["address_did"] = json!(log.did);
             returned["address_log"] = json!(log.log);

@@ -18,6 +18,14 @@
 //!
 //! What the service asks of its DID host it asks as its `did:web`, the DID the
 //! host set its name aside for (`Agent::request_as` with `base_did`).
+//!
+//! A service may instead hold its address only to be verified by it, and go on
+//! speaking as its own `did:web` ([`Voice::keep_own`]; a community set to
+//! `COMMUNITY_SPEAK_AS=did-web`). What is sent to the address is read all the
+//! same; what it sends unasked comes from the `did:web`, with a `from_prior`
+//! signed as the address, so that whoever knew it by the address follows it to the
+//! `did:web`, checked against the address's history. The address names the
+//! `did:web` back (`alsoKnownAs`), which is what an app holds it to.
 
 use std::sync::RwLock;
 
@@ -65,6 +73,30 @@ impl Voice {
             .map_err(|why| anyhow!("signing the move to {did}: {why}"))?;
         *self.speaking.write().expect("voice lock poisoned") = Some(Speaking { did: did.to_string(), from_prior });
         tracing::info!(%did, from = %prior, "this service now speaks as its public address");
+        Ok(())
+    }
+
+    /// The service holds the address `did` (a `did:webvh`), whose own `did:web` is
+    /// `address`, and goes on speaking as its own `did:web`: what is sent to either
+    /// is read from now on, and what it sends unasked comes from its own DID, with
+    /// a `from_prior` from `did` (signed with the same key, as the address's
+    /// `#key-1`). `now` is Unix seconds.
+    pub async fn keep_own(&self, agent: &Agent, did: &str, address: &str, now: i64) -> anyhow::Result<()> {
+        let own = agent.base_did().to_string();
+        if self.speaking_as().as_deref() == Some(own.as_str()) {
+            return Ok(());
+        }
+        let messaging = agent.messaging();
+        let identity = agent.identity();
+        for name in [did, address] {
+            messaging.secrets.add_secret(AskarSecretKey::new(format!("{name}#key-2"), identity.key_agreement_key().clone()));
+        }
+        let signing_key = AskarSigningKey::new(format!("{did}#key-1"), identity.verification_key().clone());
+        let from_prior = didcomm_core::rotation::build_from_prior(&messaging.crypto, did, &own, &signing_key, now)
+            .await
+            .map_err(|why| anyhow!("signing the move from {did}: {why}"))?;
+        *self.speaking.write().expect("voice lock poisoned") = Some(Speaking { did: own.clone(), from_prior });
+        tracing::info!(address = %did, did = %own, "this service holds its public address, and speaks as its own did:web");
         Ok(())
     }
 
@@ -158,5 +190,25 @@ mod tests {
         let decode = |part: &str| -> Value { serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(part).unwrap()).unwrap() };
         assert_eq!(decode(header)["kid"], format!("{SERVICE}#key-1"));
         assert_eq!((decode(payload)["iss"].as_str(), decode(payload)["sub"].as_str(), decode(payload)["iat"].as_i64()), (Some(SERVICE), Some(HELD), Some(1_800_000_000)));
+    }
+
+    #[tokio::test]
+    async fn holding_an_address_only_to_be_verified_by_it_it_reads_there_and_speaks_as_its_did_web() {
+        let agent = Agent::with_did(Identity::generate().unwrap(), SERVICE);
+        let voice = Voice::default();
+        voice.keep_own(&agent, HELD, ADDRESS, 1_800_000_000).await.unwrap();
+        assert_eq!(voice.speaking_as().as_deref(), Some(SERVICE));
+        for kid in [format!("{HELD}#key-2"), format!("{ADDRESS}#key-2"), format!("{SERVICE}#key-2")] {
+            assert!(agent.messaging().secrets.get_secret_by_kid(&kid).await.is_some(), "{kid}");
+        }
+        // The move the other way: from the address, signed as it, to the did:web.
+        let from_prior = voice.speaking.read().unwrap().clone().unwrap().from_prior;
+        let [header, payload, _signature] = from_prior.split('.').collect::<Vec<_>>()[..] else { panic!("{from_prior}") };
+        let decode = |part: &str| -> Value { serde_json::from_slice(&base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(part).unwrap()).unwrap() };
+        assert_eq!(decode(header)["kid"], format!("{HELD}#key-1"));
+        assert_eq!((decode(payload)["iss"].as_str(), decode(payload)["sub"].as_str()), (Some(HELD), Some(SERVICE)));
+        // Told again (each time the address is brought up to date), nothing changes.
+        voice.keep_own(&agent, HELD, ADDRESS, 1_800_000_100).await.unwrap();
+        assert_eq!(voice.speaking.read().unwrap().clone().unwrap().from_prior, from_prior);
     }
 }

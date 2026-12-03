@@ -129,6 +129,7 @@ pub struct Opened {
 /// `prune_once`), as it sees fit.
 pub async fn open(config: &Config, stores: &Stores, opening: Opening) -> anyhow::Result<Opened> {
     let location = &stores.community;
+    let speak_as_did_web = speaks_as_did_web(opening.profile_env)?;
     // Kept with the store: in the database, for a service that has one.
     let identity = wyvrn_service::identity::load_or_generate(location, &config.identity.path, "community")?;
     // Its DID's Ed25519 key, which also signs what announcement channels send
@@ -188,15 +189,31 @@ pub async fn open(config: &Config, stores: &Stores, opening: Opening) -> anyhow:
         None => state,
     });
     let holding = match (opening.address, state.did_document.clone()) {
-        (Some(address), Some(document)) => Some(holding(&state, address, document, location)?),
+        (Some(address), Some(document)) => Some(holding(&state, address, document, location, speak_as_did_web)?),
         _ => None,
     };
     Ok(Opened { state, holding })
 }
 
+/// Whether a community that holds a public address speaks as its own `did:web`
+/// rather than as the address (`COMMUNITY_SPEAK_AS`: `address`, the default, or
+/// `did-web`). Speaking as its `did:web`, it holds the address only to be verified
+/// by it: the address's history says the `did:web` is the community's
+/// (`alsoKnownAs`, each naming the other). Only a server of its own says so: a
+/// host's communities speak as their addresses.
+fn speaks_as_did_web(profile_env: Option<&str>) -> anyhow::Result<bool> {
+    let Some(prefix) = profile_env else { return Ok(false) };
+    let setting = format!("{prefix}_SPEAK_AS");
+    match std::env::var(&setting).ok().map(|value| value.trim().to_ascii_lowercase()).filter(|value| !value.is_empty()).as_deref() {
+        None | Some("address") => Ok(false),
+        Some("did-web") => Ok(true),
+        Some(other) => anyhow::bail!("{setting}={other:?}: say address or did-web"),
+    }
+}
+
 /// The community's hold on `address`: asked of its DID host as its `did:web`, and
 /// spoken as once held.
-fn holding(state: &Arc<AppState>, address: Address, document: wyvrn_service::address::Published, location: &Location) -> anyhow::Result<Holding> {
+fn holding(state: &Arc<AppState>, address: Address, document: wyvrn_service::address::Published, location: &Location, speak_as_did_web: bool) -> anyhow::Result<Holding> {
     let asking = state.clone();
     let ask: wyvrn_service::hosted_address::Ask = Box::new(move |to, message| {
         let asking = asking.clone();
@@ -208,7 +225,12 @@ fn holding(state: &Arc<AppState>, address: Address, document: wyvrn_service::add
     let speaking = state.clone();
     let held: wyvrn_service::hosted_address::Held = Box::new(move |did, address| {
         let speaking = speaking.clone();
-        Box::pin(async move { speaking.voice.take_up(&speaking.agent, &did, &address, wyvrn_service::now()).await })
+        Box::pin(async move {
+            match speak_as_did_web {
+                true => speaking.voice.keep_own(&speaking.agent, &did, &address, wyvrn_service::now()).await,
+                false => speaking.voice.take_up(&speaking.agent, &did, &address, wyvrn_service::now()).await,
+            }
+        })
     });
     Ok(Holding::new(address, kept, document, ask)?.when_held(held))
 }

@@ -478,7 +478,8 @@ async fn a_service_holding_an_address_names_the_hosts_witness_from_its_first_ent
     use wyvrn_service::hosted_address::{Address, Holding, Kept};
     let host = start_host().await;
     let identity = Identity::generate().unwrap();
-    let asking = Arc::new(Agent::new(Identity::from_json(&identity.to_json().unwrap()).unwrap()).unwrap());
+    let kept_identity = identity.to_json().unwrap();
+    let asking = Arc::new(Agent::new(Identity::from_json(&kept_identity).unwrap()).unwrap());
     let (_, published) = build_agent(identity, "https://news.example/", DidMethod::Web).unwrap();
     let ask = {
         let (asking, host_did) = (asking.clone(), host.did.clone());
@@ -491,13 +492,39 @@ async fn a_service_holding_an_address_names_the_hosts_witness_from_its_first_ent
         })
     };
     let address = Address::parse(&format!("did:web:{}:news", host.domain)).unwrap();
-    let holding = Holding::new(address, Kept::scratch().unwrap(), published.unwrap(), ask).unwrap();
+    let holding = Holding::new(address.clone(), Kept::scratch().unwrap(), published.unwrap(), ask).unwrap();
     let did = holding.hold(1_800_000_000).await.unwrap();
     let log = reqwest::get(format!("{}news/did.jsonl", host.url)).await.unwrap().text().await.unwrap();
     let first: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
     assert_eq!(first["parameters"]["witness"], host.state.host.witness.as_ref().unwrap().parameter());
     let resolved = wyvrn_hosted_did::resolve(&did, &Http).await.expect("witnessed, and verified so");
     assert_eq!(resolved.did, did);
+
+    // The same keys, moved to another server (a community moving): the entry that
+    // sends its mail there is held back a day. Handing the address on within that
+    // day, the server withdraws it first, and keeps the log the host published.
+    let (_, moved) = build_agent(Identity::from_json(&kept_identity).unwrap(), "https://elsewhere.example/", DidMethod::Web).unwrap();
+    let moved_kept = Kept::scratch().unwrap();
+    moved_kept.save(&address, &wyvrn_service::hosted_address::Log { did: did.clone(), log: log.clone() }).unwrap();
+    let ask_again = {
+        let (asking, host_did) = (asking.clone(), host.did.clone());
+        Box::new(move |_to: String, mut message: Value| {
+            let (asking, host_did) = (asking.clone(), host_did.clone());
+            Box::pin(async move {
+                message["return_route"] = json!("all");
+                Ok(asking.send(&host_did, &message).await?.ok_or_else(|| anyhow::anyhow!("no answer"))?.message)
+            }) as std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Value>> + Send>>
+        })
+    };
+    let moved = Holding::new(address.clone(), moved_kept, moved.unwrap(), ask_again).unwrap();
+    assert!(!moved.withdraw_held_back().await.unwrap(), "nothing held back yet");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!(moved.hold(1_800_000_100).await.unwrap(), did);
+    assert!(host.state.host.store.pending("news").unwrap().is_some(), "where mail goes waits a day");
+    assert_eq!(reqwest::get(format!("{}news/did.jsonl", host.url)).await.unwrap().text().await.unwrap(), log);
+    assert!(moved.withdraw_held_back().await.unwrap());
+    assert!(host.state.host.store.pending("news").unwrap().is_none());
+    assert!(!moved.withdraw_held_back().await.unwrap(), "withdrawn once");
     let _ = std::fs::remove_file(&host.store_path);
 }
 
