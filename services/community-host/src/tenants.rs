@@ -424,8 +424,11 @@ impl Host {
             )),
             Arc::new(crate::buckets::OwnBucketPage { host: self.me.clone(), community: record.name.clone() }),
         ));
-        // Moved away, its address is the new server's: not spoken as, nor written, here.
-        let address = if record.state == State::MovedOut { None } else { self.address(&record.name)? };
+        // Moved away, its address is the new server's to write: spoken as here
+        // (below), never written, so that a member who knows the community by it
+        // is still answered, and told where it went, until the address names the
+        // new server (community/1.0, "Hosted communities, and moving").
+        let address = self.address(&record.name)?;
         let departure: Arc<dyn wyvrn_community::moving::Departure> = Arc::new(crate::moving::HostDeparture { host: self.me.clone(), community: record.name.clone() });
         let opening = Opening { profile_env: None, address, voice_tokens: format!("{}.", record.name), assistant: None, owner_pages: Some(owner_pages), departure: Some(departure) };
         let Opened { state, holding } = serve::open(&config, &stores, opening).await?;
@@ -451,9 +454,9 @@ impl Host {
             tokio::spawn(server::run_polls(state.clone())),
             tokio::spawn(wyvrn_community::outgoing::run_outgoing(state.clone())),
         ];
-        // Moving out, the address is the owner's server's to write next.
+        // Moving out or moved away, the address is the owner's server's to write next.
         if let Some(holding) = holding {
-            tasks.push(tokio::spawn(if record.state == State::Moving { Box::pin(holding.keep_speaking()) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> } else { Box::pin(holding.run()) }));
+            tasks.push(tokio::spawn(if matches!(record.state, State::Moving | State::MovedOut) { Box::pin(holding.keep_speaking()) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> } else { Box::pin(holding.run()) }));
         }
         tracing::info!(community = %record.name, did = %state.agent.did(), storage = record.storage.as_str(), "opened a community");
         Ok(Tenant { name: record.name.clone(), router: server::router(state.clone()), state, tasks, last_used: AtomicI64::new(now()) })

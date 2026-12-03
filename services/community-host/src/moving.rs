@@ -63,7 +63,7 @@ impl Departure for HostDeparture {
         host.exports.forget(&self.community);
         host.set_state(&self.community, State::MovedOut, until)?;
         tracing::warn!(community = %self.community, %moved_to, ?until, "moved to another server: read-only here until then");
-        // Opened again without its address (the new server's to write now), once
+        // Opened again as its address is spoken but not written (the new server's to write now), once
         // this answer has gone.
         let (weak, name) = (self.host.clone(), self.community.clone());
         tokio::spawn(async move {

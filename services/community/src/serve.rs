@@ -240,8 +240,12 @@ pub async fn serve(config: Config, assistant: Option<Assistant>) -> anyhow::Resu
     if let Some(holding) = holding {
         let store = &state.community.store;
         if store.setting(crate::moving::MOVED_TO_SETTING)?.is_some() {
-            // Moved away: the address is the new server's to write.
+            // Moved away: the address is the new server's to write. Still spoken
+            // as, never written, so that whoever knows the community by it is
+            // answered, and told where it went, until it names the new server.
             tracing::warn!("this community has moved away: read-only here, and its address left to the new server (`wyvrn-community remove-moved` removes it)");
+            let task = tokio::spawn(holding.keep_speaking());
+            *departure.holding.lock().unwrap_or_else(|p| p.into_inner()) = Some(task.abort_handle());
         } else {
             let task = if crate::moving::outgoing(store)?.is_some() { tokio::spawn(holding.keep_speaking()) } else { tokio::spawn(holding.run()) };
             *departure.holding.lock().unwrap_or_else(|p| p.into_inner()) = Some(task.abort_handle());
