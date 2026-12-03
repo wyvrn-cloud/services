@@ -514,6 +514,14 @@ impl Service for CommunityService {
     /// Members name each other by member id, and are told DIDs only where they
     /// moderate (member_ids.rs): what arrives is turned back into DIDs before
     /// anything here reads it, and the answer into member ids for whoever asked.
+    async fn answer_with_binaries(&self, incoming: &Incoming<'_>) -> anyhow::Result<Option<(Value, didcomm_agent::Binaries)>> {
+        // A move's pieces: their bytes raw on the CBOR profile (community-move/1.0).
+        if incoming.received.message_type().starts_with(crate::moving::PIURI) {
+            return crate::moving::answer_with_binaries(&self.0, incoming.received).await;
+        }
+        Ok(self.answer(incoming).await?.map(|answer| (answer, didcomm_agent::Binaries::new())))
+    }
+
     async fn answer(&self, incoming: &Incoming<'_>) -> anyhow::Result<Option<Value>> {
         let state = &self.0;
         // A server moving the community away (community-move/1.0): its own

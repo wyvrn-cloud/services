@@ -62,18 +62,29 @@ pub async fn receive<S: Service>(service: Arc<S>, body: Bytes) -> Response {
         // There is nobody to answer in DIDComm: say it where the sender will see it.
         return (StatusCode::FORBIDDEN, "this service only takes messages their sender has authenticated (authcrypt)").into_response();
     }
-    let reply = match service.answer(&Incoming { received: &received, sender_kid }).await {
+    let incoming = Incoming { received: &received, sender_kid };
+    // Asked for on this connection, the reply is the response: packed, not sent,
+    // with any bytes kept beside it packed as they are.
+    if received.wants_reply_on_connection() {
+        let (reply, binaries) = match service.answer_with_binaries(&incoming).await {
+            Ok(Some(reply)) => reply,
+            Ok(None) => return StatusCode::ACCEPTED.into_response(),
+            Err(e) => return internal(e),
+        };
+        return match agent.pack_reply_with_binaries(&received, &reply, binaries).await {
+            Ok(packed) => {
+                // The media type the reply was packed as: JSON or COSE, as the asker accepts.
+                let content_type = didcomm_core::jwe::peek_typ(&packed).unwrap_or_else(|_| "application/didcomm-encrypted+json".to_string());
+                ([(header::CONTENT_TYPE, content_type)], packed).into_response()
+            }
+            Err(e) => internal(e),
+        };
+    }
+    let reply = match service.answer(&incoming).await {
         Ok(Some(reply)) => reply,
         Ok(None) => return StatusCode::ACCEPTED.into_response(),
         Err(e) => return internal(e),
     };
-    // Asked for on this connection, the reply is the response: packed, not sent.
-    if received.wants_reply_on_connection() {
-        return match agent.pack_reply(&received, &reply).await {
-            Ok(packed) => ([(header::CONTENT_TYPE, "application/didcomm-encrypted+json")], packed).into_response(),
-            Err(e) => internal(e),
-        };
-    }
     // Sent to the sender's own address, after they have been told it was taken:
     // their request isn't held open while the reply crosses to their mediator
     // (asked 2026-11-26: a post to the updates channel, taken, timed out in the

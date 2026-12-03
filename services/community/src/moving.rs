@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use base64::Engine;
-use didcomm_agent::Received;
+use didcomm_agent::{Binaries, Received};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -585,6 +585,35 @@ pub fn cancel_offline(config: &crate::config::Config, stores: &crate::serve::Sto
 
 /// Answers a community-move/1.0 message to the community.
 pub async fn answer(state: &Arc<AppState>, received: &Received) -> anyhow::Result<Option<Value>> {
+    let mut binaries = Binaries::new();
+    let answer = answering(state, received, &mut binaries).await?;
+    Ok(answer.map(|mut answer| {
+        inline(&mut answer, binaries);
+        answer
+    }))
+}
+
+/// [`answer`], a piece's bytes kept beside it rather than base64 in it: for an
+/// answer on the connection, which goes as raw bytes on the CBOR profile.
+pub async fn answer_with_binaries(state: &Arc<AppState>, received: &Received) -> anyhow::Result<Option<(Value, Binaries)>> {
+    let mut binaries = Binaries::new();
+    Ok(answering(state, received, &mut binaries).await?.map(|answer| (answer, binaries)))
+}
+
+/// Bytes kept beside an answer put in it, as `data.base64`: where it goes some
+/// other way than on the connection (by a mediator, to the sender's address).
+fn inline(answer: &mut Value, mut binaries: Binaries) {
+    if binaries.is_empty() {
+        return;
+    }
+    for attachment in answer["attachments"].as_array_mut().into_iter().flatten() {
+        if let Some(bytes) = attachment["id"].as_str().and_then(|id| binaries.remove(id)) {
+            attachment["data"] = json!({ "base64": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes) });
+        }
+    }
+}
+
+async fn answering(state: &Arc<AppState>, received: &Received, binaries: &mut Binaries) -> anyhow::Result<Option<Value>> {
     let Some(sender) = received.sender.clone() else { return Ok(None) };
     let kind = received.message_type().strip_prefix(PIURI).unwrap_or_default().trim_start_matches('/').to_string();
     let body = &received.message["body"];
@@ -626,7 +655,8 @@ pub async fn answer(state: &Arc<AppState>, received: &Received) -> anyhow::Resul
                 Ok((body, attachment)) => {
                     let mut message = received.reply(&format!("{PIURI}/piece"), body);
                     if let Some(bytes) = attachment {
-                        message["attachments"] = json!([{ "id": "piece", "media_type": "application/octet-stream", "data": { "base64": base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes) } }]);
+                        message["attachments"] = json!([{ "id": "piece", "media_type": "application/octet-stream" }]);
+                        binaries.insert("piece", bytes);
                     }
                     Ok(Some(message))
                 }
