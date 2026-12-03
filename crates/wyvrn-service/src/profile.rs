@@ -13,12 +13,16 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::address::MAX_PICTURE_BYTES;
 use crate::db::{Db, Location, Schema, MYSQL_TABLE};
 use crate::params;
 
 pub const MAX_NAME_CHARS: usize = 80;
 pub const MAX_DESCRIPTION_CHARS: usize = 500;
+
+/// The largest picture an admin may set. Large enough for an animated GIF, which
+/// is kept as it was sent, every frame. It is not put inside the whois: that
+/// names it at the service's own address, by its hash ([`crate::address`]).
+pub const MAX_PICTURE_BYTES: usize = 1024 * 1024;
 
 /// A picture as it is kept and sent: its media type and its bytes, in base64.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,6 +35,12 @@ impl Picture {
     /// As a `data:` URL: how a profile holds a picture that is inside it.
     pub fn data_url(&self) -> String {
         format!("data:{};base64,{}", self.media_type, self.base64)
+    }
+
+    /// Its bytes, if its base64 reads.
+    pub fn bytes(&self) -> Option<Vec<u8>> {
+        let b64 = base64::engine::general_purpose::STANDARD_NO_PAD;
+        b64.decode(self.base64.trim_end_matches('=')).ok()
     }
 }
 
@@ -117,7 +127,7 @@ impl Change {
                     return Err(refused("e.p.msg.invalid-picture", "The picture is empty."));
                 }
                 if bytes.len() > MAX_PICTURE_BYTES {
-                    return Err(refused("e.p.msg.too-large", format!("The picture is over {} KB.", MAX_PICTURE_BYTES / 1024)));
+                    return Err(refused("e.p.msg.too-large", format!("The picture is over {} MB.", MAX_PICTURE_BYTES / 1024 / 1024)));
                 }
                 change.picture = Field::Set(Picture { media_type, base64: base64::engine::general_purpose::STANDARD.encode(bytes) });
             }

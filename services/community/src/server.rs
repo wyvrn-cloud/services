@@ -1779,7 +1779,9 @@ async fn take_message(State(state): State<Arc<AppState>>, request: axum::extract
             return (StatusCode::TOO_MANY_REQUESTS, "Too many messages from this address: wait a minute.").into_response();
         }
     }
-    let body = match axum::body::to_bytes(request.into_body(), 2 * 1024 * 1024).await {
+    // Room for a picture of up to a megabyte (an admin's `set-profile`, a
+    // member's profile) once it is base64 and encrypted.
+    let body = match axum::body::to_bytes(request.into_body(), 4 * 1024 * 1024).await {
         Ok(body) => body,
         Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
     };

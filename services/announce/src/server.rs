@@ -108,7 +108,14 @@ pub fn channel_info(config: &Config) -> anyhow::Result<ChannelInfo> {
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
-        .route("/", get(index).post(|State(state): State<Arc<AppState>>, body: Bytes| receive(Arc::new(ChannelService(state)), body)))
+        // Room for a picture of up to a megabyte (an admin's `set-profile`) once it
+        // is base64 and encrypted: more than axum's own 2 MB.
+        .route(
+            "/",
+            get(index)
+                .post(|State(state): State<Arc<AppState>>, body: Bytes| receive(Arc::new(ChannelService(state)), body))
+                .layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
         .route("/posts/{seq}", get(post_page))
         .route("/feed.xml", get(feed))
         .route("/api/channel", get(api_channel))
