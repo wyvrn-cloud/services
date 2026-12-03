@@ -15,11 +15,13 @@
 use std::collections::HashMap;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use didcomm_agent::{Agent, AgentError, Binaries, Identity};
-use futures_util::StreamExt;
+use didcomm_agent::{Agent, AgentError, Binaries, Identity, Received};
+use futures_util::{SinkExt, StreamExt};
+use tokio::sync::{mpsc, oneshot};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -48,11 +50,14 @@ pub struct Options {
     /// Stops once this many pieces have been taken, as if the process had been
     /// stopped: for tests of resuming.
     pub stop_after: Option<usize>,
+    /// Where the old server's WebSocket is, rather than where its DID document
+    /// says: for tests, whose servers are at `http://127.0.0.1`.
+    pub socket_at: Option<String>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { patience: Duration::from_secs(15 * 60), stop_after: None }
+        Self { patience: Duration::from_secs(15 * 60), stop_after: None, socket_at: None }
     }
 }
 
@@ -192,7 +197,9 @@ pub async fn move_in(config: &Config, to: &Stores, code: Option<&str>, options: 
     };
     let agent = Agent::new(Identity::from_json(&session.identity)?)?;
     tracing::info!(community = %session.community, as_did = %agent.did(), "moving a community here");
-    let mut asking = Asking { agent: Arc::new(agent), to: session.community.clone(), patience: options.patience };
+    let agent = Arc::new(agent);
+    let socket = Arc::new(MoveSocket::new(agent.clone(), session.community.clone(), options.socket_at.clone()));
+    let mut asking = Asking { agent, to: session.community.clone(), patience: options.patience, socket };
 
     // The transfer, and its manifest once it is ready.
     if session.state == "requested" {
@@ -563,6 +570,8 @@ struct Asking {
     agent: Arc<Agent>,
     to: String,
     patience: Duration,
+    /// The old server's WebSocket, where it has one: tried first.
+    socket: Arc<MoveSocket>,
 }
 
 impl Asking {
@@ -581,7 +590,11 @@ impl Asking {
         let mut wait = Duration::from_millis(500);
         loop {
             let message = json!({ "type": format!("{PIURI}/{kind}"), "id": uuid::Uuid::new_v4().to_string(), "body": body });
-            let failed = match self.agent.request_keeping_binaries(&self.to, &message).await {
+            let answered = match self.socket.request(&message).await {
+                Some(answered) => answered,
+                None => self.agent.request_keeping_binaries(&self.to, &message).await,
+            };
+            let failed = match answered {
                 Ok((answer, binaries)) => match check(&answer.message, &binaries) {
                     Ok(()) => return Ok((answer.message, binaries)),
                     Err(error) => error,
@@ -598,6 +611,165 @@ impl Asking {
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(Duration::from_secs(30));
         }
+    }
+}
+
+/// What the old server is asked on its WebSocket, and where its answer goes.
+type Asked = (Value, String, Answering);
+/// Where an answer on the socket goes: to whoever asked.
+type Answering = oneshot::Sender<Result<(Received, Binaries), AgentError>>;
+
+/// How long an answer on the old server's WebSocket is waited for before it is
+/// asked again: past the minute a server slows a busy address by (its messages a
+/// minute), with room to spare.
+const SOCKET_ANSWER_WITHIN: Duration = Duration::from_secs(150);
+
+/// The old server's WebSocket (DIDComm's WebSocket transport, the `ws://` or
+/// `wss://` endpoint its DID document lists), the move's messages asked on it, as
+/// many at once as the window: one connection, so neither a proxy's count of
+/// requests a minute nor a host's of posts sees each piece, and a server over its
+/// count of messages a minute slows the socket down rather than refusing. Answers
+/// come back on it, a piece's bytes raw beside it, matched to their questions by
+/// thread. Opened as first needed and again after it drops; given up for HTTPS
+/// for the rest of the move where there is no such endpoint, it can't be opened,
+/// or the server closes it on its limit (one from before it slowed sockets).
+struct MoveSocket {
+    agent: Arc<Agent>,
+    to: String,
+    /// Where the socket is, when not where `to`'s DID document says (tests).
+    at: Option<String>,
+    open: tokio::sync::Mutex<Option<mpsc::Sender<Asked>>>,
+    given_up: Arc<AtomicBool>,
+}
+
+impl MoveSocket {
+    fn new(agent: Arc<Agent>, to: String, at: Option<String>) -> Self {
+        Self { agent, to, at, open: tokio::sync::Mutex::new(None), given_up: Arc::new(AtomicBool::new(false)) }
+    }
+
+    /// `message` asked on the socket, and its answer; `None` once the socket is
+    /// given up, for the caller to ask over HTTPS.
+    async fn request(&self, message: &Value) -> Option<Result<(Received, Binaries), AgentError>> {
+        if self.given_up.load(Ordering::Relaxed) {
+            return None;
+        }
+        let sending = {
+            let mut open = self.open.lock().await;
+            match open.as_ref().filter(|sending| !sending.is_closed()) {
+                Some(sending) => sending.clone(),
+                None => match self.connect().await {
+                    Ok(sending) => {
+                        *open = Some(sending.clone());
+                        sending
+                    }
+                    Err(error) => {
+                        tracing::info!(error = %format!("{error:#}"), "asking the old server over HTTPS: its WebSocket can't be used");
+                        self.given_up.store(true, Ordering::Relaxed);
+                        return None;
+                    }
+                },
+            }
+        };
+        let mut message = message.clone();
+        message["return_route"] = json!("all");
+        let id = message["id"].as_str().unwrap_or_default().to_string();
+        let (answer_tx, answer_rx) = oneshot::channel();
+        if sending.send((message, id, answer_tx)).await.is_err() {
+            return Some(Err(AgentError::WebSocket("the old server's WebSocket closed".into())));
+        }
+        Some(match tokio::time::timeout(SOCKET_ANSWER_WITHIN, answer_rx).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) => Err(AgentError::WebSocket("the old server's WebSocket closed".into())),
+            Err(_) => Err(AgentError::WebSocket(format!("no answer on the old server's WebSocket in {}s", SOCKET_ANSWER_WITHIN.as_secs()))),
+        })
+    }
+
+    /// The first `ws://` or `wss://` DIDComm endpoint the old server's DID
+    /// document lists.
+    async fn listed_socket(&self) -> anyhow::Result<String> {
+        let document = didcomm_quickstart::default_resolver().resolve(&self.to).await.map_err(|error| anyhow::anyhow!("resolving {}: {error}", self.to))?;
+        Ok(document["service"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|service| service["type"] == "DIDCommMessaging")
+            .filter_map(|service| service["serviceEndpoint"]["uri"].as_str().or_else(|| service["serviceEndpoint"].as_str()))
+            .find(|uri| uri.starts_with("wss://") || uri.starts_with("ws://"))
+            .ok_or_else(|| anyhow::anyhow!("its DID document lists no WebSocket endpoint"))?
+            .to_string())
+    }
+
+    /// The socket opened, and a task keeping it: what is asked goes out, what comes
+    /// back goes to whoever asked it.
+    async fn connect(&self) -> anyhow::Result<mpsc::Sender<Asked>> {
+        let uri = match &self.at {
+            Some(at) => at.clone(),
+            None => self.listed_socket().await?,
+        };
+        // HTTP/1.1: a WebSocket is its upgrade (over TLS, ALPN would pick HTTP/2).
+        let http = reqwest::Client::builder().http1_only().connect_timeout(Duration::from_secs(30)).build()?;
+        // A piece comes in one frame: room for the biggest, sealed, with its answer.
+        let room = Some(MOST_PIECE_BYTES * 2);
+        let config = tungstenite::protocol::WebSocketConfig::default().max_frame_size(room).max_message_size(room);
+        let mut socket = reqwest_websocket::Upgrade::upgrade(http.get(&uri)).web_socket_config(config).send().await?.into_websocket().await?;
+        let (sending, mut asked) = mpsc::channel::<Asked>(MOST_WINDOW as usize * 2);
+        let (agent, to) = (self.agent.clone(), self.to.clone());
+        let giving_up = self.given_up.clone();
+        tokio::spawn(async move {
+            let mut waiting: HashMap<String, Answering> = HashMap::new();
+            loop {
+                tokio::select! {
+                    next = asked.recv() => {
+                        let Some((message, id, answer)) = next else { break };
+                        let packed = match agent.messaging().pack(&message, &to, Some(&agent.did_for(&to))).await {
+                            Ok(packed) => packed.message,
+                            Err(error) => {
+                                let _ = answer.send(Err(AgentError::from(error)));
+                                continue;
+                            }
+                        };
+                        let frame = match String::from_utf8(packed) {
+                            Ok(text) => reqwest_websocket::Message::Text(text),
+                            Err(bytes) => reqwest_websocket::Message::Binary(bytes.into_bytes().into()),
+                        };
+                        waiting.retain(|_, answer| !answer.is_closed());
+                        waiting.insert(id, answer);
+                        if socket.send(frame).await.is_err() {
+                            break;
+                        }
+                    }
+                    frame = socket.next() => {
+                        let bytes: Vec<u8> = match frame {
+                            Some(Ok(reqwest_websocket::Message::Text(text))) => text.into_bytes(),
+                            Some(Ok(reqwest_websocket::Message::Binary(bytes))) => bytes.to_vec(),
+                            Some(Ok(reqwest_websocket::Message::Close { code, .. })) => {
+                                // 1013, "try again later": a server that closes on its
+                                // limit, rather than slowing the socket.
+                                if u16::from(code) == 1013 {
+                                    tracing::info!("asking the old server over HTTPS: it closed its WebSocket on its limit");
+                                    giving_up.store(true, Ordering::Relaxed);
+                                }
+                                break;
+                            }
+                            Some(Ok(_)) => continue,
+                            Some(Err(_)) | None => break,
+                        };
+                        let Ok((received, binaries)) = agent.receive_keeping_binaries(&bytes).await else { continue };
+                        // Only the old server's answers, on the thread of a question.
+                        if received.sender.as_deref() != Some(to.as_str()) {
+                            continue;
+                        }
+                        // (A problem report may name the question's thread as its parent.)
+                        let thread = received.message["thid"].as_str().or_else(|| received.message["pthid"].as_str()).map(str::to_string);
+                        let Some(answer) = thread.and_then(|thread| waiting.remove(&thread)) else { continue };
+                        let _ = answer.send(if received.is_problem_report() { Err(received.into_problem()) } else { Ok((received, binaries)) });
+                    }
+                }
+            }
+            // Whoever is still waiting asks again (the caller's retries).
+            waiting.clear();
+        });
+        Ok(sending)
     }
 }
 

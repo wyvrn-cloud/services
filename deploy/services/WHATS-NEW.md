@@ -6,6 +6,24 @@ The images themselves arrive with each run: `wyvrn-did-host`, `wyvrn-stickers`, 
 
 The full compose blocks are in `docker-compose.yml` beside this file in wyvrn-services. Below, each is given as it goes in a compose file of the server's own (images carried over, `image:` and no `build:`).
 
+## Trusted proxies: the name each service reads (checked 2026-12-03)
+
+Each service believes `X-Forwarded-For` only from its trusted proxies, and with none set falls back to the Docker networks' gateways (`172.16.0.1` to `172.31.0.1`). Caddy in the same compose network reaches the services from its own container address (`172.18.0.x`), not a gateway, so a service whose setting isn't read counts every client as Caddy: everyone shares one address's limits. The names read are:
+
+| Service | Reads |
+|---|---|
+| `wyvrn-community` | `COMMUNITY_TRUSTED_PROXIES` (else `COMMUNITY_WEB_TRUSTED_PROXIES`) |
+| `wyvrn-community-host` (and the communities it keeps) | `COMMUNITY_HOST_WEB_TRUSTED_PROXIES` |
+| `wyvrn-relay` | `RELAY_TRUSTED_PROXIES` |
+| `wyvrn-verify` | `VERIFY_TRUSTED_PROXIES` |
+| mediator, socketdock | `TRUSTED_PROXIES` |
+
+`COMMUNITY_HOST_TRUSTED_PROXIES`, `RELAY_HOST_TRUSTED_PROXIES` and `VERIFY_HOST_TRUSTED_PROXIES` are not read by anything. community-host warns "requests come from a private address that isn't a trusted proxy" when it is counting a proxy.
+
+## A live connection over its limit is slowed, not closed (new 2026-12-03, new image, nothing to add)
+
+A community's WebSocket past its address's 300 messages a minute no longer has the connection closed with 1013: the server reads no more of it until the minute turns, then carries on, so nothing sent on it is lost. A server moving a community in (community-move/1.0) now asks for the pieces on the old server's WebSocket (`wss://`, listed in its DID document) where it has one: one connection, so Caddy's `rate_limit` on `/c/*` and community-host's 600 posts a minute per address see one request, not one per piece. It falls back to HTTPS where the socket can't be used.
+
 ## Restarting a community: its voice relay too, until each pair shares a network of its own
 
 `community-voice` and `community-host-voice` run in the network of `community` and `community-host` (`network_mode: service:...`). Recreating either community container (a new image) leaves its relay in the old container's network, where nothing reaches it: voice channels say "Can't reach the voice server" (seen 2026-11-07). Recreate the relay with it:
@@ -432,7 +450,7 @@ rate_limit {
 **Community: who a client is, with the web view on or off (WYV-97, WYV-98, WYV-106; 2026-11-23).**
 - New, optional: `COMMUNITY_TRUSTED_PROXIES` (`[server] trusted_proxies`), the proxies whose `X-Forwarded-For` every per-address limit believes: DIDComm messages, live connections and the web view, whether or not the web view is on. Unset, `COMMUNITY_WEB_TRUSTED_PROXIES` is still read; with neither, the Docker gateways (`172.16.0.1` to `172.31.0.1`) and loopback. A standalone community with `COMMUNITY_WEB=off` behind Caddy no longer counts every member as one address. If Caddy reaches it from anywhere else (another container's address, a host proxy), set it.
 - A request from a trusted proxy with nobody forwarded (the proxy's own, a health check) isn't counted. The first request from a private or loopback address that isn't trusted is warned about in the log: that is usually a proxy to add.
-- Each frame on a member's live connection now counts against the 300 messages a minute per address, as a POST does; past it the connection is closed with WebSocket code 1013 (try again later) and the app reconnects. Frames on a member's connection from anyone else are dropped unopened.
+- Each frame on a member's live connection now counts against the 300 messages a minute per address, as a POST does; past it the connection is closed with WebSocket code 1013 (try again later) and the app reconnects (since 2026-12-03: slowed to the next minute instead, see above). Frames on a member's connection from anyone else are dropped unopened.
 - The web view's per-minute limit and OIDC's registrations an hour count an IPv6 client by its /64.
 - In every service, an `X-Forwarded-For` entry that isn't an address (`unknown`) now ends the reading there, and all such clients share one bucket, rather than being skipped (which believed what the client wrote further left). `ip:port` entries are read as the address.
 

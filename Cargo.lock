@@ -5486,6 +5486,7 @@ dependencies = [
  "toml",
  "tower-http",
  "tracing",
+ "tungstenite 0.28.0",
  "url",
  "uuid",
  "wyvrn-files",

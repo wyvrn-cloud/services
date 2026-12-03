@@ -1196,9 +1196,7 @@ async fn live_connection(state: Arc<AppState>, socket: WebSocket, client: Option
         }
     });
     let (reply_tx, mut reply_rx) = mpsc::channel::<Vec<u8>>(64);
-    // Closing it, saying why: too many messages from its address (WYV-97).
-    let (close_tx, mut close_rx) = mpsc::channel::<(u16, &'static str)>(1);
-    let mut writing = tokio::spawn(async move {
+    let writing = tokio::spawn(async move {
         // A ping now and then: what tells a connection that has died without
         // closing (a device asleep, its network changed) from a quiet one. Its
         // answer, or anything else, keeps the reading below going.
@@ -1206,10 +1204,6 @@ async fn live_connection(state: Arc<AppState>, socket: WebSocket, client: Option
         pings.tick().await;
         loop {
             let packed = tokio::select! {
-                Some((code, reason)) = close_rx.recv() => {
-                    let _ = sink.send(Message::Close(Some(axum::extract::ws::CloseFrame { code, reason: reason.into() }))).await;
-                    break;
-                }
                 Some(p) = packed_rx.recv() => p,
                 Some(p) = reply_rx.recv() => p,
                 _ = pings.tick() => {
@@ -1251,10 +1245,12 @@ async fn live_connection(state: Arc<AppState>, socket: WebSocket, client: Option
     // Whom the holder's frames say they are from, as read without opening them
     // (`frame_sender`: `skid`, else `apu`): anyone else's are dropped unopened.
     let mut holder_sender: Option<String> = None;
-    let mut limited = false;
+    // Or a server moving the community away, asking for its pieces here
+    // (community-move/1.0): its DID, and whom its frames say they are from.
+    let mut mover: Option<(String, Option<String>)> = None;
     loop {
         let wait = tokio::time::Instant::now() + LIVE_SILENT_FOR;
-        let until = if holder.is_none() { wait.min(hello_by) } else { wait };
+        let until = if holder.is_none() && mover.is_none() { wait.min(hello_by) } else { wait };
         let Ok(Some(Ok(frame))) = tokio::time::timeout_at(until, stream.next()).await else { break };
         let bytes: Vec<u8> = match frame {
             Message::Text(text) => text.as_bytes().to_vec(),
@@ -1266,14 +1262,14 @@ async fn live_connection(state: Arc<AppState>, socket: WebSocket, client: Option
             continue;
         }
         // Each frame counts against its address's messages a minute, as a POST does
-        // (WYV-97). Over that, the connection is closed with "try again later",
-        // WebSocket's 429: the frame is never opened, so there is nobody to answer
-        // in DIDComm.
+        // (WYV-97). Over that, the frame waits for the next minute, and nothing more
+        // is read from the socket meanwhile: the sender is slowed to the limit, and
+        // what it sent (a move's pieces asked for, say) is taken in turn rather than
+        // lost with a closed connection. Pings still go out (the writer); a socket
+        // that hasn't said who it is is still closed at LIVE_HELLO_WITHIN.
         if let Some(client) = client {
-            if !message_allowed(client) {
-                limited = true;
-                let _ = close_tx.try_send((1013, "Too many messages from this address: wait a minute."));
-                break;
+            while !message_allowed(client) {
+                tokio::time::sleep(until_next_minute()).await;
             }
         }
         // One member's connection: anyone else's message on it, or one that names
@@ -1282,11 +1278,47 @@ async fn live_connection(state: Arc<AppState>, socket: WebSocket, client: Option
         if holder.is_some() && frame_sender(&bytes) != holder_sender {
             continue;
         }
+        if let Some((_, mover_sender)) = &mover {
+            if frame_sender(&bytes) != *mover_sender {
+                continue;
+            }
+        }
         // DID documents fetched to open it are charged to the socket's address
         // (WYV-73); past its share the frame is dropped unopened.
         let Ok(mut received) = wyvrn_service::fetch_budget::charged(client, state.agent.receive(&bytes)).await else { continue };
         let Ok(unpacked) = wyvrn_service::fetch_budget::charged(client, state.agent.messaging().unpack_verified(&bytes)).await else { continue };
         let (Some(sender), Some(sender_kid)) = (received.sender.clone(), unpacked.sender_kid) else { continue };
+        // A move's messages: answered as over HTTPS, a piece's bytes raw beside its
+        // answer in the one frame, and the socket never a member's (no presence, no
+        // rooms, nothing pushed). One mover's socket; on a member's, ignored.
+        if received.message_type().starts_with(crate::moving::PIURI) {
+            match &mover {
+                None if holder.is_none() => mover = Some((sender.clone(), frame_sender(&bytes))),
+                Some((did, _)) if did == &sender => {}
+                _ => continue,
+            }
+            let answer = match crate::moving::answer_with_binaries(&state, &received).await {
+                Ok(answer) => answer,
+                Err(error) => {
+                    tracing::warn!(%error, "couldn't answer a move's message");
+                    continue;
+                }
+            };
+            if let Some((reply, binaries)) = answer {
+                match state.agent.pack_reply_with_binaries(&received, &reply, binaries).await {
+                    Ok(packed) => {
+                        if reply_tx.send(packed).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) => tracing::warn!(%error, "couldn't pack a move's answer"),
+                }
+            }
+            continue;
+        }
+        if mover.is_some() {
+            continue;
+        }
         match &holder {
             None => {
                 let Some(held) = crate::web::posting::LiveHeld::take(&state.live_open, vec![(format!("ws:{sender}"), LIVE_PER_DID)]) else { break };
@@ -1363,10 +1395,6 @@ async fn live_connection(state: Arc<AppState>, socket: WebSocket, client: Option
     // (voice::LIVE_GRACE), which the sweep sees to.
     state.rooms.close_live(id, now());
     packing.abort();
-    if limited {
-        // Let the close frame go out first.
-        let _ = tokio::time::timeout(Duration::from_secs(2), &mut writing).await;
-    }
     writing.abort();
 }
 
@@ -1799,6 +1827,12 @@ fn message_allowed(address: std::net::IpAddr) -> bool {
     }
     entry.1 += 1;
     entry.1 <= MESSAGES_PER_ADDRESS_A_MINUTE
+}
+
+/// How long until the minute `message_allowed` counts in turns over.
+fn until_next_minute() -> Duration {
+    let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    Duration::from_millis((60_000 - (millis % 60_000) as u64).max(1))
 }
 
 async fn take_message(State(state): State<Arc<AppState>>, request: axum::extract::Request) -> Response {

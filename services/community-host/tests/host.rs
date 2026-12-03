@@ -980,7 +980,10 @@ async fn an_owner_moves_their_community_to_their_own_server_with_a_migration_cod
         stickers: Some(wyvrn_service::db::Location::Sqlite(root.join("data/stickers.sqlite"))),
         files: Some(wyvrn_service::db::Location::Sqlite(root.join("data/files/files.sqlite"))),
     };
-    let options = wyvrn_community::moving_in::Options { patience: std::time::Duration::from_secs(20), stop_after: None };
+    // On the hosted community's WebSocket, under the host's address as its DID
+    // document lists it (here at http://, so given).
+    let socket_at = Some(format!("{}c/leaving/", running.url.trim_end_matches('/').replacen("http://", "ws://", 1) + "/"));
+    let options = wyvrn_community::moving_in::Options { patience: std::time::Duration::from_secs(20), stop_after: None, socket_at };
     let outcome = wyvrn_community::moving_in::move_in(&config, &stores, Some(&code), options).await.unwrap();
     assert!(matches!(outcome, wyvrn_community::moving_in::Outcome::Done { handed_off: true, .. }), "{outcome:?}");
 

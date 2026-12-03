@@ -76,6 +76,7 @@ struct Old {
     stores: Stores,
     listener_at: std::net::SocketAddr,
     serving: tokio::task::JoinHandle<()>,
+    posts: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// The pieces a test's move is cut into: small, so a table and a file are several.
@@ -95,9 +96,20 @@ async fn open_old_cut(config: &Config, stores: &Stores, listener: tokio::net::Tc
     let opened = serve::open(config, stores, opening).await.unwrap();
     let state = opened.state;
     let listener_at = listener.local_addr().unwrap();
-    let app = wyvrn_community::server::router(state.clone());
+    // Every POST counted: what wasn't asked on the WebSocket.
+    let posts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counting = posts.clone();
+    let app = wyvrn_community::server::router(state.clone()).layer(axum::middleware::from_fn(move |request: axum::extract::Request, next: axum::middleware::Next| {
+        let counting = counting.clone();
+        async move {
+            if request.method() == axum::http::Method::POST {
+                counting.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            next.run(request).await
+        }
+    }));
     let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    Old { state, config: config.clone(), stores: stores.clone(), listener_at, serving }
+    Old { state, config: config.clone(), stores: stores.clone(), listener_at, serving, posts }
 }
 
 impl Old {
@@ -166,7 +178,7 @@ fn new_server(root: &Path, stores: Option<Stores>) -> (Config, Stores) {
 }
 
 fn quick() -> Options {
-    Options { patience: Duration::from_secs(20), stop_after: None }
+    Options { patience: Duration::from_secs(20), stop_after: None, socket_at: None }
 }
 
 /// Every file under `dir` but the records' database, with its hash.
@@ -389,6 +401,33 @@ async fn a_community_moves_out_of_and_into_mysql() {
     assert_eq!(held.to_json().unwrap(), old.state.agent.identity().to_json().unwrap());
 }
 
+/// On the old server's WebSocket: every message of the move on the one
+/// connection, none posted, pieces raw beside their answers as over HTTPS.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_community_moves_over_the_old_servers_websocket() {
+    let root = folder("old");
+    let old = old_server(&root, files_of(&root)).await;
+    let code = old.code(600);
+    let (config, stores) = new_server(&folder("new"), None);
+    let socket_at = format!("ws://{}/", old.listener_at);
+    let outcome = moving_in::move_in(&config, &stores, Some(&code.text()), Options { socket_at: Some(socket_at), ..quick() }).await.unwrap();
+    assert_eq!(old.posts.load(std::sync::atomic::Ordering::Relaxed), 0, "nothing posted: all of it on the socket");
+    moved_whole(&old, &config, &stores, outcome).await;
+}
+
+/// Where the socket can't be opened, the move is asked over HTTPS instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_whose_websocket_cant_be_opened_goes_over_https() {
+    let root = folder("old");
+    let old = old_server(&root, files_of(&root)).await;
+    let code = old.code(600);
+    let (config, stores) = new_server(&folder("new"), None);
+    let nowhere = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    let outcome = moving_in::move_in(&config, &stores, Some(&code.text()), Options { socket_at: Some(format!("ws://{nowhere}/")), ..quick() }).await.unwrap();
+    assert!(old.posts.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    moved_whole(&old, &config, &stores, outcome).await;
+}
+
 /// Into one MySQL (or MariaDB) database holding all three stores, as a server
 /// given a bare `DATABASE_URL` keeps them: the packs' and files' tables (their
 /// marks of what was done on opening among them) aren't taken for a community
@@ -444,7 +483,7 @@ async fn how_fast_a_move_goes() {
     let new_root = folder("speed-new");
     let (new_config, new_stores) = new_server(&new_root, None);
     let started = std::time::Instant::now();
-    let outcome = moving_in::move_in(&new_config, &new_stores, Some(&code.text()), Options { patience: Duration::from_secs(120), stop_after: None }).await.unwrap();
+    let outcome = moving_in::move_in(&new_config, &new_stores, Some(&code.text()), Options { patience: Duration::from_secs(120), socket_at: None, stop_after: None }).await.unwrap();
     let took = started.elapsed();
     assert!(matches!(outcome, Outcome::Done { handed_off: true, .. }), "{outcome:?}");
     println!("moved {mib} MiB of files and {posts} posts in {:.2}s: {:.1} MiB/s", took.as_secs_f64(), mib as f64 / took.as_secs_f64());
