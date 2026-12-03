@@ -1019,7 +1019,10 @@ async fn an_owner_moves_their_community_to_their_own_server_with_a_migration_cod
     assert_eq!(kind(&asked), "community", "{asked}");
     assert_eq!(asked["body"]["moved_to"]["did"], opened.state.agent.did(), "{asked}");
     let stranger = Peer::start().await;
-    assert_eq!(stranger.community(&did, "join", json!({})).await["body"]["code"], "e.p.req.moving");
+    let refused = stranger.community(&did, "join", json!({})).await;
+    assert_eq!(refused["body"]["code"], "e.p.req.moving", "{refused}");
+    // ...told where it went, to join there.
+    assert_eq!(refused["body"]["args"][0], opened.state.agent.did(), "{refused}");
     assert_eq!(told["body"]["moving"], true);
     // Opened again (without its address) and still answering, read-only.
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;

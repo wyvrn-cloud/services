@@ -1679,6 +1679,17 @@ impl Community {
                     return Ok(Outcome::reply(reply_to(message, COMMUNITY, self.community(&member)?)));
                 }
             }
+            // Moved: whoever is refused is told where it went, in the report's
+            // `args` (its DID, then its address), so that someone new asking to join
+            // by an address that still names this server goes on to the new one.
+            if let Some(moved) = self.store.setting(crate::moving::MOVED_TO_SETTING)?.and_then(|text| serde_json::from_str::<Value>(&text).ok()) {
+                let (did, url) = (moved["did"].as_str().unwrap_or_default(), moved["url"].as_str().unwrap_or_default());
+                if !did.is_empty() {
+                    let mut report = problem(message, "e.p.req.moving", "This community has moved to {2} ({1}). It can be read here, and nothing changed.");
+                    report["body"]["args"] = json!([did, url]);
+                    return Ok(Outcome::reply(report));
+                }
+            }
             return refuse(message, "e.p.req.moving", "This community is moving to another server. It can be read, and nothing changed, until it has.");
         }
         let Some(member) = self.store.member(sender)? else {
