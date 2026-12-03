@@ -389,6 +389,23 @@ async fn a_community_moves_out_of_and_into_mysql() {
     assert_eq!(held.to_json().unwrap(), old.state.agent.identity().to_json().unwrap());
 }
 
+/// Into one MySQL (or MariaDB) database holding all three stores, as a server
+/// given a bare `DATABASE_URL` keeps them: the packs' and files' tables (their
+/// marks of what was done on opening among them) aren't taken for a community
+/// already there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_community_moves_into_one_mysql_database_holding_its_packs_and_files() {
+    let Some(one) = mysql_database("one") else { return };
+    let root = folder("old");
+    let old = old_server(&root, files_of(&root)).await;
+    let code = old.code(600);
+    let new_root = folder("new");
+    let (config, stores) = new_server(&new_root, Some(Stores::beside(one.clone(), Some(one.clone()), Some(one))));
+    assert!(matches!(stores.files, Some(Location::Shared { .. })));
+    let outcome = moving_in::move_in(&config, &stores, Some(&code.text()), quick()).await.unwrap();
+    moved_whole(&old, &config, &stores, outcome).await;
+}
+
 /// How fast a move of some size goes, at the real piece size: not run by
 /// default (`cargo test --release --test moving -- --ignored --nocapture
 /// how_fast`). WYVRN_MOVE_MIB (256) of files in 16 MiB files, and

@@ -136,11 +136,22 @@ fn refuse_held(config: &Config, to: &Stores) -> anyhow::Result<()> {
         wyvrn_service::identity::load(&to.community, &config.identity.path, "community")?.is_none(),
         "this server holds a community's keys already: a community is moved only into an empty one"
     );
+    // Packs' and files' tables kept in the community's own database, under their
+    // prefixes: each store looks at its own, which leaves out what every store
+    // writes on opening (`wyvrn_migrated`'s marks), as `make_tables` just did.
+    let shared: Vec<String> = targets(to)
+        .into_iter()
+        .filter_map(|(_, _, location)| match location {
+            Location::Shared { prefix, .. } => Some(prefix.clone()),
+            _ => None,
+        })
+        .collect();
     for (name, service, location) in targets(to) {
+        let own_database = !matches!(location, Location::Shared { .. });
         let db = Db::open(location, &NOTHING, service)?;
         let mut session = db.lock();
         for table in session.tables()? {
-            if table == "wyvrn_moving_in" {
+            if table == "wyvrn_moving_in" || (own_database && shared.iter().any(|prefix| table.starts_with(prefix.as_str()))) {
                 continue;
             }
             let rows: i64 = session.query_value(&format!("SELECT COUNT(*) FROM \"{table}\""), &[])?;
