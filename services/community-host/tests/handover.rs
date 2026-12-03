@@ -121,7 +121,7 @@ async fn a_hosted_community_moves_to_its_owners_server_and_its_address_and_membe
     config.settle();
     let (agent, did_document) = server::build_agent(&config, Identity::generate().unwrap()).unwrap();
     let host = Host::new(config, Registry::scratch().unwrap());
-    let state = Arc::new(AppState { agent, host: host.clone(), did_document, resolver: didcomm_quickstart::default_resolver(), admin: Default::default() });
+    let state = Arc::new(AppState { agent, host: host.clone(), did_document, resolver: didcomm_quickstart::default_resolver(), admin: Default::default(), open: wyvrn_community_host::creating::open_pages(), made: Default::default() });
     test_tls::serve(listener, server::router(state));
 
     // A community made for its owner: the did:web at its path, and its address taken up.
