@@ -304,6 +304,16 @@ impl Community {
                     Ok(flows) => workflows.extend(flows.into_iter().map(|(id, title)| json!({ "template_id": id, "versions": [crate::admin_flows::VERSION], "title": title }))),
                     Err(error) => return Handled { answer: Some(Err(failed(error))), ..Handled::default() },
                 }
+                // And the bots' admin pages they may open (bot_pages.rs).
+                match self.pages_for(&member.did) {
+                    Ok(pages) => {
+                        for page in pages {
+                            let member_id = self.store.member_id(&page.bot, now).unwrap_or_default();
+                            workflows.push(json!({ "template_id": format!("{}{member_id}:{}", crate::bot_pages::PREFIX, page.page["id"].as_str().unwrap_or_default()), "versions": ["1.0"], "title": page.page["name"] }));
+                        }
+                    }
+                    Err(error) => return Handled { answer: Some(Err(failed(error))), ..Handled::default() },
+                }
                 // And the packs' own, for whoever may make them.
                 if let (Some(expressions), Some(own)) = (&self.expressions, &self.own) {
                     if self.powers(&member.did).is_ok_and(|powers| powers.has("manage_expressions")) {

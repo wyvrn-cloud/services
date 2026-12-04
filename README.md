@@ -12,6 +12,7 @@ that they share crates instead of each carrying its own copy of the same plumbin
 | [`services/stickers`](services/stickers) | Hosts sticker and custom-emoji packs. They are made by talking to it, as `workflow/1.0` workflows, and fetched from it over HTTPS. |
 | [`services/files`](services/files) | A files service: files too big for a message, put there in resumable chunks by the agents it allows (`files/1.0`) and served to anyone with the link. |
 | [`services/relay`](services/relay) | An outbound relay: agents registered with it send through it over a WebSocket (`outbound-relay/1.0`), so that where their messages go sees the relay and not them; set to, it carries their own mediator traffic too. |
+| [`services/discord-bridge`](services/discord-bridge) | Bridges a community's channels with a Discord server's: a bot member of the community, with an admin page that links a Discord server and pairs channels, and a Discord bot; what is said in a paired channel on either side is said on the other. |
 | [`crates/wyvrn-service`](crates/wyvrn-service) | What every DIDComm service does, whatever it is for. |
 | [`crates/wyvrn-hosted-did`](crates/wyvrn-hosted-did) | A hosted DID from both ends: the holder writing and signing its log, and anyone reading it -- from a `did:web` to the `did:webvh` behind it, verified, and its whois profile. Works on what was fetched; the fetching is the caller's. |
 | [`crates/wyvrn-hosted-did-wasm`](crates/wyvrn-hosted-did-wasm) | The same for a web app, as a WebAssembly module. |

@@ -787,6 +787,11 @@ impl Community {
             if !merges.is_empty() {
                 body["merged"] = json!(merges.iter().map(|(was, member, at)| json!({ "was": was, "member": member, "at": at })).collect::<Vec<_>>());
             }
+            // The bots' admin pages they may open (bot_pages.rs).
+            let pages = self.bot_pages_body(&member.did, wyvrn_service::now())?;
+            if !pages.is_empty() {
+                body["bot_pages"] = json!(pages);
+            }
             if let Some(rules) = self.rules()? {
                 body["rules"] = json!(rules.text);
                 body["rules_version"] = json!(rules.version);
@@ -914,6 +919,11 @@ impl Community {
             body["presence"] = json!({ "share": share, "status": status });
             if self.has_onboarding()? {
                 body["onboarding"] = json!({ "done": self.store.onboarded(&member.did)? });
+            }
+            // A bot that bridges: which Discord channel, category and role each here
+            // was brought in from (bridged.rs).
+            if self.bridges(&member.did)? {
+                self.add_discord_ids(&mut body)?;
             }
             Ok(body)
         })
@@ -1474,11 +1484,21 @@ impl Community {
         if body.get("poll").is_some_and(|p| !p.is_null()) && !self.may_in(sender, &channel, "create_polls")? {
             return refuse(message, "e.p.trust.not-authorized", "You can't make polls in this channel.");
         }
+        // Said elsewhere and bridged here by a bot (bridged.rs): written as whoever
+        // said it there, its id made from theirs.
+        let bridged = match self.bridged_of(sender, body)? {
+            Ok(bridged) => bridged,
+            Err((code, why)) => return refuse(message, code, &why),
+        };
         // Sent twice (a retry), it is the same post: its id, looked up once.
-        let given_id = body["id"].as_str().filter(|id| !id.is_empty() && id.len() <= 64);
+        let given_id = match &bridged {
+            Some(bridged) => Some(bridged.id.as_str()),
+            None => body["id"].as_str().filter(|id| !id.is_empty() && id.len() <= 64),
+        };
         let existing = given_id.map(|id| self.store.post_by_id(id)).transpose()?.flatten();
+        let sent_by_them = |post: &Post| if bridged.is_some() { crate::bridged::bridged_by(post) == Some(sender) } else { post.author_did == sender };
         // A post sent again after a lost answer isn't held to slow mode.
-        let again = existing.as_ref().is_some_and(|post| post.author_did == sender);
+        let again = existing.as_ref().is_some_and(sent_by_them);
         if !again && checked {
             if let Some(refused) = self.posting_refused(member, &channel, now)? {
                 return refused.answer(message);
@@ -1506,7 +1526,7 @@ impl Community {
         // Sent twice (a retry), it is the same post: answered as it was.
         let id = given_id.map(str::to_string).unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         if let Some(existing) = existing {
-            if existing.author_did != sender {
+            if !sent_by_them(&existing) {
                 return refuse(message, "e.p.msg.id-taken", "That id has been used.");
             }
             return Ok(Outcome::reply(reply_to(message, POSTED, json!({ "channel": existing.channel, "seq": existing.seq, "id": existing.id, "posted_at": existing.posted_at }))));
@@ -1579,7 +1599,11 @@ impl Community {
         };
         let written = content;
         let content = censored.as_ref().map_or(content, |censored| censored.content.as_str());
-        let post = self.store.add_post(&channel.id, &id, content, member, question.as_ref(), None, now)?;
+        if let Some(bridged) = &bridged {
+            extra.get_or_insert_with(|| json!({}))["bridged"] = bridged.extra.clone();
+        }
+        let author = bridged.as_ref().map_or(member, |bridged| &bridged.author);
+        let post = self.store.add_post(&channel.id, &id, content, author, question.as_ref(), None, now)?;
         // The sender's own time kept beside the server's (posted_at), which alone is
         // sent: a device's clock can be anything.
         if let Some(sent_at) = message["created_time"].as_i64() {
@@ -1602,8 +1626,8 @@ impl Community {
                 self.store.set_thread_flags(&post.id, false, false, section.as_deref())?;
             }
         }
-        // Whoever posts in a thread, or begins one, follows it.
-        if let Some(followed) = thread.as_deref().or(begins_thread.then_some(post.id.as_str())) {
+        // Whoever posts in a thread, or begins one, follows it (not a bot bridging it).
+        if let Some(followed) = thread.as_deref().or(begins_thread.then_some(post.id.as_str())).filter(|_| bridged.is_none()) {
             self.store.follow_thread(sender, followed, true)?;
         }
         let mut outcome = Outcome {
@@ -2112,7 +2136,8 @@ impl Community {
                 };
                 // A post is its author's to change, and nobody else's. Someone
                 // else's is removed by whoever may change the channel.
-                let removal = post.author_did != sender;
+                // (A bridged post is the bot's that bridged it to change, as its author.)
+                let removal = post.author_did != sender && crate::bridged::bridged_by(&post) != Some(sender);
                 if removal && message_type == EDIT {
                     return refuse(message, "e.p.trust.not-authorized", "Only whoever wrote a post changes it.");
                 }
@@ -2225,7 +2250,15 @@ impl Community {
                 if known.len() + new > MAX_REACTIONS && new > 0 {
                     return refuse(message, "e.p.msg.too-many", "That post has as many different reactions as one takes.");
                 }
-                self.store.set_reactions(&post.id, sender, &emoji, now)?;
+                // Someone's elsewhere, from a bot that bridges (bridged.rs).
+                let reactor = match body.get("as").filter(|r| !r.is_null()) {
+                    Some(_) => match self.reactor_as(sender, body)? {
+                        Ok(reactor) => reactor,
+                        Err((code, why)) => return refuse(message, code, &why),
+                    },
+                    None => sender.to_string(),
+                };
+                self.store.set_reactions(&post.id, &reactor, &emoji, now)?;
                 self.changed_answer(message, &post.id)
             }
 
@@ -2255,7 +2288,8 @@ impl Community {
                 // post, what it answers, or an answer to it.
                 let mut chain = self.store.chain_authors(&post.id)?;
                 chain.extend(self.store.repliers(&post.id)?);
-                if !chain.iter().any(|author| author == sender) {
+                // (Or a bot bridging a thread someone grew elsewhere: bridged.rs.)
+                if !chain.iter().any(|author| author == sender) && !self.bridges(sender)? {
                     return refuse(message, "e.p.trust.not-authorized", "A thread is started by someone who wrote in the replies it grows from.");
                 }
                 let name = line(&body["name"], MAX_THREAD_NAME);

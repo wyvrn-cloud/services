@@ -19,6 +19,8 @@ pub mod announcements;
 pub mod assistant;
 pub mod automod;
 pub mod board;
+pub mod bot_pages;
+pub mod bridged;
 pub mod bots;
 pub mod claims;
 pub mod discord;

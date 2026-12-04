@@ -1296,6 +1296,12 @@ const SQLITE: &str = "CREATE TABLE IF NOT EXISTS members (
         commands TEXT NOT NULL,
         at INTEGER NOT NULL
     );
+    -- The admin pages a bot's profile lists (bot_pages.rs).
+    CREATE TABLE IF NOT EXISTS bot_pages (
+        did TEXT PRIMARY KEY,
+        pages TEXT NOT NULL,
+        at INTEGER NOT NULL
+    );
     -- Bots let be bots, and by whom (bots.rs, WYV-89): a profile's bot: true takes
     -- effect only once someone who may manage roles approves it.
     CREATE TABLE IF NOT EXISTS bot_approvals (
@@ -2063,6 +2069,12 @@ fn schema() -> Schema {
                 at BIGINT NOT NULL,
                 PRIMARY KEY (did(255))
             ) {MYSQL_TABLE};
+            CREATE TABLE IF NOT EXISTS bot_pages (
+                did {MYSQL_DID} NOT NULL,
+                pages MEDIUMTEXT NOT NULL,
+                at BIGINT NOT NULL,
+                PRIMARY KEY (did(255))
+            ) {MYSQL_TABLE};
             CREATE TABLE IF NOT EXISTS bot_approvals (
                 did {MYSQL_DID} NOT NULL,
                 by_did {MYSQL_DID} NOT NULL,
@@ -2781,7 +2793,7 @@ impl Store {
         tx.execute("UPDATE event_hooks SET created_by = ?2 WHERE created_by = ?1", params![prior, new])?;
         tx.execute("UPDATE announce_followers SET created_by = ?2 WHERE created_by = ?1", params![prior, new])?;
         tx.execute("UPDATE bot_approvals SET by_did = ?2 WHERE by_did = ?1", params![prior, new])?;
-        for table in ["member_bots", "bot_approvals"] {
+        for table in ["member_bots", "bot_approvals", "bot_pages"] {
             tx.execute(&format!("UPDATE OR IGNORE {table} SET did = ?2 WHERE did = ?1"), params![prior, new])?;
             tx.execute(&format!("DELETE FROM {table} WHERE did = ?1"), params![prior])?;
         }

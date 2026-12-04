@@ -1,0 +1,27 @@
+# wyvrn-discord-bridge: what `cargo run` and the Docker image start with. The
+# environment overrides what a deployment most often changes (see README.md).
+
+[server]
+bind = "0.0.0.0:8080"
+# Where communities reach it: they send it what is posted, as to any member.
+public_url = "http://localhost:8080/"
+# "web" makes it did:web:<its own domain>; "peer" publishes nothing.
+did_method = "peer"
+
+[identity]
+path = "data/identity.json"
+
+[store]
+# Which Discord servers are linked to which communities, the channels paired,
+# and which message is which on each side. Nothing of what is said.
+path = "data/bridge.sqlite"
+
+[discord]
+# Discord's REST API. The bot's token is DISCORD_BOT_TOKEN, never written here.
+api = "https://discord.com/api/v10"
+# Where Discord serves people's pictures.
+cdn = "https://cdn.discordapp.com"
+
+[profile]
+name = "Discord bridge"
+description = "Bridges this community's channels with a Discord server's."

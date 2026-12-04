@@ -5559,6 +5559,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "wyvrn-discord-bridge"
+version = "0.0.1"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "axum",
+ "didcomm-agent",
+ "didcomm-quickstart",
+ "futures-util",
+ "reqwest",
+ "reqwest-websocket",
+ "serde",
+ "serde_json",
+ "tokio",
+ "toml",
+ "tracing",
+ "uuid",
+ "wyvrn-community",
+ "wyvrn-files",
+ "wyvrn-service",
+]
+
+[[package]]
 name = "wyvrn-files"
 version = "0.0.1"
 dependencies = [
