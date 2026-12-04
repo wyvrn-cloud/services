@@ -28,6 +28,7 @@ use anyhow::Context as _;
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use wyvrn_service::db::Value as DbValue;
 use wyvrn_service::params;
 
 use crate::files::Files;
@@ -1576,34 +1577,47 @@ impl Writer<'_, '_> {
             let mut db = store.db.lock();
             let mut seq: i64 = db.query_value("SELECT COALESCE(MAX(seq), 0) FROM posts WHERE channel = ?1", params![channel.id])?;
             let first = seq + 1;
+            // The posts these answer that are here already, asked for at once (one
+            // earlier in this chunk is found as it is written).
+            let mut answered: HashMap<String, (String, String)> = HashMap::new();
+            let asked: Vec<String> = prepared
+                .iter()
+                .filter_map(|(m, ..)| replied_to(m))
+                .map(|to| format!("{POST_PREFIX}{to}"))
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            for some in asked.chunks(500) {
+                let places = (1..=some.len()).map(|n| format!("?{n}")).collect::<Vec<_>>().join(", ");
+                let ids: Vec<DbValue> = some.iter().map(|id| DbValue::Text(id.clone())).collect();
+                for (id, author, said) in db.query(&format!("SELECT id, author_did, content FROM posts WHERE id IN ({places})"), &ids, |row| {
+                    Ok((row.get::<String>(0)?, row.get::<String>(1)?, row.get::<String>(2)?))
+                })? {
+                    answered.insert(id, (author, said));
+                }
+            }
+            let (mut posts, mut states, mut extras, mut reactions) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
             for (m, content, mentions, extra) in &prepared {
                 seq += 1;
                 let id = format!("{POST_PREFIX}{}", m.id);
                 let at = seconds(&m.timestamp).unwrap_or(ctx.now);
-                db.execute(
-                    "INSERT INTO posts (channel, seq, id, content, posted_at, author_did, author_name) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    params![channel.id, seq, id, content, at, format!("{AUTHOR_PREFIX}{}", m.author.id), m.author.shown_as()],
-                )?;
+                let author_did = format!("{AUTHOR_PREFIX}{}", m.author.id);
+                posts.push(params![channel.id, seq, id, content, at, author_did, m.author.shown_as()].to_vec());
                 // The post it answers, where it is here (imported, or by now).
-                let reply: Option<(String, String, String)> = match m.reference.as_ref().and_then(|r| r.message_id.as_ref()).filter(|_| m.kind == "Reply") {
-                    Some(to) => db.query_row("SELECT id, author_did, content FROM posts WHERE id = ?1", params![format!("{POST_PREFIX}{to}")], |row| {
-                        Ok((row.get::<String>(0)?, row.get::<String>(1)?, row.get::<String>(2)?))
-                    })?,
-                    None => None,
-                };
-                let (reply_to, reply_author, snippet) = match &reply {
-                    Some((id, author, said)) => (Some(id.clone()), Some(author.clone()), Some(said.chars().take(100).collect::<String>())),
+                let reply = replied_to(m).and_then(|to| {
+                    let to = format!("{POST_PREFIX}{to}");
+                    answered.get(&to).map(|(author, said)| (to.clone(), author.clone(), said.chars().take(100).collect::<String>()))
+                });
+                let (reply_to, reply_author, snippet) = match reply {
+                    Some((to, author, snippet)) => (Some(to), Some(author), Some(snippet)),
                     None => (None, None, None),
                 };
                 let mentions = (!mentions.is_empty()).then(|| Value::from(mentions.clone()).to_string());
                 let edited = m.timestamp_edited.as_deref().and_then(seconds);
                 let in_thread = root.as_ref().filter(|root| **root != id).cloned();
                 // rev 0: written before changes were counted, so nobody is sent it as one.
-                db.execute(
-                    "INSERT INTO post_state (post, rev, reply_to, reply_author, reply_snippet, thread, mentions, edited_at, pinned) VALUES (?1, 0, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    params![id, reply_to, reply_author, snippet, in_thread, mentions, edited, m.is_pinned],
-                )?;
-                db.execute("INSERT INTO post_extra (post, extra) VALUES (?1, ?2)", params![id, extra.to_string()])?;
+                states.push(params![id, 0i64, reply_to, reply_author, snippet, in_thread, mentions, edited, m.is_pinned].to_vec());
+                extras.push(params![id, extra.to_string()].to_vec());
                 for r in &m.reactions {
                     let emoji = match r.emoji.custom() {
                         None => Some(r.emoji.name.clone()),
@@ -1614,12 +1628,17 @@ impl Writer<'_, '_> {
                         continue;
                     };
                     for user in &r.users {
-                        db.execute("INSERT OR IGNORE INTO reactions (post, did, emoji, at) VALUES (?1, ?2, ?3, ?4)", params![id, format!("{AUTHOR_PREFIX}{}", user.id), emoji.clone(), at])?;
+                        reactions.push(params![id, format!("{AUTHOR_PREFIX}{}", user.id), emoji, at].to_vec());
                         written.reactions += 1;
                     }
                 }
+                answered.insert(id, (author_did, content.clone()));
                 written.posts += 1;
             }
+            insert_rows(&mut db, "INSERT INTO posts (channel, seq, id, content, posted_at, author_did, author_name) VALUES", &posts)?;
+            insert_rows(&mut db, "INSERT INTO post_state (post, rev, reply_to, reply_author, reply_snippet, thread, mentions, edited_at, pinned) VALUES", &states)?;
+            insert_rows(&mut db, "INSERT INTO post_extra (post, extra) VALUES", &extras)?;
+            insert_rows(&mut db, "INSERT OR IGNORE INTO reactions (post, did, emoji, at) VALUES", &reactions)?;
             // A private thread stays one: read by whoever manages threads here (who
             // was in it isn't in the export), until people are added to it.
             if let (Some(root), true) = (root, source.kind.contains("Private")) {
@@ -1639,6 +1658,48 @@ impl Writer<'_, '_> {
         })?;
         Ok(())
     }
+}
+
+/// The post `m` answers, by its Discord id: a reply's.
+fn replied_to(m: &Message) -> Option<&str> {
+    m.reference.as_ref().and_then(|r| r.message_id.as_deref()).filter(|_| m.kind == "Reply")
+}
+
+/// `rows` added by `head` (`INSERT INTO t (a, b) VALUES`), as many to a statement
+/// as come to about a MiB (500 at most), rather than one a row: a database across
+/// a network is a round trip a statement.
+fn insert_rows(db: &mut wyvrn_service::db::Session<'_>, head: &str, rows: &[Vec<DbValue>]) -> anyhow::Result<()> {
+    let size = |row: &Vec<DbValue>| -> usize {
+        row.iter()
+            .map(|v| match v {
+                DbValue::Text(text) => text.len(),
+                DbValue::Blob(bytes) => bytes.len(),
+                _ => 8,
+            })
+            .sum()
+    };
+    let mut start = 0;
+    while start < rows.len() {
+        let (mut end, mut bytes) = (start, 0);
+        while end < rows.len() && end - start < 500 && (end == start || bytes + size(&rows[end]) <= 1 << 20) {
+            bytes += size(&rows[end]);
+            end += 1;
+        }
+        let mut sql = String::from(head);
+        let mut n = 0;
+        for (i, row) in rows[start..end].iter().enumerate() {
+            sql.push_str(if i == 0 { " (" } else { ", (" });
+            for j in 0..row.len() {
+                n += 1;
+                sql.push_str(&if j == 0 { format!("?{n}") } else { format!(", ?{n}") });
+            }
+            sql.push(')');
+        }
+        let values: Vec<DbValue> = rows[start..end].iter().flatten().cloned().collect();
+        db.execute(&sql, &values)?;
+        start = end;
+    }
+    Ok(())
 }
 
 /// What [`refresh`] did.
