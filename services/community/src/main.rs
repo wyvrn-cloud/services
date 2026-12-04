@@ -14,6 +14,21 @@ wyvrn-community [--config <path>] bucket-check [<origin>]
                                                        write, read back and remove a test file in the files' bucket, and say
                                                        whether a page at <origin> (http://tauri.localhost unless given) may fetch from it
 wyvrn-community [--config <path>] move-files-to-bucket move every attached file not in the bucket there, hashes checked before and after
+wyvrn-community [--config <path>] discord-survey <folder> [<channel>...] [--out <file>]
+                                                       what a DiscordChatExporter backup (JSON, --media) holds and what
+                                                       importing it would take: messages, attachments, disk space. Counts only.
+wyvrn-community [--config <path>] import-discord <folder> <channel>...|--all [--map <discord-id>=<channel>]
+                     [--text-only] [--no-threads] [--expressions <folder>] [--refresh-embeds] [--refresh-files]
+                     [--refresh-mentions] [--dry-run]
+                                                       a Discord channel's history and its threads (by its id or name; a
+                                                       forum's by name; --all: every file in the folder) into the channel
+                                                       here of the same category and name (or as --map says), read among its
+                                                       posts by time. Files sealed, then moved to the bucket by the running
+                                                       server; nobody notified; again, only what isn't there yet. Each file
+                                                       is read as it goes, so a big channel needs no more memory than a
+                                                       small one. The --refresh-* flags write the posts already imported
+                                                       again (see wyvrn-community-host's help). --dry-run says what it would do.
+                                                       Safe while the server runs.
 wyvrn-community [--config <path>] import <folder>      bring the community in <folder> (an export's data/: identity.json,
                                                        community.sqlite, stickers.sqlite, files/) into where this server keeps
                                                        it (DATABASE_URL, else its files), then its files into the bucket if
@@ -90,6 +105,11 @@ async fn main() -> anyhow::Result<()> {
         ["bucket-check", origin] => wyvrn_files::commands::bucket_check(&files_of(&config)?.host.store, origin).await,
         ["move-files-to-bucket"] => wyvrn_files::commands::move_to_bucket(&files_of(&config)?.host.store).await,
         ["import", folder] => import(&config, std::path::Path::new(folder)).await,
+        ["discord-survey", folder, rest @ ..] => discord_survey(folder, rest),
+        ["import-discord", folder, rest @ ..] => {
+            let asked = wyvrn_community::discord_import::Asked::parse(folder, rest).map_err(|why| anyhow::anyhow!("{why}\n\n{USAGE}"))?;
+            tokio::task::block_in_place(|| import_discord(&config, &asked))
+        }
         ["move-code"] => move_code(&config, wyvrn_community::moving::CODE_FOR),
         ["move-code", minutes] => move_code(&config, minutes.parse::<i64>().map_err(|_| anyhow::anyhow!("{minutes} isn't a number of minutes"))? * 60),
         ["move-status"] => move_status(&config),
@@ -163,6 +183,49 @@ async fn import(config: &Config, folder: &std::path::Path) -> anyhow::Result<()>
     }
     println!("the keys are kept with the store now: identity.json may be removed once the server runs");
     Ok(())
+}
+
+/// `discord-survey`: counts of what a backup holds, as Markdown.
+fn discord_survey(folder: &str, rest: &[&str]) -> anyhow::Result<()> {
+    let mut only = Vec::new();
+    let mut out = None;
+    let mut args = rest.iter();
+    while let Some(arg) = args.next() {
+        match *arg {
+            "--out" => out = Some(args.next().ok_or_else(|| anyhow::anyhow!("--out needs a file"))?.to_string()),
+            flag if flag.starts_with("--") => anyhow::bail!("{flag}: unrecognized\n\n{USAGE}"),
+            channel => only.push(channel.to_string()),
+        }
+    }
+    let survey = wyvrn_community::discord_history::survey(std::path::Path::new(folder), &only, |file| eprintln!("reading {file}"))?;
+    match out {
+        Some(out) => {
+            std::fs::write(&out, survey.markdown())?;
+            println!("written: {out}");
+        }
+        None => println!("{}", survey.markdown()),
+    }
+    Ok(())
+}
+
+/// `import-discord`: into this community, its files where it keeps them (on disk
+/// first; the running server moves them to the bucket if there is one).
+fn import_discord(config: &Config, asked: &wyvrn_community::discord_import::Asked) -> anyhow::Result<()> {
+    let store = wyvrn_community::serve::open_store(config)?;
+    let files = wyvrn_community::serve::open_files(config)?;
+    let total = config.files.as_ref().map_or(0, |files| files.total_bytes);
+    // The configured total is this server's own to raise: said, not changed.
+    let mut make_room = |files: &wyvrn_community::files::Files, planned: u64| -> anyhow::Result<()> {
+        let used = files.host.store.used_total()?;
+        anyhow::ensure!(
+            total == 0 || used + planned <= total,
+            "the community's files would take {} of the {} its configuration allows ([files] total_bytes): raise it first",
+            wyvrn_community::discord_history::bytes(used + planned),
+            wyvrn_community::discord_history::bytes(total)
+        );
+        Ok(())
+    };
+    wyvrn_community::discord_import::run(&store, files.as_ref(), &config.server.public_url, "this community", asked, now(), &mut make_room)
 }
 
 /// A migration code, printed once: it is the community's to whoever holds it.
