@@ -325,7 +325,10 @@ impl Bucket {
     /// Puts `bytes` at `key` in one go.
     pub async fn put_bytes(&self, key: &str, bytes: Vec<u8>) -> anyhow::Result<()> {
         let url = self.s3.put_object(Some(&self.credentials), key).sign(SIGNED_FOR);
-        ok(self.client.put(url).body(bytes).send().await?, "putting a file").await?;
+        // Said outright: an empty body goes without a Content-Length otherwise, and
+        // Ceph's S3 (and so some buckets) refuses that with 411 MissingContentLength.
+        let length = bytes.len();
+        ok(self.client.put(url).header(reqwest::header::CONTENT_LENGTH, length).body(bytes).send().await?, "putting a file").await?;
         Ok(())
     }
 
@@ -523,6 +526,44 @@ mod tests {
         assert!(link.contains("response-content-type=image%2Fpng"), "{link}");
         assert!(link.contains("response-content-disposition=attachment"), "{link}");
         assert!(!link.contains("SECRET"), "{link}");
+    }
+
+    /// What a stand-in bucket was sent, one request's head, for each file put.
+    async fn heads_of_puts(files: Vec<Vec<u8>>) -> Vec<String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let count = files.len();
+        let server = tokio::spawn(async move {
+            let mut heads = Vec::new();
+            for _ in 0..count {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut seen = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = socket.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    seen.extend_from_slice(&buf[..n]);
+                }
+                heads.push(String::from_utf8_lossy(&seen).to_lowercase());
+                socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await.unwrap();
+            }
+            heads
+        });
+        let bucket = Bucket::new(&BucketConfig { endpoint, ..config() }).unwrap();
+        for (i, bytes) in files.into_iter().enumerate() {
+            bucket.put_bytes(&bucket.key(&format!("f{i}")), bytes).await.unwrap();
+        }
+        server.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_empty_file_is_put_with_its_length_said() {
+        let heads = heads_of_puts(vec![Vec::new(), b"hello".to_vec()]).await;
+        assert!(heads[0].contains("\r\ncontent-length: 0\r\n"), "{}", heads[0]);
+        assert!(heads[1].contains("\r\ncontent-length: 5\r\n"), "{}", heads[1]);
     }
 
     #[test]
