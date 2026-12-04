@@ -495,6 +495,11 @@ pub struct Store {
     pub(crate) db: Db,
 }
 
+/// When the poll a post's `extra` holds ends, if it holds one with an end.
+fn poll_ends(extra: &Value) -> Option<i64> {
+    extra.get("poll")?.get("ends_at")?.as_i64()
+}
+
 /// Not a post brought in from elsewhere (`imported_ranges`).
 const NOT_IMPORTED: &str = "NOT EXISTS (SELECT 1 FROM imported_ranges r WHERE r.channel = posts.channel AND posts.seq BETWEEN r.from_seq AND r.to_seq)";
 
@@ -1338,6 +1343,13 @@ const SQLITE: &str = "CREATE TABLE IF NOT EXISTS members (
     CREATE TABLE IF NOT EXISTS polls_ended (
         post TEXT PRIMARY KEY
     );
+    -- The polls with an end that hasn't come yet, and when: looked at every 30
+    -- seconds, so it mustn't mean reading every post (a community with a million
+    -- imported ones read them all for it).
+    CREATE TABLE IF NOT EXISTS polls_open (
+        post TEXT PRIMARY KEY,
+        ends_at INTEGER NOT NULL
+    );
     -- Forums, and their tags as JSON.
     CREATE TABLE IF NOT EXISTS channel_forum (
         channel TEXT PRIMARY KEY,
@@ -1606,6 +1618,7 @@ const SQLITE: &str = "CREATE TABLE IF NOT EXISTS members (
     CREATE INDEX IF NOT EXISTS threads_by_channel ON threads (channel);
     CREATE INDEX IF NOT EXISTS answering_by_owner ON answering (owner, post);
     CREATE INDEX IF NOT EXISTS flows_by_owner ON flows (owner);
+    CREATE INDEX IF NOT EXISTS polls_open_by_end ON polls_open (ends_at);
     CREATE INDEX IF NOT EXISTS message_requests_by_to ON message_requests (to_did);
     CREATE INDEX IF NOT EXISTS member_overrides_by_did ON member_overrides (did);
     CREATE INDEX IF NOT EXISTS form_answers_by_channel ON form_answers (channel, at);
@@ -2137,6 +2150,10 @@ fn schema() -> Schema {
             CREATE TABLE IF NOT EXISTS polls_ended (
                 post VARCHAR(255) NOT NULL PRIMARY KEY
             ) {MYSQL_TABLE};
+            CREATE TABLE IF NOT EXISTS polls_open (
+                post VARCHAR(255) NOT NULL PRIMARY KEY,
+                ends_at BIGINT NOT NULL
+            ) {MYSQL_TABLE};
             CREATE TABLE IF NOT EXISTS channel_forum (
                 channel VARCHAR(255) NOT NULL PRIMARY KEY,
                 tags TEXT NOT NULL
@@ -2358,6 +2375,7 @@ fn schema() -> Schema {
             CREATE INDEX IF NOT EXISTS threads_by_channel ON threads (channel);
             CREATE INDEX IF NOT EXISTS answering_by_owner ON answering (owner(255), post);
             CREATE INDEX IF NOT EXISTS flows_by_owner ON flows (owner(255));
+            CREATE INDEX IF NOT EXISTS polls_open_by_end ON polls_open (ends_at);
             CREATE INDEX IF NOT EXISTS message_requests_by_to ON message_requests (to_did(255));
             CREATE INDEX IF NOT EXISTS member_overrides_by_did ON member_overrides (did(255));
             CREATE INDEX IF NOT EXISTS form_answers_by_channel ON form_answers (channel, at);
@@ -2407,7 +2425,35 @@ impl Store {
         let store = Self::with_cache(Db::open(location, &schema(), "community")?);
         store.bring_together_long_forms()?;
         store.hash_pictures()?;
+        store.list_open_polls()?;
         Ok(store)
+    }
+
+    /// Fills `polls_open` from the polls already posted, once: a store from before
+    /// it had only their posts' extras to find them by.
+    fn list_open_polls(&self) -> anyhow::Result<()> {
+        const DONE: &str = "polls_open_listed";
+        if self.setting(DONE)?.is_some() {
+            return Ok(());
+        }
+        // A store with nothing in it has nothing to list, and stays empty (one is
+        // copied only into a store that is: `import`).
+        let any: Option<String> = self.db.lock().query_row("SELECT post FROM post_extra LIMIT 1", params![], |row| row.get(0))?;
+        if any.is_none() {
+            return Ok(());
+        }
+        let polls: Vec<(String, String)> = self.db.lock().query(
+            "SELECT post, extra FROM post_extra WHERE extra LIKE '%\"poll\"%' AND post NOT IN (SELECT post FROM polls_ended)",
+            params![],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        for (post, extra) in polls {
+            if let Some(ends) = poll_ends(&serde_json::from_str(&extra).unwrap_or(Value::Null)) {
+                self.db.lock().execute("INSERT OR REPLACE INTO polls_open (post, ends_at) VALUES (?1, ?2)", params![post, ends])?;
+            }
+        }
+        self.set_setting(DONE, "1")?;
+        Ok(())
     }
 
     /// The columns added to tables after they were first made, `(table, column,
@@ -3440,7 +3486,7 @@ impl Store {
         let due: Vec<String> = self.db.lock().query("SELECT channel FROM channel_trash WHERE trashed_at < ?1", params![before], |row| row.get(0))?;
         for id in &due {
             self.db.lock().transaction(|tx| {
-                for table in ["post_state", "reactions", "post_removals", "post_voice_invites", "post_extra", "post_sent", "post_censored", "post_deleted_text", "votes", "polls_ended", "answering"] {
+                for table in ["post_state", "reactions", "post_removals", "post_voice_invites", "post_extra", "post_sent", "post_censored", "post_deleted_text", "votes", "polls_ended", "polls_open", "answering"] {
                     tx.execute(&format!("DELETE FROM {table} WHERE post IN (SELECT id FROM posts WHERE channel = ?1)"), params![id])?;
                 }
                 tx.execute("DELETE FROM thread_follows WHERE thread IN (SELECT id FROM threads WHERE channel = ?1)", params![id])?;
@@ -3728,6 +3774,7 @@ impl Store {
         db.execute("UPDATE posts SET content = '', question = NULL, answer = NULL WHERE id = ?1", params![id])?;
         db.execute("DELETE FROM reactions WHERE post = ?1", params![id])?;
         db.execute("DELETE FROM post_extra WHERE post = ?1", params![id])?;
+        db.execute("DELETE FROM polls_open WHERE post = ?1", params![id])?;
         db.execute("DELETE FROM post_censored WHERE post = ?1", params![id])?;
         db.execute("DELETE FROM votes WHERE post = ?1", params![id])?;
         Self::touch(&mut db, id)?;
@@ -4812,7 +4859,20 @@ impl Store {
     }
 
     pub fn set_post_extra(&self, id: &str, extra: &Value) -> Result<()> {
-        self.db.lock().execute("INSERT OR REPLACE INTO post_extra (post, extra) VALUES (?1, ?2)", params![id, extra.to_string()])?;
+        let mut db = self.db.lock();
+        db.execute("INSERT OR REPLACE INTO post_extra (post, extra) VALUES (?1, ?2)", params![id, extra.to_string()])?;
+        Self::note_poll(&mut db, id, extra)?;
+        Ok(())
+    }
+
+    /// Keeps `polls_open` as `extra` says: a poll with an end not yet told of
+    /// listed, anything else not.
+    fn note_poll(db: &mut wyvrn_service::db::Session<'_>, id: &str, extra: &Value) -> Result<()> {
+        let told: Option<String> = db.query_row("SELECT post FROM polls_ended WHERE post = ?1", params![id], |row| row.get(0))?;
+        match poll_ends(extra).filter(|_| told.is_none()) {
+            Some(ends) => db.execute("INSERT OR REPLACE INTO polls_open (post, ends_at) VALUES (?1, ?2)", params![id, ends])?,
+            None => db.execute("DELETE FROM polls_open WHERE post = ?1", params![id])?,
+        };
         Ok(())
     }
 
@@ -4835,6 +4895,7 @@ impl Store {
         if db.execute("UPDATE post_extra SET extra = ?3 WHERE post = ?1 AND extra = ?2", params![id, was, extra.to_string()])? == 0 {
             return Ok(false);
         }
+        Self::note_poll(&mut db, id, extra)?;
         Self::touch(&mut db, id)?;
         Ok(true)
     }
@@ -4856,31 +4917,18 @@ impl Store {
     /// marked told, and takes the next `rev`.
     pub fn polls_just_ended(&self, now: i64) -> Result<Vec<String>> {
         let mut db = self.db.lock();
-        let ended: Vec<(String, String)> = db.query(
-            "SELECT post, extra FROM post_extra WHERE extra LIKE '%\"poll\"%' AND post NOT IN (SELECT post FROM polls_ended)",
-            params![],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        let mut told = Vec::new();
-        for (post, extra) in ended {
-            let ends = serde_json::from_str::<Value>(&extra).ok().and_then(|extra| extra["poll"]["ends_at"].as_i64());
-            if ends.is_some_and(|ends| ends <= now) {
-                db.execute("INSERT OR IGNORE INTO polls_ended (post) VALUES (?1)", params![post])?;
-                Self::touch(&mut db, &post)?;
-                told.push(post);
-            }
+        let ended: Vec<String> = db.query("SELECT post FROM polls_open WHERE ends_at <= ?1", params![now], |row| row.get(0))?;
+        for post in &ended {
+            db.execute("INSERT OR IGNORE INTO polls_ended (post) VALUES (?1)", params![post])?;
+            db.execute("DELETE FROM polls_open WHERE post = ?1", params![post])?;
+            Self::touch(&mut db, post)?;
         }
-        Ok(told)
+        Ok(ended)
     }
 
     /// When the soonest poll still running ends, if one is.
     pub fn next_poll_end(&self) -> Result<Option<i64>> {
-        let extras: Vec<String> = self.db.lock().query(
-            "SELECT extra FROM post_extra WHERE extra LIKE '%\"poll\"%' AND post NOT IN (SELECT post FROM polls_ended)",
-            params![],
-            |row| row.get(0),
-        )?;
-        Ok(extras.iter().filter_map(|extra| serde_json::from_str::<Value>(extra).ok()?["poll"]["ends_at"].as_i64()).min())
+        self.db.lock().query_value("SELECT MIN(ends_at) FROM polls_open", params![])
     }
 
     /// Makes `channel` a forum with `tags`, or changes them.
@@ -5227,5 +5275,50 @@ mod tell_members {
         assert!(!command.take_tell_members().unwrap());
         drop((command, server));
         let _ = std::fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod open_polls {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn polls_are_found_by_their_end_not_by_reading_every_post() {
+        // A file of its own, or a database of its own on the MySQL server
+        // `WYVRN_TEST_DATABASE_URL` names.
+        let path = std::env::temp_dir().join(format!("wyvrn-community-polls-{}.db", uuid::Uuid::new_v4()));
+        let location = match std::env::var("WYVRN_TEST_DATABASE_URL").ok().filter(|url| !url.is_empty()) {
+            Some(url) => Location::Shared { server: url.trim_end_matches('/').to_string(), database: format!("wyvrn_test_polls_{}", uuid::Uuid::new_v4().simple()), prefix: "c1_".into() },
+            None => Location::Sqlite(path.clone()),
+        };
+        let poll = |ends: i64| json!({ "poll": { "question": "q", "answers": ["a", "b"], "ends_at": ends } });
+        {
+            let store = Store::open(&location).unwrap();
+            store.set_post_extra("p-soon", &poll(100)).unwrap();
+            store.set_post_extra("p-later", &poll(200)).unwrap();
+            store.set_post_extra("p-none", &json!({ "media": [] })).unwrap();
+            assert_eq!(store.next_poll_end().unwrap(), Some(100));
+            assert!(store.polls_just_ended(99).unwrap().is_empty());
+            assert_eq!(store.polls_just_ended(150).unwrap(), ["p-soon"]);
+            assert!(store.polls_just_ended(150).unwrap().is_empty(), "told once");
+            // Its extra written again (an edit, a refresh): not open again.
+            store.set_post_extra("p-soon", &poll(100)).unwrap();
+            assert_eq!(store.next_poll_end().unwrap(), Some(200));
+            // A poll taken out of its post isn't waited for.
+            store.set_post_extra("p-later", &json!({})).unwrap();
+            assert_eq!(store.next_poll_end().unwrap(), None);
+            // As a store from before `polls_open`: polls only in their posts' extras.
+            store.set_post_extra("p-old", &poll(300)).unwrap();
+            store.db.lock().execute("DELETE FROM polls_open", params![]).unwrap();
+            store.db.lock().execute("DELETE FROM settings WHERE name = 'polls_open_listed'", params![]).unwrap();
+        }
+        let store = Store::open(&location).unwrap();
+        assert_eq!(store.next_poll_end().unwrap(), Some(300), "listed as the store is opened");
+        assert_eq!(store.polls_just_ended(1_000).unwrap(), ["p-old"]);
+        drop(store);
+        // Opened again: listed already, nothing more.
+        assert_eq!(Store::open(&location).unwrap().next_poll_end().unwrap(), None);
+        let _ = std::fs::remove_file(&path);
     }
 }
