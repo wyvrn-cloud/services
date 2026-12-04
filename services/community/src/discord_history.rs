@@ -1168,10 +1168,11 @@ fn keep_file(files: &Files, owner: &str, path: &Path, name: &str, now: i64) -> a
     Ok((attachment, item))
 }
 
-/// The longest file name kept, in characters: a file's name is held in 255
-/// (`f_files.name`), and Discord's can be longer (a picture pasted from Google:
-/// 512 random characters and `.png`).
-const NAME_CHARS: usize = 120;
+/// The longest file name kept, in characters: what a file's name is held in
+/// (`f_files.name`, a `VARCHAR(255)`, which MySQL and MariaDB count in
+/// characters). Discord's can be longer (a picture pasted from Google: 512 random
+/// characters and `.png`); only those are cut.
+const NAME_CHARS: usize = 255;
 
 /// `name`, cut to [`NAME_CHARS`] where it is longer: its start, and its ending
 /// (`.png`) where it has a short one.
@@ -1991,7 +1992,9 @@ mod tests {
         assert_eq!(short.chars().count(), NAME_CHARS);
         assert!(short.starts_with("AAAA") && short.ends_with("A.png"), "{short}");
         assert_eq!(short_name(&"写".repeat(300)).chars().count(), NAME_CHARS);
-        let odd = format!("{}.not an ending", "b".repeat(200));
+        let fits = format!("{}.png", "c".repeat(NAME_CHARS - 4));
+        assert_eq!(short_name(&fits), fits, "a name that fits is kept whole");
+        let odd = format!("{}.not an ending", "b".repeat(300));
         assert_eq!(short_name(&odd), "b".repeat(NAME_CHARS));
     }
 
