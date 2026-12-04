@@ -716,6 +716,8 @@ impl Community {
         }
         // Being a bot, and its commands (bots.rs).
         let bot_changed = self.take_bot(sender, profile, now)?;
+        // And the admin pages it adds (bot_pages.rs).
+        let bot_changed = self.take_bot_pages(sender, profile, now)? || bot_changed;
         if before == after {
             return Ok(bot_changed || linked_changed);
         }

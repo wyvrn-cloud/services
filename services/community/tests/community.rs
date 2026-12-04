@@ -6252,3 +6252,126 @@ async fn someone_new_is_asked_for_their_name_as_they_are_let_in_even_with_a_pict
     let entry = listed["body"]["members"].as_array().unwrap().iter().find(|m| m["did"] == newcomer.did()).cloned().unwrap_or_else(|| panic!("{listed}"));
     assert_eq!(entry["name"], "Nia", "{entry}");
 }
+
+/// A bot member saying it is one, with `more` in its profile, approved by `admin`.
+async fn approved_bot(server: &Running, admin: &Peer, bot: &Peer, more: Value) {
+    let mut profile = json!({ "displayName": "Bridge", "bot": true });
+    for (key, value) in more.as_object().unwrap() {
+        profile[key] = value.clone();
+    }
+    bot.agent.send(&bot.server, &json!({ "type": "https://didcomm.org/user-profile/1.0/profile", "body": { "profile": profile } })).await.unwrap();
+    for _ in 0..50 {
+        if server.state.community.store.bot_asked(&bot.did()).unwrap().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let approved = admin.community("approve-bot", json!({ "member": server.id(bot), "approved": true })).await;
+    assert_eq!(kind(&approved), "members", "{approved}");
+}
+
+#[tokio::test]
+async fn a_bot_holding_administrator_bridges_posts_under_their_authors_elsewhere() {
+    let server = start_server("").await;
+    let (admin, member, bot) = (Peer::start(&server).await, Peer::start(&server).await, Peer::start(&server).await);
+    server.admit(&[&admin, &member, &bot]);
+    member.community("join", json!({})).await;
+    bot.community("join", json!({})).await;
+    let channel = open_channel(&admin, "general").await;
+    approved_bot(&server, &admin, &bot, json!({})).await;
+    let said = |id: &str, author: &str, content: &str| json!({ "channel": channel, "content": content, "bridged": { "from": "discord", "id": id, "channel": "222", "author": { "id": author, "name": "ann" } } });
+
+    // Approved isn't enough: bridging writes under others' names.
+    assert_eq!(bot.community("post", said("111", "333", "hi")).await["body"]["code"], "e.p.trust.not-authorized");
+    admin.community("set-member", json!({ "did": bot.did(), "role": "admin" })).await;
+    assert_eq!(member.community("post", said("111", "333", "hi")).await["body"]["code"], "e.p.trust.not-authorized");
+    assert_eq!(bot.community("post", json!({ "channel": channel, "content": "x", "bridged": { "from": "slack", "id": "1", "channel": "2", "author": { "id": "3", "name": "a" } } })).await["body"]["code"], "e.p.msg.invalid-bridged");
+
+    // Posted as the outside author, its id made from theirs, and sent to everyone.
+    let posted = bot.community("post", said("111", "333", "hi from Discord")).await;
+    assert_eq!((kind(&posted), posted["body"]["id"].as_str()), ("posted", Some("discord-111")), "{posted}");
+    let outside = "did:wyvrn:tmp:discord:333";
+    let message = member.next_message().await;
+    assert_eq!(message["author"]["member"], server.state.community.store.member_id(outside, 1).unwrap(), "{message}");
+    assert_eq!(message["author"]["name"], "ann");
+    assert_eq!(message["bridged"]["author"]["name"], "ann");
+    assert_eq!(message["bridged"]["by"], server.id(&bot), "the bot by member id");
+    assert!(!message.to_string().contains(&bot.did()));
+    // Sent again (a lost answer), it is the same post; nobody else's id is taken.
+    assert_eq!(bot.community("post", said("111", "333", "hi from Discord")).await["body"]["seq"], posted["body"]["seq"]);
+    assert_eq!(bot.community("post", json!({ "channel": channel, "id": "discord-111", "content": "mine" })).await["body"]["code"], "e.p.msg.id-taken");
+
+    // Reacted to there, by someone there; changed and taken back there, by the bot alone.
+    let to = json!({ "id": "discord-111", "author": outside });
+    let reacted = bot.ask("https://wyvrn.app/message-reactions/1.0/reactions", json!({ "to": to, "emoji": ["👍"], "as": { "id": "444", "name": "bo" } })).await;
+    assert_eq!(kind(&reacted), "changed", "{reacted}");
+    let by = reacted["body"]["reactions"][0]["by"].clone();
+    assert_eq!(by, json!([server.state.community.store.member_id("did:wyvrn:tmp:discord:444", 1).unwrap()]), "{reacted}");
+    assert_eq!(member.ask("https://wyvrn.app/message-reactions/1.0/reactions", json!({ "to": to, "emoji": ["👍"], "as": { "id": "444", "name": "bo" } })).await["body"]["code"], "e.p.trust.not-authorized");
+    assert_eq!(member.ask("https://wyvrn.app/message-edits/1.0/edit", json!({ "to": to, "content": "not mine" })).await["body"]["code"], "e.p.trust.not-authorized");
+    let edited = bot.ask("https://wyvrn.app/message-edits/1.0/edit", json!({ "to": to, "content": "hi, edited on Discord" })).await;
+    assert_eq!(edited["body"]["content"], "hi, edited on Discord", "{edited}");
+    let deleted = bot.ask("https://wyvrn.app/message-edits/1.0/delete", json!({ "to": to })).await;
+    assert_eq!(deleted["body"]["deleted"], true, "{deleted}");
+    assert!(deleted["body"].get("removed_by").is_none(), "taken back as its author would: {deleted}");
+
+    // Someone who claimed their Discord account is its author here, as themselves.
+    let claim = wyvrn_community::claims::Claim { discord_id: "555".into(), did: member.did(), state: "claimed".into(), at: 1, decided_by: None };
+    server.state.community.store.set_claim(&claim).unwrap();
+    let posted = bot.community("post", said("112", "555", "it's me")).await;
+    assert_eq!(kind(&posted), "posted", "{posted}");
+    let history = member.community("history-request", json!({ "channel": channel })).await;
+    let mine = history["body"]["messages"].as_array().unwrap().iter().find(|m| m["id"] == "discord-112").cloned().unwrap();
+    assert_eq!(mine["author"]["member"], server.id(&member), "{mine}");
+    assert_eq!(mine["bridged"]["claimed"], true);
+}
+
+#[tokio::test]
+async fn a_bots_admin_pages_are_offered_to_admins_and_passed_on_both_ways() {
+    let server = start_server("").await;
+    let (admin, member, bot) = (Peer::start(&server).await, Peer::start(&server).await, Peer::start(&server).await);
+    server.admit(&[&admin, &member, &bot]);
+    member.community("join", json!({})).await;
+    bot.community("join", json!({})).await;
+    let pages = json!([{ "id": "discord", "name": "Discord", "section": "bridges", "description": "Pair channels with a Discord server's" }]);
+    approved_bot(&server, &admin, &bot, json!({ "admin_pages": pages })).await;
+    let bot_id = server.id(&bot);
+    let template = format!("bot:{bot_id}:discord");
+
+    // Offered only while the bot holds administrator, and to whoever holds the page's permission.
+    assert!(admin.community("join", json!({})).await["body"].get("bot_pages").is_none());
+    admin.community("set-member", json!({ "did": bot.did(), "role": "admin" })).await;
+    let offered = admin.community("join", json!({})).await["body"]["bot_pages"].clone();
+    assert_eq!(offered, json!([{ "template": template, "bot": bot_id, "id": "discord", "name": "Discord", "section": "bridges", "description": "Pair channels with a Discord server's" }]));
+    assert!(member.community("join", json!({})).await["body"].get("bot_pages").is_none());
+    let discovered = admin.workflow("discover", json!({})).await;
+    assert!(discovered["body"]["workflows"].as_array().unwrap().iter().any(|w| w["template_id"] == template.as_str()), "{discovered}");
+    assert_eq!(member.workflow("start", json!({ "template_id": template, "template_version": "1.0" })).await["body"]["code"], "template_not_found");
+
+    // Opened: passed on to the bot, with who opened it by member id.
+    admin.agent.send(&admin.server, &json!({ "type": format!("{W}start"), "id": "open-1", "body": { "template_id": template, "template_version": "1.0" } })).await.unwrap();
+    let start = bot.next_of(&format!("{W}start")).await;
+    assert_eq!(start["body"]["template_id"], "discord");
+    assert_eq!(start["body"]["opener"]["member"], server.id(&admin), "{start}");
+    assert!(start["body"]["opener"]["permissions"].as_array().unwrap().iter().any(|p| p == "administrator"));
+    assert!(!start.to_string().contains(&admin.did()), "never the opener's DID: {start}");
+    let instance = start["body"]["instance_id"].as_str().unwrap().to_string();
+
+    // The bot's answer goes back on the opener's thread; so does a status it sends unasked.
+    let status = json!({ "instance_id": instance, "state": "list", "status": "active", "allowed_events": ["pair"], "ui": [{ "type": "text", "text": "No channels paired yet." }] });
+    bot.agent.send(&bot.server, &json!({ "type": format!("{W}status"), "id": "s1", "thid": start["id"], "body": status })).await.unwrap();
+    let back = admin.next_of(&format!("{W}status")).await;
+    assert_eq!((back["thid"].as_str(), back["body"]["instance_id"].as_str()), (Some("open-1"), Some(instance.as_str())), "{back}");
+    assert_eq!(back["body"]["ui"][0]["text"], "No channels paired yet.");
+
+    // Going on with it: only its opener, passed on again.
+    admin.agent.send(&admin.server, &json!({ "type": format!("{W}advance"), "id": "adv-1", "body": { "instance_id": instance, "event": "pair", "input": { "channel": "x" } } })).await.unwrap();
+    let advance = bot.next_of(&format!("{W}advance")).await;
+    assert_eq!((advance["body"]["event"].as_str(), advance["body"]["opener"]["member"].as_str()), (Some("pair"), Some(server.id(&admin).as_str())));
+    bot.agent.send(&bot.server, &json!({ "type": format!("{W}complete"), "id": "c1", "thid": advance["id"], "body": { "instance_id": instance, "state": "done", "status": "completed" } })).await.unwrap();
+    let done = admin.next_of(&format!("{W}complete")).await;
+    assert_eq!(done["thid"], "adv-1", "{done}");
+    // Finished, it is no longer passed on.
+    let after = member.workflow("advance", json!({ "instance_id": instance, "event": "pair" })).await;
+    assert_eq!(kind(&after), "problem-report", "{after}");
+}

@@ -89,6 +89,8 @@ pub struct AppState {
     pub departure: Option<Arc<dyn crate::moving::Departure>>,
     /// A move going on: what is kept of it in memory (moving.rs).
     pub moving_out: crate::moving::Sending,
+    /// Bots' admin pages open, and what was passed on to their bots (bot_pages.rs).
+    pub pages: crate::bot_pages::Relays,
 }
 
 /// Gets a URL's JSON, as [`fetch_small_json`] does.
@@ -121,6 +123,7 @@ impl AppState {
             fetch_json: Default::default(),
             departure: None,
             moving_out: Default::default(),
+            pages: Default::default(),
         }
     }
 
@@ -462,6 +465,121 @@ fn ask_newcomer_for_profile(state: &Arc<AppState>, did: &str) {
 }
 
 /// Sends `message` to `did` without holding up whoever caused it.
+const WORKFLOW: &str = "https://didcomm.org/workflow/1.0/";
+
+/// A workflow/1.0 problem report on the thread `thid`.
+fn workflow_problem(thid: &str, code: &str, comment: &str) -> Value {
+    json!({ "type": format!("{WORKFLOW}problem-report"), "id": uuid::Uuid::new_v4().to_string(), "thid": thid, "body": { "code": code, "comment": comment } })
+}
+
+/// A bot's admin page (bot-commands/1.0, bot_pages.rs): what its opener sends,
+/// passed on to the bot with who they are; what the bot says, passed back. `None`
+/// for a message that is neither; otherwise what to answer at once (nothing, for
+/// what was passed on: the answer comes when the bot's does).
+async fn relay_page(state: &Arc<AppState>, sender: &str, message: &Value) -> anyhow::Result<Option<Option<Value>>> {
+    use crate::bot_pages::{Asked, Open, ANSWER_WITHIN, PREFIX};
+    let Some(kind) = message["type"].as_str().and_then(|t| t.strip_prefix(WORKFLOW)) else { return Ok(None) };
+    let body = &message["body"];
+    let at = now();
+    let community = &state.community;
+    let id = message["id"].as_str().unwrap_or_default();
+    let instance = body["instance_id"].as_str().unwrap_or_default();
+    let ends = |kind: &str, body: &Value| kind == "complete" || kind == "problem-report" || matches!(body["status"].as_str(), Some("completed" | "canceled" | "failed"));
+
+    // From a bot: its answer to what it was passed, or a page's status, unasked.
+    if matches!(kind, "status" | "complete" | "problem-report") {
+        let thid = message["thid"].as_str().unwrap_or_default();
+        let from_bot = match state.pages.answered(thid, Some(sender)) {
+            Some(asked) => Some((asked.opener, asked.thid, asked.instance, Some(thid.to_string()))),
+            None => state.pages.open(instance, at).filter(|open| open.bot == sender && kind != "problem-report").map(|open| (open.opener, open.thid, instance.to_string(), None)),
+        };
+        // (Else an opener asking where their page stands, below.)
+        if let Some((opener, thread, instance, passed)) = from_bot {
+            if ends(kind, body) {
+                state.pages.closed(&instance);
+            } else {
+                state.pages.touch(&instance, at);
+            }
+            let mut said = body.clone();
+            if kind != "problem-report" {
+                said["instance_id"] = json!(instance);
+            }
+            let answer = json!({ "type": format!("{WORKFLOW}{kind}"), "id": uuid::Uuid::new_v4().to_string(), "thid": thread, "body": said });
+            // On the opener's connection where they wait on it, else sent.
+            let unwaited = match &passed {
+                Some(passed) => state.pages.hand(passed, answer),
+                None => Some(answer),
+            };
+            if let Some(answer) = unwaited {
+                send_later(state, opener, answer);
+            }
+            return Ok(Some(None));
+        }
+    }
+
+    // From whoever opens a page, or goes on with one they opened.
+    let (bot, page_id, instance, thread) = match kind {
+        "start" if body["template_id"].as_str().is_some_and(|t| t.starts_with(PREFIX)) => {
+            let template = body["template_id"].as_str().unwrap_or_default();
+            if community.store.member(sender)?.is_none() {
+                return Ok(Some(Some(workflow_problem(id, "not_authorized", "Only a member opens this community's pages."))));
+            }
+            let Some(page) = community.page_named(sender, template)? else {
+                return Ok(Some(Some(workflow_problem(id, "template_not_found", "There is no such page here, or it isn't yours to open."))));
+            };
+            let instance = uuid::Uuid::new_v4().to_string();
+            state.pages.opened(&instance, Open { opener: sender.to_string(), bot: page.bot.clone(), thid: id.to_string(), at });
+            (page.bot, page.page["id"].as_str().unwrap_or_default().to_string(), instance, id.to_string())
+        }
+        "status" | "advance" | "cancel" => match state.pages.open(instance, at) {
+            Some(open) if open.opener == sender => {
+                // The bot may have lost what lets it have pages since.
+                if community.pages_for(sender)?.iter().all(|page| page.bot != open.bot) {
+                    state.pages.closed(instance);
+                    return Ok(Some(Some(workflow_problem(id, "not_authorized", "This page is no longer offered here."))));
+                }
+                state.pages.touch(instance, at);
+                (open.bot, String::new(), instance.to_string(), id.to_string())
+            }
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    let mut said = body.clone();
+    said["instance_id"] = json!(instance);
+    if kind == "start" {
+        said["template_id"] = json!(page_id);
+        said["template_version"] = json!("1.0");
+    }
+    said["opener"] = community.opener(sender)?;
+    let passed = uuid::Uuid::new_v4().to_string();
+    state.pages.ask(&passed, Asked { instance, opener: sender.to_string(), bot: bot.clone(), thid: thread.clone() });
+    // Asked to answer on the connection (as an app does): the bot's answer, or that
+    // it gave none in time, is the answer.
+    let waiting = (message["return_route"] == "all").then(|| state.pages.wait(&passed));
+    send_later(state, bot, json!({ "type": format!("{WORKFLOW}{kind}"), "id": passed, "body": said }));
+    if let Some(waiting) = waiting {
+        let answer = tokio::time::timeout(Duration::from_secs(ANSWER_WITHIN), waiting).await;
+        state.pages.gave_up(&passed);
+        return Ok(Some(Some(match answer {
+            Ok(Ok(answer)) => community.masked_for(sender, &answer)?,
+            _ => {
+                state.pages.answered(&passed, None);
+                workflow_problem(&thread, "e.p.msg.bot-silent", "The bot didn't answer. Try again later.")
+            }
+        })));
+    }
+    // A bot that says nothing is answered for.
+    let waiting = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(ANSWER_WITHIN)).await;
+        if let Some(asked) = waiting.pages.answered(&passed, None) {
+            send_later(&waiting, asked.opener, workflow_problem(&asked.thid, "e.p.msg.bot-silent", "The bot didn't answer. Try again later."));
+        }
+    });
+    Ok(Some(None))
+}
+
 fn send_later(state: &Arc<AppState>, did: String, message: Value) {
     let state = state.clone();
     tokio::spawn(async move {
@@ -655,6 +773,10 @@ impl CommunityService {
         let reads_forms = ["/discover", "/fetch-template", "/status"].iter().any(|kind| message_type.ends_with(kind));
         if ((message_type.starts_with(questions::PIURI) && !reads_forms) || crate::files::is_files(&received.message)) && state.community.moving()? {
             return Ok(Some(community::problem(&received.message, "e.p.req.moving", "This community is moving to another server. It can be read, and nothing changed, until it has.")));
+        }
+        // A bot's admin page: passed on to the bot, and its answers back.
+        if let Some(answer) = relay_page(state, &sender, &received.message).await? {
+            return Ok(answer);
         }
         // A question's answer, from someone let in. (Anyone else falls through, and
         // is told they aren't.)
