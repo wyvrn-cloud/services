@@ -239,10 +239,139 @@ pub struct Reference {
     pub guild_id: Option<String>,
 }
 
-/// One file of the export, read whole.
+/// One file of the export, read whole. Its messages are all held at once: a big
+/// channel's file (hundreds of MB) is better read as it goes, by [`Source`].
 pub fn read(path: &Path) -> anyhow::Result<Export> {
     let file = std::fs::File::open(path).with_context(|| format!("{}", path.display()))?;
     serde_json::from_reader(std::io::BufReader::with_capacity(1 << 20, file)).with_context(|| format!("{}: not DiscordChatExporter's JSON", path.display()))
+}
+
+/// A channel's messages, as the import reads them: one after another, in the
+/// order the export has them. An [`Export`] holds them all; a [`Source`] reads
+/// its file as it goes, holding one message at a time, so the biggest channel
+/// takes no more memory than the smallest.
+pub trait Messages {
+    fn guild(&self) -> &Named;
+    fn channel(&self) -> &ExportChannel;
+    /// `f` given each message in turn; its first error stops the reading and is returned.
+    fn each(&self, f: &mut dyn FnMut(Message) -> anyhow::Result<()>) -> anyhow::Result<()>;
+}
+
+impl Messages for Export {
+    fn guild(&self) -> &Named {
+        &self.guild
+    }
+    fn channel(&self) -> &ExportChannel {
+        &self.channel
+    }
+    fn each(&self, f: &mut dyn FnMut(Message) -> anyhow::Result<()>) -> anyhow::Result<()> {
+        for m in &self.messages {
+            f(m.clone())?;
+        }
+        Ok(())
+    }
+}
+
+/// One file of the export, read as it goes ([`Messages`]): its guild and
+/// channel from its start ([`header`]), its messages each time they are asked for.
+#[derive(Debug, Clone)]
+pub struct Source {
+    pub path: PathBuf,
+    pub guild: Named,
+    pub channel: ExportChannel,
+}
+
+impl Source {
+    pub fn open(path: &Path) -> anyhow::Result<Source> {
+        let (guild, channel) = header(path)?;
+        Ok(Source { path: path.to_path_buf(), guild, channel })
+    }
+}
+
+impl Messages for Source {
+    fn guild(&self) -> &Named {
+        &self.guild
+    }
+    fn channel(&self) -> &ExportChannel {
+        &self.channel
+    }
+    fn each(&self, f: &mut dyn FnMut(Message) -> anyhow::Result<()>) -> anyhow::Result<()> {
+        each_message(&self.path, f)
+    }
+}
+
+/// The messages of the export file at `path`, each given to `f` as it is read:
+/// the file's `messages` array taken one element at a time, everything else in it
+/// passed over.
+pub fn each_message(path: &Path, f: &mut dyn FnMut(Message) -> anyhow::Result<()>) -> anyhow::Result<()> {
+    use serde::de::{DeserializeSeed, Error as _, IgnoredAny, MapAccess, SeqAccess, Visitor};
+    use std::fmt;
+
+    /// Why the reading stopped, when `f` stopped it (serde's error can't carry it).
+    type Stopped = Option<anyhow::Error>;
+
+    struct File<'a> {
+        f: &'a mut dyn FnMut(Message) -> anyhow::Result<()>,
+        stopped: &'a mut Stopped,
+    }
+    impl<'de> DeserializeSeed<'de> for File<'_> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_map(self)
+        }
+    }
+    impl<'de> Visitor<'de> for File<'_> {
+        type Value = ();
+        fn expecting(&self, out: &mut fmt::Formatter) -> fmt::Result {
+            out.write_str("DiscordChatExporter's JSON")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            let File { f, stopped } = self;
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "messages" {
+                    map.next_value_seed(List { f: &mut *f, stopped: &mut *stopped })?;
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    struct List<'a> {
+        f: &'a mut dyn FnMut(Message) -> anyhow::Result<()>,
+        stopped: &'a mut Stopped,
+    }
+    impl<'de> DeserializeSeed<'de> for List<'_> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_seq(self)
+        }
+    }
+    impl<'de> Visitor<'de> for List<'_> {
+        type Value = ();
+        fn expecting(&self, out: &mut fmt::Formatter) -> fmt::Result {
+            out.write_str("a list of messages")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            while let Some(m) = seq.next_element::<Message>()? {
+                if let Err(why) = (self.f)(m) {
+                    *self.stopped = Some(why);
+                    return Err(A::Error::custom("stopped"));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let file = std::fs::File::open(path).with_context(|| format!("{}", path.display()))?;
+    let mut de = serde_json::Deserializer::from_reader(std::io::BufReader::with_capacity(1 << 20, file));
+    let mut stopped: Stopped = None;
+    let read = File { f, stopped: &mut stopped }.deserialize(&mut de).and_then(|()| de.end());
+    if let Some(why) = stopped {
+        return Err(why);
+    }
+    read.with_context(|| format!("{}: not DiscordChatExporter's JSON", path.display()))
 }
 
 /// A file's guild and channel, read from its start alone (they come before its
@@ -467,15 +596,18 @@ pub fn survey(folder: &Path, only: &[String], progress: impl Fn(&str)) -> anyhow
             }
         }
         progress(&file);
-        let export = match read(&path) {
-            Ok(export) => export,
+        let read = Source::open(&path).and_then(|export| {
+            let counts = survey.count(folder, &export)?;
+            Ok((export, counts))
+        });
+        let (export, counts) = match read {
+            Ok(read) => read,
             Err(error) => {
                 survey.unreadable.push((file, format!("{error:#}")));
                 continue;
             }
         };
         survey.guild = export.guild.name.clone();
-        let counts = survey.count(folder, &export);
         survey.total.add(&counts);
         let channel = &export.channel;
         survey.channels.push(ChannelCounts {
@@ -490,13 +622,15 @@ pub fn survey(folder: &Path, only: &[String], progress: impl Fn(&str)) -> anyhow
 }
 
 impl Survey {
-    fn count(&mut self, folder: &Path, export: &Export) -> Counts {
+    /// A file whose reading fails partway is counted as unreadable, not in part.
+    fn count(&mut self, folder: &Path, export: &impl Messages) -> anyhow::Result<Counts> {
         let mut c = Counts::default();
-        for m in &export.messages {
+        export.each(&mut |m| {
+            let m = &m;
             c.messages += 1;
             if !is_said(&m.kind) {
                 c.system += 1;
-                continue;
+                return Ok(());
             }
             self.authors.insert(m.author.id.clone());
             if m.author.is_bot {
@@ -594,8 +728,9 @@ impl Survey {
                 }
             }
             c.stickers += m.stickers.len() as u64;
-        }
-        c
+            Ok(())
+        })?;
+        Ok(c)
     }
 
     /// The survey as Markdown: counts only, none of what anyone said.
@@ -805,19 +940,19 @@ pub struct Planned {
     pub interleaved: usize,
 }
 
-pub fn plan_one(store: &Store, folder: &Path, export: &Export, channel: &Channel, media: bool) -> anyhow::Result<Planned> {
+pub fn plan_one(store: &Store, folder: &Path, export: &impl Messages, channel: &Channel, media: bool) -> anyhow::Result<Planned> {
     let have = imported_here(store, &channel.id)?;
     let newest_here: Option<i64> = store.db.lock().query_value("SELECT MAX(posted_at) FROM posts WHERE channel = ?1 AND id NOT LIKE 'discord-%'", params![channel.id])?;
     let mut planned = Planned { newest_here, ..Default::default() };
     let oldest_here: Option<i64> = store.db.lock().query_value("SELECT MIN(posted_at) FROM posts WHERE channel = ?1 AND id NOT LIKE 'discord-%'", params![channel.id])?;
-    for m in &export.messages {
+    export.each(&mut |m| {
         if !is_said(&m.kind) {
             planned.left_out += 1;
-            continue;
+            return Ok(());
         }
         if have.contains(&format!("{POST_PREFIX}{}", m.id)) {
             planned.already += 1;
-            continue;
+            return Ok(());
         }
         planned.posts += 1;
         if let (Some(oldest), Some(at)) = (oldest_here, seconds(&m.timestamp)) {
@@ -835,7 +970,8 @@ pub fn plan_one(store: &Store, folder: &Path, export: &Export, channel: &Channel
                 None => planned.linked += 1,
             }
         }
-    }
+        Ok(())
+    })?;
     Ok(planned)
 }
 
@@ -866,14 +1002,15 @@ pub struct Context<'a> {
 
 /// Everyone `export` says something of (its authors, whom they call on, who
 /// reacted): Discord user id -> what they are shown as.
-pub fn users_in(export: &Export) -> HashMap<String, String> {
+pub fn users_in(export: &impl Messages) -> anyhow::Result<HashMap<String, String>> {
     let mut users = HashMap::new();
-    for m in &export.messages {
+    export.each(&mut |m| {
         for user in std::iter::once(&m.author).chain(m.mentions.iter()).chain(m.reactions.iter().flat_map(|r| r.users.iter())) {
             users.entry(user.id.clone()).or_insert_with(|| user.shown_as().to_string());
         }
-    }
-    users
+        Ok(())
+    })?;
+    Ok(users)
 }
 
 /// What was written.
@@ -893,7 +1030,7 @@ pub struct Written {
 /// mapped them (`import-discord-roles`: `discord_mapped`), else by the name the
 /// role had there, else by the names the export's authors' roles carry
 /// ([`roles_by_name`]). For `<@&id>`, which names a role by its id alone.
-pub fn roles_for(store: &Store, export: &Export) -> anyhow::Result<HashMap<String, (String, String)>> {
+pub fn roles_for(store: &Store, export: &impl Messages) -> anyhow::Result<HashMap<String, (String, String)>> {
     let roles = store.roles()?;
     let by_id: HashMap<String, String> = roles.iter().map(|r| (r.id.clone(), r.name.clone())).collect();
     let by_name: HashMap<String, (String, String)> = roles.into_iter().map(|r| (r.name.to_lowercase(), (r.id, r.name))).collect();
@@ -911,16 +1048,17 @@ pub fn roles_for(store: &Store, export: &Export) -> anyhow::Result<HashMap<Strin
 }
 
 /// Discord role ids (as the export's authors carry them) matched to the roles here by name.
-pub fn roles_by_name(store: &Store, export: &Export) -> anyhow::Result<HashMap<String, (String, String)>> {
+pub fn roles_by_name(store: &Store, export: &impl Messages) -> anyhow::Result<HashMap<String, (String, String)>> {
     let here: HashMap<String, (String, String)> = store.roles()?.into_iter().map(|r| (r.name.to_lowercase(), (r.id, r.name))).collect();
     let mut roles = HashMap::new();
-    for m in &export.messages {
+    export.each(&mut |m| {
         for role in m.author.roles.iter().chain(m.mentions.iter().flat_map(|u| u.roles.iter())) {
             if let Some(found) = here.get(&role.name.to_lowercase()) {
                 roles.insert(role.id.clone(), found.clone());
             }
         }
-    }
+        Ok(())
+    })?;
     Ok(roles)
 }
 
@@ -1242,60 +1380,175 @@ fn card(e: &Embed, rewrite: &mut dyn FnMut(&str) -> String) -> Option<Value> {
 }
 
 /// Writes `export`'s posts into `channel`, oldest first, those not there yet.
-pub fn write(store: &Store, export: &Export, channel: &Channel, ctx: &Context, progress: impl Fn(usize, usize)) -> anyhow::Result<Written> {
-    let mut written = Written::default();
+pub fn write(store: &Store, export: &impl Messages, channel: &Channel, ctx: &Context, progress: impl Fn(usize, usize)) -> anyhow::Result<Written> {
     let have = imported_here(store, &channel.id)?;
+    let source = export.channel().clone();
     // A thread: its posts are in the thread that grew from the post of its id (in a
     // forum, its own first post; else the channel's post it was started from). One
     // with neither gets a post to grow from, saying what it was called.
-    let thread_id = export.channel.is_thread().then(|| export.channel.id.clone());
+    let thread_id = source.is_thread().then(|| source.id.clone());
     let root = thread_id.as_ref().map(|id| format!("{POST_PREFIX}{id}"));
-    let forum = channel.forum.is_some();
-    let stub = match (&thread_id, &root) {
-        (Some(id), Some(root)) if !export.messages.iter().any(|m| m.id == *id) && store.post_by_id(root)?.is_none() => export.messages.iter().find(|m| is_said(&m.kind)).map(|first| Message {
+    // Read once without keeping anything: how many posts there are to write, whether
+    // the export has them in time order (DiscordChatExporter writes them so), and,
+    // for a thread, whether the post it grows from is in it.
+    let (mut total, mut sorted, mut has_root) = (0usize, true, false);
+    let mut first_said: Option<Message> = None;
+    let mut last: Option<Order> = None;
+    export.each(&mut |m| {
+        let at = order_of(&m);
+        if last.as_ref().is_some_and(|last| *last > at) {
+            sorted = false;
+        }
+        last = Some(at);
+        if thread_id.as_deref() == Some(m.id.as_str()) {
+            has_root = true;
+        }
+        if is_said(&m.kind) {
+            if !have.contains(&format!("{POST_PREFIX}{}", m.id)) {
+                total += 1;
+            }
+            if first_said.is_none() {
+                first_said = Some(Message { timestamp: m.timestamp.clone(), author: m.author.clone(), ..Default::default() });
+            }
+        }
+        Ok(())
+    })?;
+    let mut stub = match (&thread_id, &root) {
+        (Some(id), Some(root)) if !has_root && store.post_by_id(root)?.is_none() => first_said.map(|first| Message {
             id: id.clone(),
             kind: "Default".into(),
-            timestamp: first.timestamp.clone(),
-            content: format!("🧵 {}", export.channel.name),
-            author: first.author.clone(),
+            timestamp: first.timestamp,
+            content: format!("🧵 {}", source.name),
+            author: first.author,
             ..Default::default()
         }),
         _ => None,
     };
-    let mut messages: Vec<&Message> = export.messages.iter().chain(stub.iter()).collect();
-    messages.sort_by(|a, b| seconds(&a.timestamp).cmp(&seconds(&b.timestamp)).then(a.id.len().cmp(&b.id.len())).then(a.id.cmp(&b.id)));
-    let todo: Vec<&Message> = messages
-        .into_iter()
-        .filter(|m| {
-            if !is_said(&m.kind) {
-                written.left_out += 1;
-                return false;
+    if stub.is_some() {
+        total += 1;
+    }
+    let mut writer = Writer {
+        store,
+        channel,
+        ctx,
+        owner: format!("import:discord:{}", export.guild().id),
+        forum: channel.forum.is_some(),
+        source,
+        thread_id,
+        root,
+        have,
+        chunk: Vec::with_capacity(CHUNK),
+        done: 0,
+        total,
+        progress: &progress,
+        written: Written::default(),
+        avatars: HashMap::new(),
+    };
+    // Then again, written a chunk at a time as they come, in time order.
+    if sorted {
+        export.each(&mut |m| {
+            if stub.as_ref().is_some_and(|stub| order_of(stub) <= order_of(&m)) {
+                writer.take(stub.take().expect("just seen"))?;
             }
-            if have.contains(&format!("{POST_PREFIX}{}", m.id)) {
-                written.already += 1;
-                return false;
-            }
-            true
-        })
-        .collect();
-    let owner = format!("import:discord:{}", export.guild.id);
-    // Each author's picture, kept once.
-    let mut avatars: HashMap<String, Option<Value>> = HashMap::new();
-    let total = todo.len();
-    for (n, chunk) in todo.chunks(CHUNK).enumerate() {
+            writer.take(m)
+        })?;
+        if let Some(stub) = stub.take() {
+            writer.take(stub)?;
+        }
+    } else {
+        // Out of order: held whole and sorted (the memory a whole file takes).
+        let mut all = Vec::new();
+        export.each(&mut |m| {
+            all.push(m);
+            Ok(())
+        })?;
+        all.extend(stub.take());
+        all.sort_by_key(order_of);
+        for m in all {
+            writer.take(m)?;
+        }
+    }
+    writer.flush()?;
+    store.rebuild_counts()?;
+    Ok(writer.written)
+}
+
+/// Where a message goes among the others: by its time, then its id (as a number:
+/// shorter first).
+type Order = (Option<i64>, usize, String);
+
+fn order_of(m: &Message) -> Order {
+    (seconds(&m.timestamp), m.id.len(), m.id.clone())
+}
+
+/// [`write`]'s posts on their way: taken one at a time, written [`CHUNK`] at a time.
+struct Writer<'a, 'c> {
+    store: &'a Store,
+    channel: &'a Channel,
+    ctx: &'a Context<'c>,
+    /// Who the files kept are kept for.
+    owner: String,
+    forum: bool,
+    source: ExportChannel,
+    thread_id: Option<String>,
+    /// The post the thread grows from, for a thread.
+    root: Option<String>,
+    /// The posts imported already.
+    have: HashSet<String>,
+    chunk: Vec<Message>,
+    done: usize,
+    total: usize,
+    progress: &'a dyn Fn(usize, usize),
+    written: Written,
+    /// Each author's picture, kept once.
+    avatars: HashMap<String, Option<Value>>,
+}
+
+impl Writer<'_, '_> {
+    fn take(&mut self, m: Message) -> anyhow::Result<()> {
+        if !is_said(&m.kind) {
+            self.written.left_out += 1;
+            return Ok(());
+        }
+        if self.have.contains(&format!("{POST_PREFIX}{}", m.id)) {
+            self.written.already += 1;
+            return Ok(());
+        }
+        self.chunk.push(m);
+        if self.chunk.len() >= CHUNK {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> anyhow::Result<()> {
+        if self.chunk.is_empty() {
+            return Ok(());
+        }
+        let chunk = std::mem::take(&mut self.chunk);
+        self.write_chunk(&chunk)?;
+        self.done += chunk.len();
+        (self.progress)(self.done.min(self.total), self.total);
+        Ok(())
+    }
+
+    fn write_chunk(&mut self, chunk: &[Message]) -> anyhow::Result<()> {
+        let (store, channel, source, ctx) = (self.store, self.channel, &self.source, self.ctx);
+        let (owner, thread_id, root, forum) = (self.owner.as_str(), &self.thread_id, &self.root, self.forum);
+        let (written, avatars) = (&mut self.written, &mut self.avatars);
         // Files first, outside the transaction: they are kept whether or not it commits,
         // and a second run keeps them again (a file nobody's post names is only space).
         let mut prepared = Vec::with_capacity(chunk.len());
         for m in chunk {
-            let mut upload = |path: &Path, name: &str| keep_file(ctx.files.expect("only asked with files"), &owner, path, name, ctx.now);
+            let mut upload = |path: &Path, name: &str| keep_file(ctx.files.expect("only asked with files"), owner, path, name, ctx.now);
             let files = ctx.files.map(|_| PostFiles { upload: &mut upload });
-            let (content, mentions, mut extra, sources) = prepare(m, ctx, files, &HashMap::new(), &mut written);
+            let (content, mentions, mut extra, sources) = prepare(m, ctx, files, &HashMap::new(), written);
             let avatar = match (ctx.files, m.author.avatar_url.as_deref().and_then(|u| local(ctx.folder, u))) {
                 (Some(files), Some(path)) => avatars
                     .entry(m.author.id.clone())
                     .or_insert_with(|| {
                         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("avatar").to_string();
-                        keep_file(files, &owner, &path, &name, ctx.now).ok().map(|(attachment, item)| {
+                        keep_file(files, owner, &path, &name, ctx.now).ok().map(|(attachment, item)| {
                             json!({ "links": attachment["data"]["links"], "hash": attachment["data"]["hash"], "media_type": attachment["media_type"], "byte_count": attachment["byte_count"], "ciphering": item["ciphering"] })
                         })
                     })
@@ -1309,13 +1562,13 @@ pub fn write(store: &Store, export: &Export, channel: &Channel, ctx: &Context, p
             if let Some(avatar) = avatar {
                 author["avatar"] = avatar;
             }
-            let mut imported = json!({ "from": "discord", "id": m.id, "channel": export.channel.id, "author": author, "at": ctx.now });
+            let mut imported = json!({ "from": "discord", "id": m.id, "channel": source.id, "author": author, "at": ctx.now });
             if !sources.is_empty() {
                 imported["files"] = json!(sources);
             }
             extra.insert("imported".into(), imported);
             if forum && thread_id.as_deref() == Some(m.id.as_str()) {
-                extra.insert("title".into(), json!(export.channel.name.chars().take(100).collect::<String>()));
+                extra.insert("title".into(), json!(source.name.chars().take(100).collect::<String>()));
             }
             prepared.push((m, content, mentions, Value::Object(extra)));
         }
@@ -1369,14 +1622,14 @@ pub fn write(store: &Store, export: &Export, channel: &Channel, ctx: &Context, p
             }
             // A private thread stays one: read by whoever manages threads here (who
             // was in it isn't in the export), until people are added to it.
-            if let (Some(root), true) = (&root, export.channel.kind.contains("Private")) {
+            if let (Some(root), true) = (root, source.kind.contains("Private")) {
                 db.execute("INSERT OR IGNORE INTO private_threads (thread) VALUES (?1)", params![root])?;
             }
             // The thread, once the post it grows from is here (not touched: it is history).
-            if let Some(root) = &root {
+            if let Some(root) = root {
                 db.execute(
                     "INSERT OR IGNORE INTO threads (id, channel, name, created_by, created_at) SELECT id, channel, ?2, author_did, posted_at FROM posts WHERE id = ?1",
-                    params![root, export.channel.name.chars().take(100).collect::<String>()],
+                    params![root, source.name.chars().take(100).collect::<String>()],
                 )?;
             }
             if seq >= first {
@@ -1384,10 +1637,8 @@ pub fn write(store: &Store, export: &Export, channel: &Channel, ctx: &Context, p
             }
             Ok(())
         })?;
-        progress((n * CHUNK + chunk.len()).min(total), total);
+        Ok(())
     }
-    store.rebuild_counts()?;
-    Ok(written)
 }
 
 /// What [`refresh`] did.
@@ -1426,7 +1677,7 @@ pub struct Refresh {
 
 /// The embeds of `export`'s posts already imported into `channel`, written again
 /// from it as [`write`] would write them now ([`refresh`] with embeds alone).
-pub fn refresh_embeds(store: &Store, export: &Export, channel: &Channel, ctx: &Context, dry_run: bool) -> anyhow::Result<Refreshed> {
+pub fn refresh_embeds(store: &Store, export: &impl Messages, channel: &Channel, ctx: &Context, dry_run: bool) -> anyhow::Result<Refreshed> {
     refresh(store, export, channel, ctx, Refresh { embeds: true, ..Default::default() }, dry_run)
 }
 
@@ -1436,11 +1687,15 @@ pub fn refresh_embeds(store: &Store, export: &Export, channel: &Channel, ctx: &C
 /// author and place stay as they are; a post edited here since keeps its text.
 /// Safe to run again: a file kept once is the post's, and isn't kept again.
 /// `dry_run`: only counted (files measured, not kept).
-pub fn refresh(store: &Store, export: &Export, channel: &Channel, ctx: &Context, what: Refresh, dry_run: bool) -> anyhow::Result<Refreshed> {
+pub fn refresh(store: &Store, export: &impl Messages, channel: &Channel, ctx: &Context, what: Refresh, dry_run: bool) -> anyhow::Result<Refreshed> {
     let mut refreshed = Refreshed::default();
     let have = imported_here(store, &channel.id)?;
-    let owner = format!("import:discord:{}", export.guild.id);
-    for m in export.messages.iter().filter(|m| is_said(&m.kind)) {
+    let owner = format!("import:discord:{}", export.guild().id);
+    export.each(&mut |m| {
+        if !is_said(&m.kind) {
+            return Ok(());
+        }
+        let m = &m;
         let id = format!("{POST_PREFIX}{}", m.id);
         let extra: Option<String> = match have.contains(&id) {
             true => store.db.lock().query_row("SELECT extra FROM post_extra WHERE post = ?1", params![id], |row| row.get(0))?,
@@ -1449,7 +1704,7 @@ pub fn refresh(store: &Store, export: &Export, channel: &Channel, ctx: &Context,
         // (A post taken back has no extra left: it stays gone.)
         let Some(extra) = extra.and_then(|text| serde_json::from_str::<Value>(&text).ok()).filter(Value::is_object) else {
             refreshed.missing += 1;
-            continue;
+            return Ok(());
         };
         let Some((content, kept_mentions, edited_at)) = store.db.lock().query_row(
             "SELECT posts.content, post_state.mentions, post_state.edited_at FROM posts JOIN post_state ON post_state.post = posts.id WHERE posts.id = ?1",
@@ -1458,7 +1713,7 @@ pub fn refresh(store: &Store, export: &Export, channel: &Channel, ctx: &Context,
         )?
         else {
             refreshed.missing += 1;
-            continue;
+            return Ok(());
         };
         let had = files_had(m, &extra);
         let mut written = Written::default();
@@ -1529,14 +1784,14 @@ pub fn refresh(store: &Store, export: &Export, channel: &Channel, ctx: &Context,
         let text_changed = new_content != content;
         if new_extra == extra && !text_changed && !mentions_changed {
             refreshed.same += 1;
-            continue;
+            return Ok(());
         }
         refreshed.posts += 1;
         if text_changed || mentions_changed {
             refreshed.texts += 1;
         }
         if dry_run {
-            continue;
+            return Ok(());
         }
         store.db.grouped(|| -> anyhow::Result<()> {
             if new_extra != extra {
@@ -1553,7 +1808,8 @@ pub fn refresh(store: &Store, export: &Export, channel: &Channel, ctx: &Context,
             store.touch_post(&id)?;
             Ok(())
         })?;
-    }
+        Ok(())
+    })?;
     Ok(refreshed)
 }
 
@@ -1753,6 +2009,109 @@ mod tests {
         assert!(store.is_private_thread("discord-80").unwrap());
         // Nothing of it was counted as a change.
         assert_eq!(store.latest_rev().unwrap(), 0);
+    }
+
+    /// An export file as DiscordChatExporter writes one, its `messages` among other keys.
+    fn export_file(dir: &Path, channel: Value, messages: &[Value]) -> PathBuf {
+        let path = dir.join(format!("G - {} [{}].json", channel["name"].as_str().unwrap(), channel["id"].as_str().unwrap()));
+        let text = format!(
+            r#"{{"guild":{{"id":"1","name":"G","iconUrl":"x"}},"channel":{channel},"dateRange":{{"after":null,"before":null}},"exportedAt":"2026","messages":{},"messageCount":{}}}"#,
+            Value::from(messages.to_vec()),
+            messages.len()
+        );
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    /// Message `id`, `n` seconds into 2021, with what the exporter writes that isn't read.
+    fn said(id: &str, n: u32) -> Value {
+        let at = format!("2021-01-01T{:02}:{:02}:{:02}+00:00", n / 3600, n / 60 % 60, n % 60);
+        json!({ "id": id, "type": "Default", "timestamp": at, "timestampEdited": null, "callEndedTimestamp": null, "isPinned": false, "content": format!("post {id}"),
+                "author": { "id": "111", "name": "ann", "discriminator": "0000", "nickname": "Ann", "color": null, "isBot": false, "roles": [], "avatarUrl": "x" },
+                "attachments": [], "embeds": [], "stickers": [], "reactions": [], "mentions": [], "inlineEmojis": [] })
+    }
+
+    fn ids_by_seq(store: &Store, channel: &str) -> Vec<String> {
+        store.db.lock().query("SELECT id FROM posts WHERE channel = ?1 ORDER BY seq", params![channel], |row| row.get::<String>(0)).unwrap()
+    }
+
+    #[test]
+    fn a_file_is_read_a_message_at_a_time() {
+        let dir = std::env::temp_dir().join(format!("dce-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = export_file(&dir, json!({ "id": "9", "type": "GuildTextChat", "name": "general" }), &[said("1", 1), said("2", 2), said("3", 3)]);
+        let source = Source::open(&path).unwrap();
+        assert_eq!((source.guild.name.as_str(), source.channel.name.as_str()), ("G", "general"));
+        let mut seen = Vec::new();
+        source
+            .each(&mut |m| {
+                seen.push((m.id, m.author.shown_as().to_string()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(seen, vec![("1".into(), "Ann".into()), ("2".into(), "Ann".into()), ("3".into(), "Ann".into())]);
+        // Stopped by what it is given to: that error, and nothing read after.
+        let mut read = 0;
+        let stopped = source.each(&mut |_| {
+            read += 1;
+            anyhow::bail!("enough")
+        });
+        assert_eq!((format!("{}", stopped.unwrap_err()), read), ("enough".to_string(), 1));
+        // A file cut short is said to be one.
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, &text[..text.len() / 2]).unwrap();
+        assert!(format!("{:#}", source.each(&mut |_| Ok(())).unwrap_err()).contains("not DiscordChatExporter's JSON"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_big_channel_is_written_in_chunks_as_its_file_is_read() {
+        let dir = std::env::temp_dir().join(format!("dce-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let total = 2 * CHUNK as u32 + 3;
+        let mut messages: Vec<Value> = (1..=total).map(|n| said(&(1000 + n).to_string(), n)).collect();
+        messages.insert(5, json!({ "id": "1", "type": "GuildMemberJoin", "timestamp": "2021-01-01T00:00:05+00:00", "content": "", "author": { "id": "222", "name": "bo" } }));
+        let path = export_file(&dir, json!({ "id": "9", "type": "GuildTextChat", "name": "general" }), &messages);
+        let source = Source::open(&path).unwrap();
+        let store = Store::in_memory().unwrap();
+        store.add_channel("g", "general", "", "did:example:owner", 100).unwrap();
+        let channel = store.channel("g").unwrap().unwrap();
+        let planned = plan_one(&store, &dir, &source, &channel, true).unwrap();
+        assert_eq!((planned.posts, planned.left_out), (total as usize, 1));
+        assert_eq!(users_in(&source).unwrap().get("111").map(String::as_str), Some("Ann"));
+        let told = std::cell::RefCell::new(Vec::new());
+        let written = write(&store, &source, &channel, &ctx(&dir), |done, of| told.borrow_mut().push((done, of))).unwrap();
+        assert_eq!((written.posts, written.left_out), (total as usize, 1));
+        let total = total as usize;
+        assert_eq!(*told.borrow(), vec![(CHUNK, total), (2 * CHUNK, total), (total, total)]);
+        let ids = ids_by_seq(&store, "g");
+        assert_eq!(ids, (1..=total).map(|n| format!("discord-{}", 1000 + n)).collect::<Vec<_>>());
+        let ranges = store.db.lock().query_value::<i64>("SELECT COUNT(*) FROM imported_ranges WHERE channel = 'g'", params![]).unwrap();
+        assert_eq!(ranges, 3);
+        // Again: nothing new.
+        let again = write(&store, &source, &channel, &ctx(&dir), |_, _| {}).unwrap();
+        assert_eq!((again.posts, again.already), (0, total));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_out_of_order_is_written_in_time_order_and_a_lost_threads_start_first() {
+        let dir = std::env::temp_dir().join(format!("dce-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::in_memory().unwrap();
+        store.add_channel("art", "fanart", "", "did:example:owner", 100).unwrap();
+        let art = store.channel("art").unwrap().unwrap();
+        let path = export_file(&dir, json!({ "id": "900", "type": "GuildTextChat", "name": "fanart" }), &[said("30", 30), said("10", 10), said("20", 20)]);
+        write(&store, &Source::open(&path).unwrap(), &art, &ctx(&dir), |_, _| {}).unwrap();
+        assert_eq!(ids_by_seq(&store, "art"), vec!["discord-10", "discord-20", "discord-30"]);
+        // A thread whose first post isn't anywhere: one to grow from, before its posts.
+        let path = export_file(&dir, json!({ "id": "70", "type": "GuildPublicThread", "name": "lost start", "categoryId": "900" }), &[said("71", 100), said("72", 101)]);
+        let written = write(&store, &Source::open(&path).unwrap(), &art, &ctx(&dir), |_, _| {}).unwrap();
+        assert_eq!(written.posts, 3);
+        assert_eq!(ids_by_seq(&store, "art")[3..], ["discord-70", "discord-71", "discord-72"]);
+        assert_eq!(store.post_by_id("discord-70").unwrap().unwrap().content, "🧵 lost start");
+        assert_eq!(store.thread("discord-70").unwrap().unwrap().count, 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A bot's post of rules: no text, its words in embeds, in Discord's markup.
@@ -2012,7 +2371,7 @@ mod tests {
         let store = Store::in_memory().unwrap();
         store.add_channel("c", &export.channel.name, "", "did:example:owner", 100).unwrap();
         let channel = store.channel("c").unwrap().unwrap();
-        let mut setting = Context { folder, files: None, channel_names: HashMap::new(), roles: HashMap::new(), expressions: HashMap::new(), users: users_in(&export), now: 1 };
+        let mut setting = Context { folder, files: None, channel_names: HashMap::new(), roles: HashMap::new(), expressions: HashMap::new(), users: users_in(&export).unwrap(), now: 1 };
         let written = write(&store, &export, &channel, &setting, |_, _| {}).unwrap();
         let files = Files::scratch(&crate::config::FilesConfig::default(), "https://c.example/").unwrap();
         setting.files = Some(&files);

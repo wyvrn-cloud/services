@@ -124,6 +124,16 @@ each member.
 
 The old server stays read-only afterwards, its `community` saying where the community went (`moved_to`), and stops writing its public address; nothing there is removed by itself. `wyvrn-community remove-moved` (server stopped) removes it for good: its tables, files and keys. `move-status` says where a move stands, and `move-cancel` calls it off on the old server (open again as it was).
 
+**Bringing in a Discord server's history**, from a [DiscordChatExporter](https://github.com/Tyrrrz/DiscordChatExporter) backup (JSON, exported with `--media`, one file per channel and thread, each file's media in `<file>_Files/` beside it):
+
+```
+wyvrn-community discord-survey <folder> [<channel>...] [--out survey.md]
+wyvrn-community import-discord <folder> <channel>... [--map <discord-id>=<channel>] [--dry-run]
+wyvrn-community import-discord <folder> --all --dry-run
+```
+
+`discord-survey` counts what the backup holds and what importing it would take (messages, attachments, disk space), and nothing anyone wrote. `import-discord` brings each channel named (by its Discord id, the number in `[...]` in its file's name, or its name; `--all` every file in the folder) with its threads into the channel here of the same category and name, as a Discord template import made them (`--map <discord-id>=<channel>` to say otherwise). Posts keep their Discord times and are read among the posts already here by time; authors are shown as on Discord, with a DISCORD badge, until they claim their account; nobody is notified. Each file is sealed as members' apps seal theirs and kept with the community's files: on disk first, then moved to the bucket by the running server, a few at a time (`files-places` says how many wait). Run again, it brings in only what isn't there yet, so a big server can be brought in a few channels at a time, letting the files go to the bucket in between where disk is short. A channel's file is read as it goes, so the biggest channel needs no more memory than the smallest (#general's 744 MB, 357,000 messages, read in 19 MB). Safe while the server runs; `--dry-run` says what it would do. The rest (`--text-only`, `--no-threads`, `--expressions`, `--refresh-*`) is as [community-host's](../community-host/README.md#bringing-in-a-discord-servers-history).
+
 **Linked accounts** (community/1.0's Profiles): of a member's profile, up to 12
 linked-account credentials (64 KiB), kept only once the profile's public address
 is shown to be theirs, and the pictures they refer to, sent beside them and

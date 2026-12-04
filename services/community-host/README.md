@@ -64,9 +64,11 @@ From a DiscordChatExporter backup (JSON, with `--media`), a channel at a time:
 
 ```
 wyvrn-community-host discord-survey <folder> [<channel>...]
-wyvrn-community-host import-discord <name> <folder> <channel>... [--map <discord-id>=<channel>]
+wyvrn-community-host import-discord <name> <folder> <channel>...|--all [--map <discord-id>=<channel>]
                      [--text-only] [--no-threads] [--expressions <folder>] [--refresh-embeds] [--dry-run]
 ```
+
+A community on a server of its own has the same, as `wyvrn-community discord-survey` and `wyvrn-community import-discord <folder> ...` ([its README](../community/README.md#what-it-keeps)). Each channel's file is read as it goes, a message at a time, so a channel of any size takes little memory.
 
 `discord-survey` counts what a backup holds. `import-discord` brings each channel's posts (and its threads) into the channel here of the same name, oldest first, read among its posts by time; nobody is notified. Run again, it brings only what isn't there yet. Discord's markup is Markdown here, as the app draws it: `<@id>`, `<@&id>` and `<#id>` become `@name` and `#channel`, the server's own emoji its packs' (`--expressions`, the folder `import-expressions` filled), and `<t:…>` is left for the app to show in the reader's zone. The same goes for the words of a post's embeds (a bot's rules, a webhook's cards): title, description, and each field's name and value.
 
