@@ -227,6 +227,17 @@ async fn moved_whole(old: &Old, config: &Config, stores: &Stores, outcome: Outco
     assert!(left.moving().unwrap());
     let ana = left.store.member("did:peer:2.ana").unwrap().unwrap();
     assert_eq!(left.community(&ana).unwrap()["moved_to"]["url"], config.server.public_url);
+    // A member heard from is told where it went, reading or not, once an hour.
+    let said = |kind: &str| serde_json::json!({ "id": unique(), "type": format!("https://wyvrn.app/community/1.0/{kind}"), "body": { "channel": "general" } });
+    let at = now();
+    left.store.set_joined("did:peer:2.ana", true).unwrap();
+    let told = left.handle("did:peer:2.ana", &said("history-request"), at).unwrap();
+    let notice = told.notices.iter().find(|(did, _)| did == "did:peer:2.ana").expect("ana told where it went");
+    assert_eq!(notice.1["type"], "https://wyvrn.app/community/1.0/community");
+    assert_eq!(notice.1["body"]["moved_to"]["url"], config.server.public_url);
+    assert!(left.handle("did:peer:2.ana", &said("post"), at + 60).unwrap().notices.iter().all(|(did, _)| did != "did:peer:2.ana"), "not again within the hour");
+    assert!(left.handle("did:peer:2.ana", &said("post"), at + 3601).unwrap().notices.iter().any(|(did, _)| did == "did:peer:2.ana"), "again after it");
+    assert!(left.handle("did:peer:2.nobody", &said("post"), at).unwrap().notices.is_empty(), "only members");
     assert!(moving::outgoing(&left.store).unwrap().is_none());
     assert!(std::fs::read_dir(moving::snapshots_beside(&old.config)).map(|dir| dir.count()).unwrap_or(0) == 0);
     // And no new code is made there.

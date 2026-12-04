@@ -330,7 +330,14 @@ pub struct Community {
     /// and written back whole, and two at once both wrote the same number and one
     /// change was lost.
     pub wiki_writing: std::sync::Mutex<()>,
+    /// When each member was last told where the community went, once it has moved
+    /// (`handle`'s re-telling): at most once an hour each.
+    retold: std::sync::Mutex<std::collections::HashMap<String, i64>>,
 }
+
+/// How often a member who keeps writing to a copy that moved is told again where
+/// the community went: an hour, in seconds.
+const RETELL_SECS: i64 = 60 * 60;
 
 /// What handling a message came to.
 #[derive(Debug, Default)]
@@ -592,7 +599,7 @@ impl Community {
             Some(kept) => kept.load()?,
             None => Changed::default(),
         };
-        let community = Self { store, config, used_bytes: Default::default(), host_full: Default::default(), changed: std::sync::RwLock::new(changed), kept, voice: None, assistant: None, own: None, sealed_to: None, files: None, expressions: None, live: Default::default(), web_url: None, public_url: String::new(), speaks_as: None, importing: Default::default(), signing_seed: None, outbox: Default::default(), wiki_open: Default::default(), wiki_writing: Default::default() };
+        let community = Self { store, config, used_bytes: Default::default(), host_full: Default::default(), changed: std::sync::RwLock::new(changed), kept, voice: None, assistant: None, own: None, sealed_to: None, files: None, expressions: None, live: Default::default(), web_url: None, public_url: String::new(), speaks_as: None, importing: Default::default(), signing_seed: None, outbox: Default::default(), wiki_open: Default::default(), wiki_writing: Default::default(), retold: Default::default() };
         community.ensure_roles()?;
         // Bots from before approval was asked for (WYV-89), let be as they were.
         if let Ok(approved) = community.store.approve_bots_from_before(crate::gates::now()) {
@@ -1655,6 +1662,41 @@ impl Community {
     /// Acts on one message from `sender`. Someone who isn't let in is told so, and
     /// nothing else.
     pub fn handle(&self, sender: &str, message: &Value, now: i64) -> anyhow::Result<Outcome> {
+        let mut outcome = self.handle_message(sender, message, now)?;
+        // Moved: a member heard from is told again where the community went, past
+        // the one `community` of the hand-off and whatever they asked (community/1.0,
+        // "Hosted communities, and moving"), at most once an hour each. An app that
+        // missed the hand-off, or was told while it couldn't follow, hears it the
+        // first time it reaches this copy, reading or not.
+        if let Some(notice) = self.retelling(sender, message, now)? {
+            outcome.notices.push((sender.to_string(), notice));
+        }
+        Ok(outcome)
+    }
+
+    /// The `community` that tells `sender` where the community went, if it has
+    /// moved, `sender` is a joined member not just answered with it (a `join`), and
+    /// they weren't told in the last hour.
+    fn retelling(&self, sender: &str, message: &Value, now: i64) -> anyhow::Result<Option<Value>> {
+        let message_type = message["type"].as_str().unwrap_or_default();
+        if message_type == JOIN || message_type == PROBLEM_REPORT || self.store.setting(crate::moving::MOVED_TO_SETTING)?.is_none() {
+            return Ok(None);
+        }
+        let Some(member) = self.store.member(sender)? else { return Ok(None) };
+        if !member.joined {
+            return Ok(None);
+        }
+        {
+            let mut retold = self.retold.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if retold.get(sender).is_some_and(|at| now - at < RETELL_SECS) {
+                return Ok(None);
+            }
+            retold.insert(sender.to_string(), now);
+        }
+        Ok(Some(json!({ "type": COMMUNITY, "body": self.community(&member)? })))
+    }
+
+    fn handle_message(&self, sender: &str, message: &Value, now: i64) -> anyhow::Result<Outcome> {
         let message_type = message["type"].as_str().unwrap_or_default();
         let body = &message["body"];
         if self.store.is_superseded(sender)? {
