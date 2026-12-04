@@ -229,6 +229,9 @@ pub fn run(store: &Store, files: Option<&Files>, public_url: &str, name: &str, a
         }
     }
     // The channels' imported posts are in what members are told of the community.
+    for (discord_id, posts) in store.claim_again(now)? {
+        println!("  {posts} posts by Discord account {discord_id} made the member's who claimed it");
+    }
     store.ask_to_tell_members()?;
     println!("members are told the community as it now stands within a minute; they read the posts the next time they open those channels and scroll back, and nobody is notified");
     Ok(())
@@ -283,6 +286,9 @@ fn refresh(
         }
     }
     if !asked.dry_run {
+        for (discord_id, posts) in store.claim_again(now)? {
+            println!("  {posts} posts by Discord account {discord_id} made the member's who claimed it");
+        }
         store.ask_to_tell_members()?;
         println!("members are told the community as it now stands within a minute, and their apps take up the changed posts as they do an edit");
     }

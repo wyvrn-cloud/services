@@ -2452,6 +2452,9 @@ impl Store {
         store.bring_together_long_forms()?;
         store.hash_pictures()?;
         store.list_open_polls()?;
+        for (discord_id, posts) in store.claim_again(crate::gates::now())? {
+            tracing::info!(%discord_id, posts, "posts imported after a claim of their Discord account made the member's");
+        }
         Ok(store)
     }
 

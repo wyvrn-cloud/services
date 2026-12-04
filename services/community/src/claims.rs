@@ -249,6 +249,26 @@ impl Store {
         Ok(())
     }
 
+    /// Every claim made already, applied again to what was imported since: an
+    /// import writes each post under its Discord author, so a member who had
+    /// claimed that account before had none of the posts imported afterwards
+    /// (storm, 2026-12-04: 2,901 of one member's, 3,936 of another's). Run as the
+    /// store is opened and at the end of an import. Each claimed account whose
+    /// author has posts left, and how many it took.
+    pub fn claim_again(&self, now: i64) -> anyhow::Result<Vec<(String, usize)>> {
+        let claimed: Vec<(String, String)> = self.db.lock().query("SELECT discord_id, did FROM discord_claims WHERE state = 'claimed'", params![], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut taken = Vec::new();
+        for (discord_id, did) in claimed {
+            let author = format!("{AUTHOR_PREFIX}{discord_id}");
+            if self.db.lock().query_row("SELECT 1 FROM posts WHERE author_did = ?1 LIMIT 1", params![author], |_| Ok(()))?.is_none() {
+                continue;
+            }
+            let did = self.current_did(&did)?;
+            taken.push((discord_id.clone(), self.claim_imported(&discord_id, &did, now)?.len()));
+        }
+        Ok(taken)
+    }
+
     /// As [`Store::claim_imported`], giving back the posts claimed, to be sent as changed.
     pub fn claim_imported_posts(&self, discord_id: &str, did: &str, now: i64) -> anyhow::Result<Vec<String>> {
         self.claim_imported(discord_id, did, now)
@@ -520,5 +540,31 @@ mod tests {
         assert!(store.take_tell_members().unwrap());
         assert!(store.is_superseded(&prior).unwrap());
         assert!(!store.has_imported_from("111").unwrap());
+    }
+
+    #[test]
+    fn posts_imported_after_a_claim_are_made_the_members_when_claims_are_applied_again() {
+        let store = Store::in_memory().unwrap();
+        store.add_channel("fan", "fanart", "", "did:example:owner", 100).unwrap();
+        store.admit("did:example:ann", crate::store::Role::Member, 100).unwrap();
+        let prior = format!("{AUTHOR_PREFIX}111");
+        let import = |id: &str, seq: i64| {
+            let mut db = store.db.lock();
+            db.execute("INSERT INTO posts (channel, seq, id, content, posted_at, author_did, author_name) VALUES ('fan', ?1, ?2, 'art', 5, ?3, 'Ann on Discord')", params![seq, id, prior]).unwrap();
+            db.execute("INSERT INTO post_state (post, rev) VALUES (?1, 0)", params![id]).unwrap();
+            db.execute("INSERT INTO post_extra (post, extra) VALUES (?1, ?2)", params![id, json!({ "imported": { "from": "discord", "id": id } }).to_string()]).unwrap();
+        };
+        import("discord-1", 1);
+        store.claim_imported("111", "did:example:ann", 200).unwrap();
+        store.set_claim(&Claim { discord_id: "111".into(), did: "did:example:ann".into(), state: "claimed".into(), at: 200, decided_by: None }).unwrap();
+        // The rest of the channel brought in afterwards: under the Discord author.
+        import("discord-2", 2);
+        assert_eq!(store.post_by_id("discord-2").unwrap().unwrap().author_did, prior);
+        assert_eq!(store.claim_again(300).unwrap(), [("111".to_string(), 1)]);
+        let post = store.post_by_id("discord-2").unwrap().unwrap();
+        assert_eq!(post.author_did, "did:example:ann");
+        assert_eq!(post.extra.unwrap()["imported"]["claimed"], true);
+        // Nothing left: nothing done.
+        assert!(store.claim_again(400).unwrap().is_empty());
     }
 }
