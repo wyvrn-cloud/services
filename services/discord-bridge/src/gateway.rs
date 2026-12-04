@@ -61,7 +61,7 @@ pub async fn run(discord: Discord, fixed: Option<String>, events: mpsc::Sender<(
             }
             Ok(_) => wait = Duration::from_secs(1),
             Err(error) => {
-                tracing::info!(%error, "the gateway dropped");
+                tracing::info!(error = format!("{error:#}"), "the gateway dropped");
                 wait = (wait * 2).min(Duration::from_secs(120));
             }
         }
@@ -75,7 +75,10 @@ pub async fn run(discord: Discord, fixed: Option<String>, events: mpsc::Sender<(
 /// One connection, until it closes: the close code, if Discord gave one.
 async fn connect(discord: &Discord, url: &str, session: &mut Session, events: &mpsc::Sender<(String, Value)>) -> anyhow::Result<Option<u16>> {
     let address = format!("{}{}v=10&encoding=json", as_https(url.trim_end_matches('/')), if url.contains('?') { "&" } else { "/?" });
-    let socket = reqwest::Client::new().get(&address).upgrade().send().await?.into_websocket().await?;
+    // HTTP/1.1 only: over TLS reqwest would agree on HTTP/2 with Discord (ALPN), and
+    // a websocket upgrade only works on HTTP/1.1 ("websocket upgrade failed").
+    let client = reqwest::Client::builder().http1_only().build()?;
+    let socket = client.get(&address).upgrade().send().await?.into_websocket().await?;
     let (mut sink, mut stream) = socket.split();
     let mut beat: Option<tokio::time::Interval> = None;
     let mut acked = true;
