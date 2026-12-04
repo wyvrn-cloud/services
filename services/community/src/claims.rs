@@ -258,13 +258,20 @@ impl Store {
     pub fn claim_again(&self, now: i64) -> anyhow::Result<Vec<(String, usize)>> {
         let claimed: Vec<(String, String)> = self.db.lock().query("SELECT discord_id, did FROM discord_claims WHERE state = 'claimed'", params![], |row| Ok((row.get(0)?, row.get(1)?)))?;
         let mut taken = Vec::new();
+        let mut merged = false;
         for (discord_id, did) in claimed {
             let author = format!("{AUTHOR_PREFIX}{discord_id}");
+            let did = self.current_did(&did)?;
+            // The account's member id, as apps were shown it, is the member's: said
+            // in `merged` (a claim made before merges were said wasn't).
+            merged |= self.note_merged(&author, &did, now)?;
             if self.db.lock().query_row("SELECT 1 FROM posts WHERE author_did = ?1 LIMIT 1", params![author], |_| Ok(()))?.is_none() {
                 continue;
             }
-            let did = self.current_did(&did)?;
             taken.push((discord_id.clone(), self.claim_imported(&discord_id, &did, now)?.len()));
+        }
+        if merged {
+            self.ask_to_tell_members()?;
         }
         Ok(taken)
     }
@@ -566,5 +573,26 @@ mod tests {
         assert_eq!(post.extra.unwrap()["imported"]["claimed"], true);
         // Nothing left: nothing done.
         assert!(store.claim_again(400).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_claim_made_before_merges_were_said_is_said_when_claims_are_applied_again() {
+        let store = Store::in_memory().unwrap();
+        store.admit("did:example:ann", crate::store::Role::Member, 100).unwrap();
+        let prior = format!("{AUTHOR_PREFIX}111");
+        let ann_id = store.member_id("did:example:ann", 100).unwrap();
+        let imported_id = store.member_id(&prior, 150).unwrap();
+        store.claim_imported("111", "did:example:ann", 200).unwrap();
+        store.set_claim(&Claim { discord_id: "111".into(), did: "did:example:ann".into(), state: "claimed".into(), at: 200, decided_by: None }).unwrap();
+        // As a store from before merges were said.
+        store.db.lock().execute("DELETE FROM member_merges", params![]).unwrap();
+        let _ = store.take_tell_members();
+        store.claim_again(300).unwrap();
+        assert_eq!(store.member_merges().unwrap(), [(imported_id, ann_id, 300)]);
+        assert!(store.take_tell_members().unwrap());
+        // Said once.
+        store.claim_again(400).unwrap();
+        assert_eq!(store.member_merges().unwrap().len(), 1);
+        assert!(!store.take_tell_members().unwrap());
     }
 }

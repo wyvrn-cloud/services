@@ -3735,6 +3735,20 @@ impl Store {
         Ok(rev)
     }
 
+    /// That `was`'s member id (a DID left, an imported author claimed) is `now`'s,
+    /// where each has one, they differ and it isn't said already. Whether it was
+    /// newly said.
+    pub fn note_merged(&self, was: &str, now: &str, at: i64) -> Result<bool> {
+        let mut db = self.db.lock();
+        let id = |db: &mut Session<'_>, did: &str| db.query_row("SELECT member FROM member_ids WHERE did = ?1", params![did], |row| row.get::<String>(0));
+        let (Some(old), Some(new)) = (id(&mut db, was)?, id(&mut db, now)?) else { return Ok(false) };
+        if old == new || db.query_row("SELECT 1 FROM member_merges WHERE was = ?1", params![old], |_| Ok(()))?.is_some() {
+            return Ok(false);
+        }
+        db.execute("INSERT INTO member_merges (was, member, at) VALUES (?1, ?2, ?3)", params![old, new, at])?;
+        Ok(true)
+    }
+
     /// Member ids that became another's, `(was, member, at)`, oldest first.
     pub fn member_merges(&self) -> Result<Vec<(String, String, i64)>> {
         self.db.lock().query("SELECT was, member, at FROM member_merges ORDER BY at, was", params![], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
