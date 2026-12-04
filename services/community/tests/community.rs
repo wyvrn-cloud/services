@@ -5330,6 +5330,53 @@ fn a_did_moves_once_and_a_second_different_move_from_it_is_not_taken() {
 }
 
 #[tokio::test]
+async fn imported_history_is_passed_over_once_not_looked_through_at_every_delivery() {
+    use wyvrn_community::discord_history::{self as history, Context, Source};
+    let server = start_server("").await;
+    let admin = Peer::start(&server).await;
+    server.admit(&[&admin]);
+    let channel = open_channel(&admin, "general").await;
+    let store = &server.state.community.store;
+    let did = admin.agent.did().to_string();
+    store.set_joined(&did, true).unwrap();
+    admin.community("post", json!({ "channel": channel, "id": "p1", "content": "one" })).await;
+    server::deliver_pending(&server.state).await.unwrap();
+    assert_eq!(store.member(&did).unwrap().unwrap().delivered, store.latest_serial().unwrap());
+
+    // A Discord channel's history brought in after: posts with nothing in them to send.
+    let dir = std::env::temp_dir().join(format!("imported-pass-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let messages: Vec<Value> = (1..=5)
+        .map(|n| {
+            json!({
+                "id": (100 + n).to_string(), "type": "Default", "timestamp": format!("2021-01-01T00:00:0{n}+00:00"), "isPinned": false,
+                "content": format!("old {n}"), "author": { "id": "111", "name": "ann", "isBot": false, "roles": [] },
+                "attachments": [], "embeds": [], "stickers": [], "mentions": [], "inlineEmojis": [], "reactions": []
+            })
+        })
+        .collect();
+    let path = dir.join("G - general [9].json");
+    let text = json!({ "guild": { "id": "1", "name": "G" }, "channel": { "id": "9", "type": "GuildTextChat", "name": "general" }, "messages": messages, "messageCount": 5 });
+    std::fs::write(&path, text.to_string()).unwrap();
+    let ctx = Context { folder: &dir, files: None, channel_names: Default::default(), roles: Default::default(), expressions: Default::default(), users: Default::default(), now: 2_000_000_000 };
+    let target = store.channel(&channel).unwrap().unwrap();
+    history::write(store, &Source::open(&path).unwrap(), &target, &ctx, |_, _| {}).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let latest = store.latest_serial().unwrap();
+    assert!(store.member(&did).unwrap().unwrap().delivered < latest);
+    assert!(store.posts_after(store.member(&did).unwrap().unwrap().delivered, latest, 100).unwrap().is_empty());
+
+    // One pass takes them past it, so nothing is owed and it isn't looked for again.
+    server::deliver_pending(&server.state).await.unwrap();
+    assert_eq!(store.member(&did).unwrap().unwrap().delivered, latest);
+    assert!(!server::deliveries_owed(&server.state).unwrap());
+    // And what is posted after still reaches them.
+    admin.community("post", json!({ "channel": channel, "id": "p2", "content": "two" })).await;
+    server::deliver_pending(&server.state).await.unwrap();
+    assert_eq!(store.member(&did).unwrap().unwrap().delivered, store.latest_serial().unwrap());
+}
+
+#[tokio::test]
 async fn a_member_nobody_takes_mail_for_is_passed_over_until_they_write() {
     let server = start_server("").await;
     let admin = Peer::start(&server).await;

@@ -4133,12 +4133,19 @@ impl Store {
         Ok(self.db.lock().execute("UPDATE posts SET answered_by = ?2 WHERE id = ?1 AND answered_by IS NULL", params![id, by])? > 0)
     }
 
-    /// Every post after `serial`, oldest first: what is still to send to someone.
-    pub fn posts_after(&self, serial: i64, limit: usize) -> Result<Vec<Post>> {
-        // Imported history is read back, never sent as new.
+    /// The posts after `serial` and up to `upto`, oldest first, at most `limit`:
+    /// what is still to send to someone. Fewer than `limit` means that is all of
+    /// them up to `upto`, so whoever is sent them is as far as `upto`.
+    ///
+    /// Imported history is read back, never sent as new, so it isn't among them.
+    /// That is why `upto` is asked for: a stretch of imported posts holds nothing
+    /// to send, and someone who is never moved past it is looked for anew in all of
+    /// it at every pass (storm, 2026-12-04: 990,000 imported posts, 20 s a pass,
+    /// the database held all the while).
+    pub fn posts_after(&self, serial: i64, upto: i64, limit: usize) -> Result<Vec<Post>> {
         let posts = self.db.lock().query(
-            &format!("SELECT {POST_COLUMNS} FROM posts WHERE serial > ?1 AND {NOT_IMPORTED} ORDER BY serial LIMIT ?2"),
-            params![serial, limit as i64],
+            &format!("SELECT {POST_COLUMNS} FROM posts WHERE serial > ?1 AND serial <= ?2 AND {NOT_IMPORTED} ORDER BY serial LIMIT ?3"),
+            params![serial, upto, limit as i64],
             post_from,
         )?;
         self.all_filled(posts)

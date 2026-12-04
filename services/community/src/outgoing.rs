@@ -195,8 +195,10 @@ impl Community {
         if from >= latest {
             return Ok(());
         }
-        let mut last = from;
-        for post in self.store.posts_after(from, 200)? {
+        let posts = self.store.posts_after(from, latest, 200)?;
+        // All of them up to `latest`: on from there, past any imported stretch.
+        let mut last = if posts.len() < 200 { latest } else { from };
+        for post in posts {
             last = last.max(post.serial);
             // (Nor a private thread's: an event's receiver is in no thread.)
             if post.deleted || post.thread.as_deref().is_some_and(|t| self.store.is_private_thread(t).unwrap_or(true)) {

@@ -1516,10 +1516,14 @@ pub async fn deliver_pending(state: &Arc<AppState>) -> anyhow::Result<()> {
     // database may be far away (23 ms a statement from the host, 2026-11-26), and
     // each member cost six statements a post, held ahead of every request.
     let channels = Arc::new(store.channels()?);
-    let mut owed_posts: HashMap<i64, Arc<Vec<crate::store::Post>>> = HashMap::new();
+    let mut owed_posts: HashMap<i64, Owed> = HashMap::new();
     for member in posters.iter().chain(&rest) {
         if let std::collections::hash_map::Entry::Vacant(owed) = owed_posts.entry(member.delivered) {
-            owed.insert(Arc::new(store.posts_after(member.delivered, DELIVERY_BATCH)?));
+            let posts = store.posts_after(member.delivered, latest, DELIVERY_BATCH)?;
+            // A short batch is all there is up to `latest` (imported posts aren't
+            // sent): had, it takes them that far.
+            let reached = if posts.len() < DELIVERY_BATCH { latest } else { posts.last().map_or(latest, |post| post.serial) };
+            owed.insert(Owed { posts: Arc::new(posts), reached });
         }
     }
     // How far each has had them, written together at the end: a statement for
@@ -1563,10 +1567,20 @@ pub async fn deliver_pending(state: &Arc<AppState>) -> anyhow::Result<()> {
 /// can be reached; `channels` are the community's. `held`: a delivery to them had
 /// failed (they are tried again). Gives back the last post they have had (or were
 /// passed over), for the caller to write down with everyone else's.
-async fn deliver_to(state: &Arc<AppState>, member: crate::store::Member, held: bool, posts: Arc<Vec<crate::store::Post>>, channels: &[crate::store::Channel]) -> Option<i64> {
+async fn deliver_to(state: &Arc<AppState>, member: crate::store::Member, held: bool, owed: Owed, channels: &[crate::store::Channel]) -> Option<i64> {
     let mut had = None;
-    deliver_these(state, member, held, &posts, channels, &mut had).await;
-    had
+    let delivered = member.delivered;
+    deliver_these(state, member, held, &owed.posts, channels, &mut had).await;
+    // Every one of them had (or none to have): as far as they reach.
+    let all = owed.posts.last().map_or(true, |post| had == Some(post.serial));
+    if all && owed.reached > delivered { Some(owed.reached) } else { had }
+}
+
+/// The posts owed from one point on, and how far having them all takes someone.
+#[derive(Clone)]
+struct Owed {
+    posts: Arc<Vec<crate::store::Post>>,
+    reached: i64,
 }
 
 /// [`deliver_to`]'s sending: `had` is the last post they have had (or were

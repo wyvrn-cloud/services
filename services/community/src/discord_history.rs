@@ -2015,7 +2015,7 @@ mod tests {
         // Numbers after the one already here, recorded as imported.
         assert_eq!(store.imported_ranges().unwrap()["fan"], vec![(2, 4)]);
         // Nothing of it is sent out as new.
-        assert_eq!(ids(store.posts_after(0, 10).unwrap()), ["live-1"]);
+        assert_eq!(ids(store.posts_after(0, i64::MAX, 10).unwrap()), ["live-1"]);
         let art = store.post_by_id("discord-10").unwrap().unwrap();
         assert!(art.pinned);
         assert_eq!(art.rev, 0);
