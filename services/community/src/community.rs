@@ -914,6 +914,11 @@ impl Community {
             if self.has_onboarding()? {
                 body["onboarding"] = json!({ "done": self.store.onboarded(&member.did)? });
             }
+            // A bot that bridges: which Discord channel, category and role each here
+            // was brought in from (bridged.rs).
+            if self.bridges(&member.did)? {
+                self.add_discord_ids(&mut body)?;
+            }
             Ok(body)
         })
     }

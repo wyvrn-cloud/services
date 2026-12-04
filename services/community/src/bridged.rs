@@ -10,6 +10,8 @@
 //! Only an approved bot holding `administrator` bridges: it writes under names
 //! that aren't its own.
 
+use std::collections::HashMap;
+
 use serde_json::{json, Value};
 
 use crate::community::{line, Community};
@@ -40,6 +42,35 @@ pub fn bridged_by(post: &Post) -> Option<&str> {
 
 impl Community {
     /// Whether `did` may bridge another service's posts here.
+    /// Says, in the community as told to a bot that bridges, which Discord channel,
+    /// category and role each one here was brought in from: `discord`, the id
+    /// there, as the Discord imports matched them (`discord_mapped`, else where a
+    /// channel's history came from). What a bridge pairs or calls on by.
+    pub fn add_discord_ids(&self, body: &mut Value) -> anyhow::Result<()> {
+        let mut channels: HashMap<String, String> = HashMap::new();
+        for (discord, local) in crate::discord_roles::channels_by_history(&self.store)? {
+            channels.entry(local).or_insert(discord);
+        }
+        for mapped in self.store.discord_mapped("channel")? {
+            if let Some(local) = mapped.local {
+                channels.insert(local, mapped.discord_id);
+            }
+        }
+        let roles: HashMap<String, String> = self.store.discord_mapped("role")?.into_iter().filter_map(|m| Some((m.local?, m.discord_id))).collect();
+        let mark = |list: &mut Value, ids: &HashMap<String, String>, prefix: &str| {
+            for entry in list.as_array_mut().into_iter().flatten() {
+                let key = format!("{prefix}{}", entry["id"].as_str().unwrap_or_default());
+                if let Some(discord) = ids.get(&key) {
+                    entry["discord"] = json!(discord);
+                }
+            }
+        };
+        mark(&mut body["channels"], &channels, "");
+        mark(&mut body["categories"], &channels, "category:");
+        mark(&mut body["roles"], &roles, "");
+        Ok(())
+    }
+
     pub fn bridges(&self, did: &str) -> anyhow::Result<bool> {
         Ok(self.store.bot_approved(did)? && self.powers(did)?.has("administrator"))
     }

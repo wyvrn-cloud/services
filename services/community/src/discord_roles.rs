@@ -229,7 +229,7 @@ impl Store {
         })
     }
 
-    fn set_discord_mapped(&self, kind: &str, mapped: &Mapped) -> Result<()> {
+    pub fn set_discord_mapped(&self, kind: &str, mapped: &Mapped) -> Result<()> {
         self.db.lock().execute(
             "INSERT OR REPLACE INTO discord_mapped (kind, discord_id, local, name, bot) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![kind, mapped.discord_id, mapped.local, mapped.name, mapped.bot],
@@ -603,7 +603,7 @@ fn kind_here(channel: &crate::store::Channel) -> &'static str {
 
 /// Discord's ids for the channels the history brought in went to: from each
 /// channel's earliest post not in a thread, the Discord channel it was in.
-fn channels_by_history(store: &Store) -> anyhow::Result<HashMap<String, String>> {
+pub(crate) fn channels_by_history(store: &Store) -> anyhow::Result<HashMap<String, String>> {
     let firsts: Vec<(String, String)> = store.db.lock().query(
         "SELECT p.channel, MIN(p.id) FROM posts p LEFT JOIN post_state s ON s.post = p.id WHERE p.id LIKE 'discord-%' AND s.thread IS NULL GROUP BY p.channel",
         params![],
