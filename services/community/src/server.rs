@@ -912,10 +912,11 @@ fn discord_of(accounts: &[(String, String)]) -> Option<String> {
     accounts.iter().find(|(service, _)| service == "https://discord.com" || service == "https://discord.gg").map(|(_, id)| id.clone())
 }
 
-/// What a claim made at once comes to: the posts sent as changed, and those who
-/// decide claims told, had it been asked for.
-fn claimed_outcome(community: &community::Community, changed: Vec<String>, had_asked: bool) -> anyhow::Result<community::Outcome> {
-    Ok(community::Outcome { changed, notices: if had_asked { community.admins_told()? } else { Vec::new() }, ..Default::default() })
+/// What a claim made at once comes to: those who decide claims told, had it been
+/// asked for. Its posts aren't sent again one by one (`claim_imported`): everyone
+/// is told the community again, whose `merged` relabels them.
+fn claimed_outcome(community: &community::Community, _changed: Vec<String>, had_asked: bool) -> anyhow::Result<community::Outcome> {
+    Ok(community::Outcome { notices: if had_asked { community.admins_told()? } else { Vec::new() }, ..Default::default() })
 }
 
 /// Notes the Discord account a member's profile proves (`linked`, about `address`),

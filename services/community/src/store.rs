@@ -1500,6 +1500,15 @@ const SQLITE: &str = "CREATE TABLE IF NOT EXISTS members (
         member TEXT NOT NULL UNIQUE,
         created INTEGER NOT NULL
     );
+    -- Member ids that became one (a DID change onto a DID with its own, a claim of
+    -- imported posts): `was` names `member` now. Told to apps in `community`
+    -- (`merged`), so what they keep under `was` is relabelled there, rather than
+    -- every post sent again.
+    CREATE TABLE IF NOT EXISTS member_merges (
+        was TEXT PRIMARY KEY,
+        member TEXT NOT NULL,
+        at INTEGER NOT NULL
+    );
     -- The rest of a member's profile, beside their name (members) and picture
     -- (member_pictures): what everyone else in the community is told.
     CREATE TABLE IF NOT EXISTS member_profiles (
@@ -2282,6 +2291,11 @@ fn schema() -> Schema {
                 member VARCHAR(64) NOT NULL UNIQUE,
                 created BIGINT NOT NULL
             ) {MYSQL_TABLE};
+            CREATE TABLE IF NOT EXISTS member_merges (
+                was VARCHAR(64) NOT NULL PRIMARY KEY,
+                member VARCHAR(64) NOT NULL,
+                at BIGINT NOT NULL
+            ) {MYSQL_TABLE};
             CREATE TABLE IF NOT EXISTS member_profiles (
                 did {MYSQL_DID} NOT NULL PRIMARY KEY,
                 description TEXT,
@@ -2671,7 +2685,7 @@ impl Store {
             if returning {
                 tx.execute("DELETE FROM superseded WHERE did = ?1", params![new])?;
             }
-            let was = Self::moved(tx, prior, new)?;
+            let was = Self::moved(tx, prior, new, now)?;
             tx.execute("INSERT OR REPLACE INTO superseded (did, became, at) VALUES (?1, ?2, ?3)", params![prior, new, now])?;
             // Nothing is sent to the DID left; the new one wrote, so is there.
             tx.execute("DELETE FROM undelivered WHERE did = ?1 OR did = ?2", params![prior, new])?;
@@ -2692,7 +2706,7 @@ impl Store {
 
     /// What the server holds for `prior` made `new`'s ([`Self::rotate`]), in `tx`.
     /// Returns whether `prior` was a member.
-    fn moved(tx: &mut Session<'_>, prior: &str, new: &str) -> Result<bool> {
+    fn moved(tx: &mut Session<'_>, prior: &str, new: &str, now: i64) -> Result<bool> {
         let old = tx.query_row(&format!("SELECT {MEMBER_COLUMNS} FROM members WHERE did = ?1"), params![prior], member_from)?;
         if let Some(old) = &old {
             let existing = tx.query_row(&format!("SELECT {MEMBER_COLUMNS} FROM members WHERE did = ?1"), params![new], member_from)?;
@@ -2796,6 +2810,16 @@ impl Store {
         // prior DID's row and superseded.
         let prior_id = tx.query_row("SELECT member, created FROM member_ids WHERE did = ?1", params![prior], |row| Ok((row.get::<String>(0)?, row.get::<i64>(1)?)))?;
         let new_id = tx.query_row("SELECT member, created FROM member_ids WHERE did = ?1", params![new], |row| Ok((row.get::<String>(0)?, row.get::<i64>(1)?)))?;
+        // Two member ids for one member from now on: apps are told the one no
+        // longer used names the other (`merged`).
+        let merged = |tx: &mut Session<'_>, was: &str, member: &str| -> Result<()> {
+            if was != member {
+                tx.execute("INSERT OR REPLACE INTO member_merges (was, member, at) VALUES (?1, ?2, ?3)", params![was, member, now])?;
+                // (What was merged into `was` before names `member` now too.)
+                tx.execute("UPDATE member_merges SET member = ?2 WHERE member = ?1", params![was, member])?;
+            }
+            Ok(())
+        };
         match (prior_id, new_id) {
             (Some(_), None) => {
                 tx.execute("UPDATE member_ids SET did = ?2 WHERE did = ?1", params![prior, new])?;
@@ -2804,7 +2828,9 @@ impl Store {
                 tx.execute("DELETE FROM member_ids WHERE did = ?1 OR did = ?2", params![prior, new])?;
                 tx.execute("INSERT INTO member_ids (did, member, created) VALUES (?1, ?2, ?3)", params![new, prior_member, prior_created])?;
                 tx.execute("INSERT INTO member_ids (did, member, created) VALUES (?1, ?2, ?3)", params![prior, new_member, new_created])?;
+                merged(tx, &new_member, &prior_member)?;
             }
+            (Some((prior_member, _)), Some((new_member, _))) => merged(tx, &prior_member, &new_member)?,
             _ => {}
         }
         Ok(old.is_some())
@@ -2818,7 +2844,7 @@ impl Store {
     fn bring_together_long_forms(&self) -> Result<()> {
         for (long, short) in self.db.long_forms_left() {
             tracing::info!(did = %short, "brought together what was kept under both forms of one did:peer:4");
-            self.db.lock().transaction(|tx| tx.as_they_are(|tx| Self::moved(tx, &long, &short)))?;
+            self.db.lock().transaction(|tx| tx.as_they_are(|tx| Self::moved(tx, &long, &short, crate::gates::now())))?;
         }
         Ok(())
     }
@@ -3692,6 +3718,11 @@ impl Store {
             db.execute("INSERT INTO post_state (post, rev) VALUES (?1, ?2)", params![post, rev])?;
         }
         Ok(rev)
+    }
+
+    /// Member ids that became another's, `(was, member, at)`, oldest first.
+    pub fn member_merges(&self) -> Result<Vec<(String, String, i64)>> {
+        self.db.lock().query("SELECT was, member, at FROM member_merges ORDER BY at, was", params![], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
     }
 
     /// The place the last change took: what someone who has all of them holds.
@@ -5319,6 +5350,36 @@ mod open_polls {
         drop(store);
         // Opened again: listed already, nothing more.
         assert_eq!(Store::open(&location).unwrap().next_poll_end().unwrap(), None);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod merged_member_ids {
+    use super::*;
+
+    #[test]
+    fn two_member_ids_made_one_are_kept_as_merged_and_follow_a_later_merge() {
+        // A file of its own, or a database of its own on the MySQL server
+        // `WYVRN_TEST_DATABASE_URL` names.
+        let path = std::env::temp_dir().join(format!("wyvrn-community-merges-{}.db", uuid::Uuid::new_v4()));
+        let location = match std::env::var("WYVRN_TEST_DATABASE_URL").ok().filter(|url| !url.is_empty()) {
+            Some(url) => Location::Shared { server: url.trim_end_matches('/').to_string(), database: format!("wyvrn_test_merges_{}", uuid::Uuid::new_v4().simple()), prefix: "c1_".into() },
+            None => Location::Sqlite(path.clone()),
+        };
+        let store = Store::open(&location).unwrap();
+        let older = store.member_id("did:example:older", 1).unwrap();
+        let newer = store.member_id("did:example:newer", 2).unwrap();
+        let third = store.member_id("did:example:third", 3).unwrap();
+        // The older id is kept: the newer is merged into it.
+        store.rotate("did:example:older", "did:example:newer", 10).unwrap();
+        assert_eq!(store.member_merges().unwrap(), [(newer.clone(), older.clone(), 10)]);
+        // The member moves again, onto a DID with an id older than theirs is not:
+        // theirs stays, the third merges into it, and what named theirs still does.
+        store.rotate("did:example:newer", "did:example:third", 20).unwrap();
+        let merges = store.member_merges().unwrap();
+        assert_eq!(merges, [(newer, older.clone(), 10), (third, older, 20)]);
+        drop(store);
         let _ = std::fs::remove_file(&path);
     }
 }

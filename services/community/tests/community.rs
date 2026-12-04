@@ -5330,6 +5330,25 @@ fn a_did_moves_once_and_a_second_different_move_from_it_is_not_taken() {
 }
 
 #[tokio::test]
+async fn member_ids_that_became_one_are_told_in_community_as_merged() {
+    let server = start_server("").await;
+    let admin = Peer::start(&server).await;
+    server.admit(&[&admin]);
+    let store = &server.state.community.store;
+    let did = admin.agent.did().to_string();
+    let before = admin.community("join", json!({})).await;
+    assert!(before["body"].get("merged").is_none(), "{before}");
+    let own_id = before["body"]["you"].as_str().unwrap().to_string();
+    // Someone known here before them (an imported author, shown already) turns
+    // out to be them: the older member id is theirs from now on.
+    let earlier = store.member_id("did:example:earlier", 1).unwrap();
+    store.rotate("did:example:earlier", &did, 2_000_000_000).unwrap();
+    let after = admin.community("join", json!({})).await;
+    assert_eq!(after["body"]["you"], earlier.as_str());
+    assert_eq!(after["body"]["merged"], json!([{ "was": own_id, "member": earlier, "at": 2_000_000_000 }]));
+}
+
+#[tokio::test]
 async fn imported_history_is_passed_over_once_not_looked_through_at_every_delivery() {
     use wyvrn_community::discord_history::{self as history, Context, Source};
     let server = start_server("").await;

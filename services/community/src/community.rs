@@ -781,6 +781,12 @@ impl Community {
             if !hosts.is_empty() {
                 body["address_hosts"] = json!(hosts);
             }
+            // Member ids that name someone else now (a claim of imported posts, a
+            // DID change onto one with its own): an app relabels what it keeps.
+            let merges = self.store.member_merges()?;
+            if !merges.is_empty() {
+                body["merged"] = json!(merges.iter().map(|(was, member, at)| json!({ "was": was, "member": member, "at": at })).collect::<Vec<_>>());
+            }
             if let Some(rules) = self.rules()? {
                 body["rules"] = json!(rules.text);
                 body["rules_version"] = json!(rules.version);
@@ -2410,7 +2416,8 @@ impl Community {
                     // Its roles (those ranked below the decider's) and overrides first:
                     // the overrides still name the imported author.
                     self.give_claimed(&claim.discord_id, who, Some(sender), now)?;
-                    outcome.changed = self.store.claim_imported_posts(&claim.discord_id, who, now)?;
+                    // (Not sent again post by post: `community`'s `merged` says so.)
+                    self.store.claim_imported_posts(&claim.discord_id, who, now)?;
                 }
                 claim.state = if approve { "claimed" } else { "refused" }.into();
                 claim.at = now;

@@ -256,18 +256,17 @@ impl Store {
 
     /// Makes the posts imported under `discord_id` `did`'s: their author, the
     /// reactions and mentions that were the Discord account's, and each post marked
-    /// claimed and changed (so apps take it up); and the posts that call on or answer
-    /// the account changed too, as they name it. The posts changed.
+    /// claimed. The posts made theirs.
+    ///
+    /// None of them is marked changed: an account can have written tens of
+    /// thousands (storm, 2026-12-04: 84,140), and every app would be sent each one
+    /// again and keep it, read back or not. The account's member id is merged into
+    /// the member's instead (`rotate`: `member_merges`), and everyone is told the
+    /// community again, whose `merged` says so: an app relabels what it keeps.
     pub fn claim_imported(&self, discord_id: &str, did: &str, now: i64) -> anyhow::Result<Vec<String>> {
         let prior = format!("{AUTHOR_PREFIX}{discord_id}");
         self.db.grouped(|| -> anyhow::Result<Vec<String>> {
             let posts: Vec<String> = self.db.lock().query("SELECT id FROM posts WHERE author_did = ?1", params![prior], |row| row.get(0))?;
-            // And those that call on them or answer them, which name them too.
-            let naming: Vec<String> = self.db.lock().query(
-                "SELECT post FROM post_state WHERE mentions LIKE ?1 OR reply_author = ?2",
-                params![format!("%\"{prior}\"%"), prior],
-                |row| row.get(0),
-            )?;
             self.rotate(&prior, did, now)?;
             {
                 let mut db = self.db.lock();
@@ -284,16 +283,11 @@ impl Store {
                     extra["imported"]["claimed"] = json!(true);
                     self.set_post_extra(post, &extra)?;
                 }
-                self.touch_post(post)?;
             }
-            let mut changed = posts;
-            for post in naming {
-                if !changed.contains(&post) {
-                    self.touch_post(&post)?;
-                    changed.push(post);
-                }
-            }
-            Ok(changed)
+            // (Those that call on them or answer them name the member id that is
+            // merged now: relabelled where they are kept, as the rest.)
+            self.ask_to_tell_members()?;
+            Ok(posts)
         })
     }
 }
@@ -495,7 +489,7 @@ mod tests {
     }
 
     #[test]
-    fn claimed_posts_and_reactions_become_the_members() {
+    fn claimed_posts_and_reactions_become_the_members_without_each_post_sent_again() {
         let store = Store::in_memory().unwrap();
         store.add_channel("fan", "fanart", "", "did:example:owner", 100).unwrap();
         store.admit("did:example:ann", crate::store::Role::Member, 100).unwrap();
@@ -508,13 +502,22 @@ mod tests {
             db.execute("INSERT INTO reactions (post, did, emoji, at) VALUES ('discord-1', ?1, '❤️', 5)", params![prior]).unwrap();
         }
         assert!(store.has_imported_from("111").unwrap());
+        // Each has a member id already: the imported author's from being shown,
+        // and the older of the two.
+        let imported_id = store.member_id(&prior, 50).unwrap();
+        let ann_id = store.member_id("did:example:ann", 150).unwrap();
         assert_eq!(store.claim_imported("111", "did:example:ann", 200).unwrap(), ["discord-1"]);
         let post = store.post_by_id("discord-1").unwrap().unwrap();
         assert_eq!(post.author_did, "did:example:ann");
         assert_eq!(post.reactions, vec![crate::store::Reacted { emoji: "❤️".to_string(), count: 1, by: vec!["did:example:ann".to_string()] }]);
         assert_eq!(post.mentions[0].who, "did:example:ann");
         assert_eq!(post.extra.unwrap()["imported"]["claimed"], true);
-        assert!(post.rev > 0);
+        // Not sent again post by post (storm: 84,140 of them): the two member ids
+        // are one now, said in `community`'s `merged`, and everyone told it again.
+        assert_eq!(post.rev, 0);
+        assert_eq!(store.member_id("did:example:ann", 300).unwrap(), imported_id, "the older id is kept");
+        assert_eq!(store.member_merges().unwrap(), [(ann_id, imported_id, 200)]);
+        assert!(store.take_tell_members().unwrap());
         assert!(store.is_superseded(&prior).unwrap());
         assert!(!store.has_imported_from("111").unwrap());
     }
