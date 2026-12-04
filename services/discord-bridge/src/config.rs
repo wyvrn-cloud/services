@@ -42,24 +42,27 @@ pub struct DiscordConfig {
     pub token: Option<String>,
     /// The gateway's address, where it isn't the one Discord names (tests).
     pub gateway: Option<String>,
+    /// Where Discord serves people's pictures (a stand-in's, in tests).
+    pub cdn: String,
 }
 
 impl Default for DiscordConfig {
     fn default() -> Self {
-        Self { api: "https://discord.com/api/v10".into(), token: None, gateway: None }
+        Self { api: "https://discord.com/api/v10".into(), token: None, gateway: None, cdn: "https://cdn.discordapp.com".into() }
     }
 }
 
 // (Never printed whole: it holds the token.)
 impl std::fmt::Debug for DiscordConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DiscordConfig").field("api", &self.api).field("token", &self.token.as_ref().map(|_| "(set)")).field("gateway", &self.gateway).finish()
+        f.debug_struct("DiscordConfig").field("api", &self.api).field("token", &self.token.as_ref().map(|_| "(set)")).field("gateway", &self.gateway).field("cdn", &self.cdn).finish()
     }
 }
 
 impl Config {
     /// Reads `path`, then the environment: `BRIDGE_BIND`, `BRIDGE_PUBLIC_URL`,
-    /// `BRIDGE_DID_METHOD`, `BRIDGE_DISCORD_API`, and the bot's `DISCORD_BOT_TOKEN`.
+    /// `BRIDGE_DID_METHOD`, `BRIDGE_DISCORD_API`, `BRIDGE_DISCORD_CDN`, and the bot's
+    /// `DISCORD_BOT_TOKEN`.
     pub fn load(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let path = path.as_ref();
         let text = std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("reading config {}: {e}", path.display()))?;
@@ -82,6 +85,9 @@ impl Config {
         if let Some(api) = env("BRIDGE_DISCORD_API") {
             self.discord.api = api;
         }
+        if let Some(cdn) = env("BRIDGE_DISCORD_CDN") {
+            self.discord.cdn = cdn;
+        }
         if let Some(token) = env("DISCORD_BOT_TOKEN") {
             self.discord.token = Some(token);
         }
@@ -89,6 +95,7 @@ impl Config {
             self.server.public_url.push('/');
         }
         self.discord.api = self.discord.api.trim_end_matches('/').to_string();
+        self.discord.cdn = self.discord.cdn.trim_end_matches('/').to_string();
         Ok(())
     }
 }

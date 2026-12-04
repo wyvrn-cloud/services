@@ -1,9 +1,10 @@
 //! The bridge itself: what is said in a paired Discord channel is posted in its
 //! Wyvrn channel by the bridge, as a bot member that bridges (community/1.0's
-//! "Posts bridged from elsewhere"), under the name of whoever said it; what is
-//! posted in the Wyvrn channel is posted in the Discord channel through a webhook
-//! of the bridge's, as the member who posted it. Edits, deletions, reactions,
-//! replies and threads follow, as far as each side can show them.
+//! "Posts bridged from elsewhere"), under the name and picture of whoever said it;
+//! what is posted in the Wyvrn channel is posted in the Discord channel through a
+//! webhook of the bridge's, as the member who posted it. Files, edits, deletions,
+//! reactions, replies, threads, pings and forum posts follow, as far as each side
+//! can show them.
 //!
 //! Neither side's copies are bridged back: a Wyvrn post the bridge made says so
 //! (`bridged`), and a Discord message the bridge made came from one of its
@@ -19,8 +20,8 @@ use didcomm_agent::Agent;
 use serde_json::{json, Value};
 use wyvrn_service::now;
 
-use crate::discord::{Discord, MANAGE_GUILD, MAX_CONTENT, THREADS};
-use crate::store::{Copy, Store};
+use crate::discord::{Discord, Outgoing, ADMINISTRATOR, FILES_BOOSTED, FILES_UNBOOSTED, FORUMS, MANAGE_GUILD, MAX_CONTENT, MENTION_EVERYONE, THREADS};
+use crate::store::{Copy, Pair, Store};
 
 pub const C: &str = "https://wyvrn.app/community/1.0/";
 pub const EDIT: &str = "https://wyvrn.app/message-edits/1.0/edit";
@@ -28,26 +29,58 @@ pub const DELETE: &str = "https://wyvrn.app/message-edits/1.0/delete";
 pub const REACT: &str = "https://wyvrn.app/message-reactions/1.0/reactions";
 pub const PROFILE: &str = "https://didcomm.org/user-profile/1.0/profile";
 pub const REQUEST_PROFILE: &str = "https://didcomm.org/user-profile/1.0/request-profile";
-/// Administrator, on Discord.
-const ADMINISTRATOR: u64 = 1 << 3;
+/// The most files one post carries, on Wyvrn.
+const MAX_FILES: usize = 10;
+/// The biggest picture of someone on Discord the bridge brings over.
+const MAX_AVATAR: u64 = 2 * 1024 * 1024;
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A Discord thread: its parent channel, name, and (in a forum) its tags' ids.
+#[derive(Debug, Clone, Default)]
+struct Thread {
+    parent: String,
+    name: String,
+    tags: Vec<String>,
+}
+
+/// Where a Discord message goes here: the pair, and the thread's first post if it
+/// is in one; or, for the first message of a forum post, the post's title and tags.
+struct Place {
+    pair: Pair,
+    root: Option<String>,
+    forum_post: Option<(String, Vec<String>)>,
+}
 
 pub struct Bridge {
     pub agent: Agent,
     pub store: Store,
     /// Discord, where the bot has a token.
     pub discord: Option<Discord>,
+    /// Where Discord serves people's pictures.
+    pub cdn: String,
+    /// For files, both ways.
+    pub http: reqwest::Client,
     /// What the bridge says it is, in a community.
     pub name: String,
     pub description: String,
     /// The bot's own user id and application id, once the gateway said.
     pub me: RwLock<Option<String>>,
     pub application: RwLock<Option<String>>,
-    /// Each community's channels, as it last said them (`community`).
-    pub channels: Mutex<HashMap<String, Vec<Value>>>,
-    /// Members' pictures, by community and member id: an https address, or none.
-    pictures: Mutex<HashMap<(String, String), Option<String>>>,
-    /// Discord threads: their parent channel and name.
-    threads: Mutex<HashMap<String, (String, String)>>,
+    /// Each community as it last said it is: its `channels`, `categories`, `roles`
+    /// and `files`.
+    communities: Mutex<HashMap<String, Value>>,
+    /// Members, by community and member id: their name and picture, as asked.
+    members: Mutex<HashMap<(String, String), Value>>,
+    /// Discord threads.
+    threads: Mutex<HashMap<String, Thread>>,
+    /// Discord servers' roles, and the most a message's files may come to there.
+    roles: Mutex<HashMap<String, Vec<Value>>>,
+    file_limits: Mutex<HashMap<String, u64>>,
+    /// Discord channels as last read (a forum's tags).
+    discord_channels: Mutex<HashMap<String, Value>>,
     pub busy: tokio::sync::Mutex<()>,
 }
 
@@ -61,10 +94,10 @@ pub fn shown_name(author: &Value, member: &Value) -> String {
         .to_string()
 }
 
-/// What a Discord message says, as Wyvrn shows it: people, roles, channels and the
-/// server's own emoji called by name (`@Ann`, `:wave:`), stickers by name, and
-/// links to its attachments.
-pub fn render_discord(message: &Value) -> String {
+/// What a Discord message says, as Wyvrn shows it: people, roles (by `roles`,
+/// their names by id), channels and the server's own emoji called by name (`@Ann`,
+/// `:wave:`), and stickers by name. Its files are the caller's.
+pub fn render_discord(message: &Value, roles: &HashMap<String, String>) -> String {
     let mentioned: HashMap<&str, String> = message["mentions"]
         .as_array()
         .into_iter()
@@ -84,7 +117,7 @@ pub fn render_discord(message: &Value) -> String {
         };
         let inner = &after[1..end];
         let replaced = if let Some(id) = inner.strip_prefix("@&") {
-            id.chars().all(|c| c.is_ascii_digit()).then(|| "@role".to_string())
+            id.chars().all(|c| c.is_ascii_digit()).then(|| format!("@{}", roles.get(id).map(String::as_str).unwrap_or("role")))
         } else if let Some(id) = inner.strip_prefix('@') {
             let id = id.trim_start_matches('!');
             id.chars().all(|c| c.is_ascii_digit()).then(|| format!("@{}", mentioned.get(id).cloned().unwrap_or_else(|| "someone".into())))
@@ -108,11 +141,6 @@ pub fn render_discord(message: &Value) -> String {
             push_line(&mut out, &format!("[sticker: {name}]"));
         }
     }
-    for attachment in message["attachments"].as_array().into_iter().flatten() {
-        if let Some(url) = attachment["url"].as_str() {
-            push_line(&mut out, url);
-        }
-    }
     out.trim().to_string()
 }
 
@@ -123,21 +151,59 @@ fn push_line(text: &mut String, line: &str) {
     text.push_str(line);
 }
 
-/// A Wyvrn post as Discord shows it: its text, and a line for each file it carries
-/// that isn't sent with it; cut to Discord's length.
-pub fn render_wyvrn(post: &Value) -> String {
-    let mut text = post["content"].as_str().unwrap_or_default().to_string();
-    let files = post["media"].as_array().map_or(0, Vec::len);
-    if files > 0 {
-        push_line(&mut text, &format!("-# 📎 {files} file{} on Wyvrn", if files == 1 { "" } else { "s" }));
+/// The lines the bridge adds under a post's text on Discord: what of it isn't there.
+fn footer(unsent_files: usize) -> String {
+    match unsent_files {
+        0 => String::new(),
+        1 => "-# 📎 1 more file on Wyvrn".into(),
+        n => format!("-# 📎 {n} more files on Wyvrn"),
     }
-    if let Some(poll) = post["poll"]["question"].as_str() {
-        push_line(&mut text, &format!("-# 📊 A poll on Wyvrn: {poll}"));
+}
+
+/// The footer a copy was sent with (kept when its text changes).
+fn footer_of(sent: &str) -> String {
+    sent.lines().filter(|line| line.starts_with("-# 📎")).collect::<Vec<_>>().join("\n")
+}
+
+/// A Wyvrn post's text and `footer` as Discord shows them, cut to its length.
+pub fn render_wyvrn(text: &str, footer: &str) -> String {
+    let mut text = text.to_string();
+    if !footer.is_empty() {
+        push_line(&mut text, footer);
     }
     if text.chars().count() > MAX_CONTENT {
-        text = text.chars().take(MAX_CONTENT - 1).collect::<String>() + "…";
+        let keep = MAX_CONTENT - 1 - if footer.is_empty() { 0 } else { footer.chars().count() + 1 };
+        let mut cut: String = text.chars().take(keep).collect::<String>() + "…";
+        if !footer.is_empty() {
+            push_line(&mut cut, footer);
+        }
+        text = cut;
     }
     text
+}
+
+/// A Wyvrn poll as a Discord one (Execute Webhook's `poll`). Their votes are
+/// counted apart.
+pub fn discord_poll(poll: &Value, now: i64) -> Option<Value> {
+    let question = poll["question"].as_str()?;
+    let answers: Vec<Value> = poll["answers"]
+        .as_array()?
+        .iter()
+        .take(10)
+        .filter_map(|answer| {
+            let text: String = answer["text"].as_str()?.chars().take(55).collect();
+            let mut media = json!({ "text": text });
+            if let Some(emoji) = answer["emoji"].as_str().filter(|e| is_unicode_emoji(e)) {
+                media["emoji"] = json!({ "name": emoji });
+            }
+            Some(json!({ "poll_media": media }))
+        })
+        .collect();
+    if answers.len() < 2 {
+        return None;
+    }
+    let hours = ((poll["ends_at"].as_i64().unwrap_or(now + 86_400) - now) as f64 / 3600.0).ceil().clamp(1.0, 768.0) as i64;
+    Some(json!({ "question": { "text": question.chars().take(300).collect::<String>() }, "answers": answers, "duration": hours, "allow_multiselect": poll["multiple"] == true }))
 }
 
 /// A Unicode emoji, as both sides take it (a server's own emoji, `<:name:id>` on
@@ -146,21 +212,63 @@ fn is_unicode_emoji(emoji: &str) -> bool {
     !emoji.is_empty() && emoji.chars().count() <= 16 && !emoji.chars().any(|c| c.is_ascii_alphanumeric() || c == ':' || c == '<')
 }
 
+/// A name as both sides may write it: Discord's channel names are lower case,
+/// with hyphens for spaces.
+pub fn same_name(a: &str, b: &str) -> bool {
+    let plain = |name: &str| name.trim().to_lowercase().split_whitespace().collect::<Vec<_>>().join("-");
+    plain(a) == plain(b)
+}
+
+/// Whether a Wyvrn channel and a Discord one may be paired: text with text (or
+/// announcement), forum with forum (or media).
+pub fn fits(wyvrn: &Value, discord: &Value) -> bool {
+    let kind = wyvrn["kind"].as_str().unwrap_or("text");
+    let Some(discord_kind) = discord["type"].as_i64() else { return false };
+    if wyvrn["closed"] == true || !wyvrn["voice"].is_null() {
+        return false;
+    }
+    match kind {
+        "text" => matches!(discord_kind, 0 | 5),
+        "forum" | "gallery" => FORUMS.contains(&discord_kind),
+        _ => false,
+    }
+}
+
+/// What someone on Discord may do anywhere in the server, from their roles.
+fn server_permissions(guild: &str, member_roles: &[&str], roles: &[Value]) -> u64 {
+    roles
+        .iter()
+        .filter(|role| role["id"].as_str().is_some_and(|id| id == guild || member_roles.contains(&id)))
+        .filter_map(|role| role["permissions"].as_str().and_then(|p| p.parse::<u64>().ok()))
+        .fold(0, |all, p| all | p)
+}
+
 impl Bridge {
     pub fn new(agent: Agent, store: Store, discord: Option<Discord>, name: &str, description: &str) -> Self {
         Self {
             agent,
             store,
             discord,
+            cdn: "https://cdn.discordapp.com".into(),
+            http: crate::files::client(),
             name: name.to_string(),
             description: description.to_string(),
             me: RwLock::new(None),
             application: RwLock::new(None),
-            channels: Mutex::new(HashMap::new()),
-            pictures: Mutex::new(HashMap::new()),
+            communities: Mutex::new(HashMap::new()),
+            members: Mutex::new(HashMap::new()),
             threads: Mutex::new(HashMap::new()),
+            roles: Mutex::new(HashMap::new()),
+            file_limits: Mutex::new(HashMap::new()),
+            discord_channels: Mutex::new(HashMap::new()),
             busy: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Where Discord serves pictures, where it isn't Discord's own (a test's).
+    pub fn with_cdn(mut self, cdn: &str) -> Self {
+        self.cdn = cdn.trim_end_matches('/').to_string();
+        self
     }
 
     fn discord(&self) -> anyhow::Result<&Discord> {
@@ -176,6 +284,10 @@ impl Bridge {
     pub async fn ask(&self, community: &str, message_type: &str, body: Value) -> anyhow::Result<Value> {
         let message = json!({ "type": message_type, "id": uuid::Uuid::new_v4().to_string(), "body": body });
         let answer = self.agent.request(community, &message).await?;
+        if answer.message["type"].as_str().is_some_and(|t| t.ends_with("/problem-report")) {
+            let body = &answer.message["body"];
+            anyhow::bail!("{}: {}", body["code"].as_str().unwrap_or_default(), body["comment"].as_str().unwrap_or_default());
+        }
         Ok(answer.message["body"].clone())
     }
 
@@ -218,37 +330,223 @@ impl Bridge {
         anyhow::bail!("the community kept asking for its rules to be accepted")
     }
 
-    /// A community, as it says it is now: its channels kept.
+    /// A community, as it says it is now: what the bridge goes by kept.
     pub fn took_community(&self, community: &str, body: &Value) {
-        if let Some(channels) = body["channels"].as_array() {
-            self.channels.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(community.to_string(), channels.clone());
+        if body["channels"].is_array() {
+            let mut kept = json!({});
+            for key in ["channels", "categories", "roles", "files"] {
+                kept[key] = body[key].clone();
+            }
+            lock(&self.communities).insert(community.to_string(), kept);
         }
         if let Some(name) = body["name"].as_str() {
             let _ = self.store.joined(community, Some(name), now());
         }
     }
 
-    pub fn channels_of(&self, community: &str) -> Vec<Value> {
-        self.channels.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(community).cloned().unwrap_or_default()
+    fn community_part(&self, community: &str, key: &str) -> Vec<Value> {
+        lock(&self.communities).get(community).and_then(|c| c[key].as_array().cloned()).unwrap_or_default()
     }
 
-    /// A member's picture, where it is at an https address (asked once).
-    async fn picture_of(&self, community: &str, member: &str) -> Option<String> {
+    pub fn channels_of(&self, community: &str) -> Vec<Value> {
+        self.community_part(community, "channels")
+    }
+
+    pub fn categories_of(&self, community: &str) -> Vec<Value> {
+        self.community_part(community, "categories")
+    }
+
+    fn channel_here(&self, community: &str, channel: &str) -> Value {
+        self.channels_of(community).into_iter().find(|c| c["id"] == channel).unwrap_or(Value::Null)
+    }
+
+    fn is_forum(&self, community: &str, channel: &str) -> bool {
+        matches!(self.channel_here(community, channel)["kind"].as_str(), Some("forum" | "gallery"))
+    }
+
+    /// The biggest file the community keeps; none where it keeps none.
+    fn max_file(&self, community: &str) -> Option<u64> {
+        lock(&self.communities).get(community).and_then(|c| c["files"]["max_file_bytes"].as_u64())
+    }
+
+    /// A member's name and picture (asked once).
+    async fn member(&self, community: &str, member: &str) -> Value {
         let key = (community.to_string(), member.to_string());
-        if let Some(known) = self.pictures.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
+        if let Some(known) = lock(&self.members).get(&key) {
             return known.clone();
         }
         let listed = self.ask(community, &format!("{C}members-request"), json!({ "ids": [member], "brief": true })).await.ok();
-        let picture = listed
-            .as_ref()
-            .and_then(|l| l["members"].as_array()?.iter().find(|m| m["member"] == member).cloned())
-            .and_then(|m| m["here"]["picture"].as_str().or(m["profile"]["picture"].as_str()).map(str::to_string))
-            .filter(|p| p.starts_with("https://"));
-        self.pictures.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, picture.clone());
-        picture
+        let found = listed.as_ref().and_then(|l| l["members"].as_array()?.iter().find(|m| m["member"] == member).cloned()).unwrap_or(Value::Null);
+        let name = found["here"]["name"].as_str().or(found["profile"]["displayName"].as_str()).or(found["name"].as_str());
+        // A picture is an address on the community's server, a capability served to
+        // whoever has it: Discord fetches it as it is, where it is https.
+        let picture = found["here"]["picture"].as_str().or(found["profile"]["picture"].as_str()).filter(|p| p.starts_with("https://"));
+        let said = json!({ "name": name, "picture": picture });
+        lock(&self.members).insert(key, said.clone());
+        said
+    }
+
+    // Discord servers.
+
+    /// A server's roles: as the gateway said them, else asked.
+    async fn guild_roles(&self, guild: &str) -> Vec<Value> {
+        if let Some(roles) = lock(&self.roles).get(guild) {
+            return roles.clone();
+        }
+        let roles = match &self.discord {
+            Some(discord) => discord.guild_roles(guild).await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        lock(&self.roles).insert(guild.to_string(), roles.clone());
+        roles
+    }
+
+    /// The most a message's files may come to on a server.
+    async fn file_limit(&self, guild: &str) -> u64 {
+        if let Some(limit) = lock(&self.file_limits).get(guild) {
+            return *limit;
+        }
+        let tier = match &self.discord {
+            Some(discord) => discord.guild(guild).await.ok().and_then(|g| g["premium_tier"].as_i64()).unwrap_or(0),
+            None => 0,
+        };
+        let limit = if tier >= 2 { FILES_BOOSTED } else { FILES_UNBOOSTED };
+        lock(&self.file_limits).insert(guild.to_string(), limit);
+        limit
+    }
+
+    fn took_guild(&self, guild: &Value) {
+        let Some(id) = guild["id"].as_str() else { return };
+        if let Some(roles) = guild["roles"].as_array() {
+            lock(&self.roles).insert(id.to_string(), roles.clone());
+        }
+        if let Some(tier) = guild["premium_tier"].as_i64() {
+            lock(&self.file_limits).insert(id.to_string(), if tier >= 2 { FILES_BOOSTED } else { FILES_UNBOOSTED });
+        }
+    }
+
+    /// A Discord channel (a forum's tags), read once.
+    async fn discord_channel(&self, channel: &str) -> Value {
+        if let Some(known) = lock(&self.discord_channels).get(channel) {
+            return known.clone();
+        }
+        let found = match &self.discord {
+            Some(discord) => discord.channel(channel).await.unwrap_or(Value::Null),
+            None => Value::Null,
+        };
+        if !found.is_null() {
+            lock(&self.discord_channels).insert(channel.to_string(), found.clone());
+        }
+        found
+    }
+
+    /// A role here, on Discord: as an import matched it, else by name.
+    fn role_there(&self, community: &str, roles_there: &[Value], role: &str) -> Option<String> {
+        let here = self.community_part(community, "roles").into_iter().find(|r| r["id"] == role)?;
+        if let Some(discord) = here["discord"].as_str().filter(|id| roles_there.iter().any(|r| r["id"] == *id)) {
+            return Some(discord.to_string());
+        }
+        let name = here["name"].as_str()?;
+        roles_there.iter().find(|r| r["name"].as_str().is_some_and(|n| same_name(n, name))).and_then(|r| r["id"].as_str().map(str::to_string))
+    }
+
+    /// A role on Discord, here: `(id, name)`, as an import matched it, else by name.
+    fn role_here(&self, community: &str, role_there: &Value) -> Option<(String, String)> {
+        let here = self.community_part(community, "roles");
+        let found = here.iter().find(|r| r["discord"] == role_there["id"]).or_else(|| {
+            let name = role_there["name"].as_str()?;
+            here.iter().find(|r| r["name"].as_str().is_some_and(|n| same_name(n, name)))
+        })?;
+        Some((found["id"].as_str()?.to_string(), found["name"].as_str().unwrap_or_default().to_string()))
     }
 
     // From Wyvrn.
+
+    /// A post's files to attach on Discord, up to `most` bytes in all; and how many
+    /// of its files weren't.
+    async fn files_for_discord(&self, post: &Value, most: u64) -> (Vec<Outgoing>, usize) {
+        let items = post["media"].as_array().cloned().unwrap_or_default();
+        let attachments = post["attachments"].as_array().cloned().unwrap_or_default();
+        let (mut sent, mut left, mut total) = (Vec::new(), 0, 0u64);
+        for item in &items {
+            let Some(attachment) = attachments.iter().find(|a| a["id"] == item["attachment"]) else {
+                left += 1;
+                continue;
+            };
+            let room = most.saturating_sub(total);
+            let link = attachment["data"]["links"][0].as_str().unwrap_or_default();
+            let opened = match crate::files::fetch(&self.http, link, room + 16).await {
+                Ok(Some((sealed, _))) => crate::files::open(sealed, &item["ciphering"]),
+                _ => None,
+            };
+            match opened.filter(|plain| total + plain.len() as u64 <= most) {
+                Some(plain) => {
+                    total += plain.len() as u64;
+                    let name = attachment["filename"].as_str().unwrap_or("file").to_string();
+                    let media_type = attachment["media_type"].as_str().unwrap_or("application/octet-stream").to_string();
+                    sent.push(Outgoing { name, media_type, bytes: plain });
+                }
+                None => left += 1,
+            }
+        }
+        (sent, left)
+    }
+
+    /// A post's text as Discord writes it, and who it may call on there: roles it
+    /// calls on written as Discord's, `@everyone` and `@here` where it called on
+    /// everyone. The community let its author call on no more than they may.
+    async fn discord_mentions(&self, community: &str, guild: Option<&str>, post: &Value, text: &str) -> (String, Value) {
+        let mut text = text.to_string();
+        let mut parse: Vec<&str> = Vec::new();
+        let mut roles: Vec<String> = Vec::new();
+        let roles_there = match guild {
+            Some(guild) => self.guild_roles(guild).await,
+            None => Vec::new(),
+        };
+        for mention in post["mentions"].as_array().into_iter().flatten() {
+            let who = mention["who"].as_str().unwrap_or_default();
+            if who == "everyone" {
+                if !parse.contains(&"everyone") {
+                    parse.push("everyone");
+                }
+            } else if let Some(role) = who.strip_prefix("role:") {
+                let Some(there) = self.role_there(community, &roles_there, role) else { continue };
+                let name = mention["name"].as_str().unwrap_or_default();
+                let written = format!("@{name}");
+                if !name.is_empty() && text.contains(&written) {
+                    text = text.replacen(&written, &format!("<@&{there}>"), 1);
+                }
+                roles.push(there);
+            }
+        }
+        (text, json!({ "parse": parse, "roles": roles }))
+    }
+
+    /// The embed a reply is shown with on Discord: whose post, a line of it, and a
+    /// link to its copy there.
+    async fn reply_embed(&self, community: &str, guild: Option<&str>, reply: &Value) -> Option<Value> {
+        let id = reply["id"].as_str()?;
+        let name = match reply["author"].as_str() {
+            Some(member) if !member.starts_with("did:wyvrn:tmp:") => self.member(community, member).await["name"].as_str().map(str::to_string),
+            _ => None,
+        };
+        let snippet: String = reply["snippet"].as_str().unwrap_or_default().chars().take(100).collect();
+        let link = match (self.store.copy_of_post(community, id).ok().flatten(), guild) {
+            (Some(copy), Some(guild)) => Some(format!("https://discord.com/channels/{guild}/{}/{}", copy.discord_channel, copy.discord_message)),
+            _ => None,
+        };
+        let mut said = match &name {
+            Some(name) => format!("↪ Replying to **{name}**"),
+            None => "↪ Replying".to_string(),
+        };
+        if !snippet.is_empty() {
+            said.push_str(&format!(": {snippet}"));
+        }
+        if let Some(link) = link {
+            said.push_str(&format!("\n[Jump to the message]({link})"));
+        }
+        Some(json!({ "description": said, "color": 0x5865F2 }))
+    }
 
     /// A post a community sent: copied to Discord where its channel is paired.
     pub async fn wyvrn_post(&self, community: &str, post: &Value) -> anyhow::Result<()> {
@@ -261,24 +559,81 @@ impl Bridge {
             return Ok(());
         }
         let discord = self.discord()?;
+        let guild = self.store.linked(community)?.map(|(guild, _)| guild);
+        let forum = self.is_forum(community, channel);
         let thread = match post["thread"].as_str() {
             Some(root) => self.discord_thread_for(community, root).await?,
             None => None,
         };
-        let content = render_wyvrn(post);
-        if content.is_empty() {
+        // In a forum, a post is a thread's first or in one: one in a thread Discord
+        // hasn't is nowhere there.
+        if forum && post["thread"].is_string() && thread.is_none() {
             return Ok(());
         }
-        let name = post["author"]["name"].as_str().filter(|n| !n.trim().is_empty()).unwrap_or("A Wyvrn member");
-        let picture = match post["author"]["member"].as_str() {
-            Some(member) => self.picture_of(community, member).await,
-            None => None,
+        let most = match &guild {
+            Some(guild) => self.file_limit(guild).await,
+            None => FILES_UNBOOSTED,
         };
-        let made = discord.execute_webhook(&pair.webhook_id, &pair.webhook_token, thread.as_deref(), &content, name, picture.as_deref()).await?;
+        let (files, unsent) = self.files_for_discord(post, most).await;
+        let (text, allowed) = self.discord_mentions(community, guild.as_deref(), post, post["content"].as_str().unwrap_or_default()).await;
+        let content = render_wyvrn(&text, &footer(unsent));
+        let poll = discord_poll(&post["poll"], now());
+        if content.is_empty() && files.is_empty() && poll.is_none() {
+            return Ok(());
+        }
+        let author = match post["author"]["member"].as_str() {
+            Some(member) => self.member(community, member).await,
+            None => Value::Null,
+        };
+        let name = post["author"]["name"].as_str().or(author["name"].as_str()).filter(|n| !n.trim().is_empty()).unwrap_or("A Wyvrn member");
+        let mut body = json!({ "content": content, "username": name.chars().take(80).collect::<String>(), "allowed_mentions": allowed });
+        if let Some(picture) = author["picture"].as_str() {
+            body["avatar_url"] = json!(picture);
+        }
+        if let Some(embed) = match post.get("reply_to").filter(|r| r.is_object()) {
+            Some(reply) => self.reply_embed(community, guild.as_deref(), reply).await,
+            None => None,
+        } {
+            body["embeds"] = json!([embed]);
+        }
+        if let Some(poll) = poll {
+            body["poll"] = poll;
+        }
+        let new_forum_post = forum && thread.is_none();
+        if new_forum_post {
+            let title = post["title"].as_str().filter(|t| !t.trim().is_empty()).map(str::to_string).unwrap_or_else(|| text.lines().next().unwrap_or("A post").chars().take(100).collect());
+            body["thread_name"] = json!(title.chars().take(100).collect::<String>());
+            let tags = self.discord_tags(community, channel, &pair.discord_channel, &post["tags"]).await;
+            if !tags.is_empty() {
+                body["applied_tags"] = json!(tags);
+            }
+        }
+        let made = discord.execute_webhook(&pair.webhook_id, &pair.webhook_token, thread.as_deref(), &body, &files).await?;
         let Some(message) = made["id"].as_str() else { anyhow::bail!("Discord made no message") };
-        let copy = Copy { community: community.into(), post: id.into(), discord_channel: thread.unwrap_or(pair.discord_channel), discord_message: message.into(), from_discord: false, content: Some(content) };
+        let where_said = match (&thread, new_forum_post) {
+            (Some(thread), _) => thread.clone(),
+            (None, true) => made["channel_id"].as_str().unwrap_or(&pair.discord_channel).to_string(),
+            (None, false) => pair.discord_channel.clone(),
+        };
+        if new_forum_post {
+            self.store.pair_thread(community, id, &where_said)?;
+        }
+        let copy = Copy { community: community.into(), post: id.into(), discord_channel: where_said, discord_message: message.into(), from_discord: false, content: Some(content) };
         self.store.copied(&copy, now())?;
         Ok(())
+    }
+
+    /// A forum post's tags here, as the Discord forum's (by name).
+    async fn discord_tags(&self, community: &str, channel: &str, discord_channel: &str, tags: &Value) -> Vec<String> {
+        let ours = self.channel_here(community, channel)["tags"].as_array().cloned().unwrap_or_default();
+        let theirs = self.discord_channel(discord_channel).await["available_tags"].as_array().cloned().unwrap_or_default();
+        tags.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|tag| ours.iter().find(|t| t["id"] == *tag)?["name"].as_str())
+            .filter_map(|name| theirs.iter().find(|t| t["name"].as_str().is_some_and(|n| same_name(n, name)))?["id"].as_str().map(str::to_string))
+            .take(5)
+            .collect()
     }
 
     /// The Discord thread a Wyvrn thread is, grown from its first post's copy if it
@@ -291,7 +646,7 @@ impl Bridge {
         let name = copy.content.as_deref().unwrap_or("Thread").lines().next().unwrap_or("Thread").to_string();
         let thread = self.discord()?.start_thread(&copy.discord_channel, &copy.discord_message, &name).await?;
         self.store.pair_thread(community, root, &thread)?;
-        self.threads.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(thread.clone(), (copy.discord_channel.clone(), name));
+        lock(&self.threads).insert(thread.clone(), Thread { parent: copy.discord_channel.clone(), name, tags: Vec::new() });
         Ok(Some(thread))
     }
 
@@ -314,10 +669,14 @@ impl Bridge {
                     discord.delete_webhook_message(&pair.webhook_id, &pair.webhook_token, thread.as_deref(), &copy.discord_message).await?;
                     return Ok(());
                 }
-                let content = render_wyvrn(post);
-                if Some(&content) != copy.content.as_ref() && !content.is_empty() {
-                    discord.edit_webhook_message(&pair.webhook_id, &pair.webhook_token, thread.as_deref(), &copy.discord_message, &content).await?;
-                    self.store.set_copy_content(community, id, &content)?;
+                if let Some(text) = post["content"].as_str() {
+                    let guild = self.store.linked(community)?.map(|(guild, _)| guild);
+                    let (text, _) = self.discord_mentions(community, guild.as_deref(), post, text).await;
+                    let content = render_wyvrn(&text, &footer_of(copy.content.as_deref().unwrap_or_default()));
+                    if Some(&content) != copy.content.as_ref() && !content.is_empty() {
+                        discord.edit_webhook_message(&pair.webhook_id, &pair.webhook_token, thread.as_deref(), &copy.discord_message, &content).await?;
+                        self.store.set_copy_content(community, id, &content)?;
+                    }
                 }
             }
         }
@@ -360,9 +719,20 @@ impl Bridge {
                 }
                 tracing::info!(servers = data["guilds"].as_array().map_or(0, Vec::len), "on Discord");
             }
-            "GUILD_CREATE" => {
+            "GUILD_CREATE" | "GUILD_UPDATE" => {
+                self.took_guild(data);
                 for thread in data["threads"].as_array().into_iter().flatten() {
                     self.took_thread(thread);
+                }
+            }
+            "GUILD_ROLE_CREATE" | "GUILD_ROLE_UPDATE" | "GUILD_ROLE_DELETE" => {
+                if let Some(guild) = data["guild_id"].as_str() {
+                    lock(&self.roles).remove(guild);
+                }
+            }
+            "CHANNEL_UPDATE" => {
+                if let Some(id) = data["id"].as_str() {
+                    lock(&self.discord_channels).insert(id.to_string(), data.clone());
                 }
             }
             "THREAD_CREATE" | "THREAD_UPDATE" => self.took_thread(data),
@@ -380,19 +750,20 @@ impl Bridge {
     fn took_thread(&self, thread: &Value) {
         if let (Some(id), Some(parent)) = (thread["id"].as_str(), thread["parent_id"].as_str()) {
             let name = thread["name"].as_str().unwrap_or("Thread").to_string();
-            self.threads.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id.to_string(), (parent.to_string(), name));
+            let tags = thread["applied_tags"].as_array().into_iter().flatten().filter_map(|t| t.as_str().map(str::to_string)).collect();
+            lock(&self.threads).insert(id.to_string(), Thread { parent: parent.to_string(), name, tags });
         }
     }
 
-    /// Where a Discord channel is here: `(community, Wyvrn channel, thread root)`.
-    /// A Discord thread not yet one here is grown here from the post its first
-    /// message is.
-    async fn wyvrn_place(&self, channel: &str) -> anyhow::Result<Option<(crate::store::Pair, Option<String>)>> {
+    /// Where a message in a Discord channel goes here. A Discord thread not yet one
+    /// here is grown here from the post its first message is; in a forum, its first
+    /// message is a new post.
+    async fn wyvrn_place(&self, channel: &str, message: &str) -> anyhow::Result<Option<Place>> {
         if let Some(pair) = self.store.pair_on_discord(channel)? {
-            return Ok(Some((pair, None)));
+            return Ok(Some(Place { pair, root: None, forum_post: None }));
         }
-        let known = self.threads.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(channel).cloned();
-        let (parent, name) = match known {
+        let known = lock(&self.threads).get(channel).cloned();
+        let thread = match known {
             Some(known) => known,
             None => {
                 let found = self.discord()?.channel(channel).await?;
@@ -400,23 +771,122 @@ impl Bridge {
                     return Ok(None);
                 }
                 self.took_thread(&found);
-                (found["parent_id"].as_str().unwrap_or_default().to_string(), found["name"].as_str().unwrap_or("Thread").to_string())
+                lock(&self.threads).get(channel).cloned().unwrap_or_default()
             }
         };
-        let Some(pair) = self.store.pair_on_discord(&parent)? else { return Ok(None) };
+        let Some(pair) = self.store.pair_on_discord(&thread.parent)? else { return Ok(None) };
         if let Some((_, root)) = self.store.wyvrn_thread(channel)? {
-            return Ok(Some((pair, Some(root))));
+            return Ok(Some(Place { pair, root: Some(root), forum_post: None }));
+        }
+        if self.is_forum(&pair.community, &pair.channel) {
+            // A forum post's first message has the thread's id.
+            if message != channel {
+                return Ok(None);
+            }
+            let ours = self.channel_here(&pair.community, &pair.channel)["tags"].as_array().cloned().unwrap_or_default();
+            let theirs = self.discord_channel(&thread.parent).await["available_tags"].as_array().cloned().unwrap_or_default();
+            let tags = thread
+                .tags
+                .iter()
+                .filter_map(|tag| theirs.iter().find(|t| t["id"] == tag.as_str())?["name"].as_str())
+                .filter_map(|name| ours.iter().find(|t| t["name"].as_str().is_some_and(|n| same_name(n, name)))?["id"].as_str().map(str::to_string))
+                .take(5)
+                .collect();
+            let title: String = thread.name.chars().take(100).collect();
+            return Ok(Some(Place { pair, root: None, forum_post: Some((title, tags)) }));
         }
         // A thread grown from a message: the thread's id is the message's.
         let Some(root) = self.store.copy_of_message(channel)?.filter(|c| c.community == pair.community).map(|c| c.post) else { return Ok(None) };
-        let name: String = name.chars().take(80).collect();
-        let grown = self.ask(&pair.community, &format!("{C}create-thread"), json!({ "to": { "id": root }, "name": name })).await;
-        if let Err(error) = &grown {
+        let name: String = thread.name.chars().take(80).collect();
+        if let Err(error) = self.ask(&pair.community, &format!("{C}create-thread"), json!({ "to": { "id": root }, "name": name })).await {
             // (Grown already, here, is as good.)
             tracing::debug!(%error, "growing a thread");
         }
         self.store.pair_thread(&pair.community, &root, channel)?;
-        Ok(Some((pair, Some(root))))
+        Ok(Some(Place { pair, root: Some(root), forum_post: None }))
+    }
+
+    /// The picture of someone on Discord, as put at the community's files host
+    /// (once for each picture they have).
+    async fn discord_avatar(&self, community: &str, author: &Value) -> Option<Value> {
+        let (user, hash) = (author["id"].as_str()?, author["avatar"].as_str()?);
+        if let Ok(Some(kept)) = self.store.avatar_of(community, user, hash) {
+            return Some(kept);
+        }
+        self.max_file(community)?;
+        let url = format!("{}/avatars/{user}/{hash}.png?size=128", self.cdn);
+        let (plain, _) = crate::files::fetch(&self.http, &url, MAX_AVATAR).await.ok()??;
+        let kept = self.keep_file(community, "avatar.png", "image/png", &plain, None).await.map_err(|error| tracing::debug!(%error, "keeping a picture")).ok()?;
+        let avatar = json!({
+            "links": kept.attachment["data"]["links"],
+            "hash": kept.attachment["data"]["hash"],
+            "media_type": "image/png",
+            "byte_count": kept.attachment["byte_count"],
+            "ciphering": kept.item["ciphering"],
+        });
+        let _ = self.store.set_avatar(community, user, hash, &avatar);
+        Some(avatar)
+    }
+
+    /// A Discord message's files, put at the community's files host: the post's
+    /// `attachments` and `media`, and links to those that couldn't be.
+    async fn files_from_discord(&self, community: &str, message: &Value) -> (Vec<Value>, Vec<Value>, Vec<String>) {
+        let (mut attachments, mut media, mut links) = (Vec::new(), Vec::new(), Vec::new());
+        let most = self.max_file(community);
+        for file in message["attachments"].as_array().into_iter().flatten() {
+            let Some(url) = file["url"].as_str() else { continue };
+            let fits = most.is_some_and(|most| file["size"].as_u64().unwrap_or(0) <= most) && media.len() < MAX_FILES;
+            let kept = if fits {
+                let name = file["filename"].as_str().unwrap_or("file");
+                let size = file["width"].as_u64().zip(file["height"].as_u64());
+                match crate::files::fetch(&self.http, url, most.unwrap_or(0)).await {
+                    Ok(Some((plain, served))) => {
+                        let media_type = file["content_type"].as_str().map(str::to_string).or(served).unwrap_or_else(|| "application/octet-stream".into());
+                        self.keep_file(community, name, &media_type, &plain, size).await.map_err(|error| tracing::warn!(%error, "keeping a file from Discord")).ok()
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            match kept {
+                Some(kept) => {
+                    attachments.push(kept.attachment);
+                    media.push(kept.item);
+                }
+                None => links.push(url.to_string()),
+            }
+        }
+        (attachments, media, links)
+    }
+
+    /// Who a Discord message called on, as the community takes it: everyone where
+    /// Discord pinged everyone, and each role it pinged that is matched here.
+    async fn wyvrn_mentions(&self, community: &str, message: &Value, roles_there: &[Value]) -> Vec<Value> {
+        let mut called = Vec::new();
+        let text = message["content"].as_str().unwrap_or_default();
+        if message["mention_everyone"] == true {
+            for (written, name) in [("@everyone", "everyone"), ("@here", "here")] {
+                if text.contains(written) {
+                    called.push(json!({ "who": "everyone", "name": name }));
+                    break;
+                }
+            }
+        }
+        let Some(guild) = message["guild_id"].as_str() else { return called };
+        let member_roles: Vec<&str> = message["member"]["roles"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let may_any = server_permissions(guild, &member_roles, roles_there) & (ADMINISTRATOR | MENTION_EVERYONE) != 0;
+        for role in message["mention_roles"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            let Some(there) = roles_there.iter().find(|r| r["id"] == role) else { continue };
+            // Pinged on Discord: a role anyone may mention, or someone who may ping any.
+            if !(there["mentionable"] == true || may_any) {
+                continue;
+            }
+            if let Some((here, name)) = self.role_here(community, there) {
+                called.push(json!({ "who": format!("role:{here}"), "name": name }));
+            }
+        }
+        called
     }
 
     async fn discord_message(&self, message: &Value) -> anyhow::Result<()> {
@@ -431,9 +901,26 @@ impl Bridge {
             return Ok(());
         }
         let (Some(id), Some(channel)) = (message["id"].as_str(), message["channel_id"].as_str()) else { return Ok(()) };
-        let Some((pair, root)) = self.wyvrn_place(channel).await? else { return Ok(()) };
-        let content = render_discord(message);
-        if content.is_empty() {
+        let Some(Place { pair, root, forum_post }) = self.wyvrn_place(channel, id).await? else { return Ok(()) };
+        let community = pair.community.clone();
+        let roles_there = match message["guild_id"].as_str() {
+            Some(guild) => self.guild_roles(guild).await,
+            None => Vec::new(),
+        };
+        let role_names: HashMap<String, String> = roles_there
+            .iter()
+            .filter_map(|role| {
+                let id = role["id"].as_str()?.to_string();
+                let name = self.role_here(&community, role).map(|(_, name)| name).or_else(|| role["name"].as_str().map(str::to_string))?;
+                Some((id, name))
+            })
+            .collect();
+        let mut content = render_discord(message, &role_names);
+        let (attachments, media, links) = self.files_from_discord(&community, message).await;
+        for link in &links {
+            push_line(&mut content, link);
+        }
+        if content.is_empty() && media.is_empty() {
             return Ok(());
         }
         let author = &message["author"];
@@ -442,19 +929,39 @@ impl Bridge {
         if author["bot"] == true {
             said["author"]["bot"] = json!(true);
         }
+        if let Some(avatar) = self.discord_avatar(&community, author).await {
+            said["author"]["avatar"] = avatar;
+        }
         let mut body = json!({ "channel": pair.channel, "content": content, "bridged": said });
+        if !media.is_empty() {
+            body["media"] = json!(media);
+            body["attachments"] = json!(attachments);
+        }
+        let mentions = self.wyvrn_mentions(&community, message, &roles_there).await;
+        if !mentions.is_empty() {
+            body["mentions"] = json!(mentions);
+        }
         if let Some(root) = &root {
             body["thread"] = json!(root);
         }
+        if let Some((title, tags)) = &forum_post {
+            body["title"] = json!(title);
+            if !tags.is_empty() {
+                body["tags"] = json!(tags);
+            }
+        }
         if let Some(answered) = message["message_reference"]["message_id"].as_str() {
-            if let Some(copy) = self.store.copy_of_message(answered)?.filter(|c| c.community == pair.community) {
+            if let Some(copy) = self.store.copy_of_message(answered)?.filter(|c| c.community == community) {
                 body["reply_to"] = json!({ "id": copy.post });
             }
         }
-        let posted = self.ask(&pair.community, &format!("{C}post"), body).await?;
+        let posted = self.ask(&community, &format!("{C}post"), body).await?;
         let post = posted["id"].as_str().unwrap_or_default();
         if !post.is_empty() {
-            let copy = Copy { community: pair.community.clone(), post: post.into(), discord_channel: channel.into(), discord_message: id.into(), from_discord: true, content: Some(content) };
+            if forum_post.is_some() {
+                self.store.pair_thread(&community, post, channel)?;
+            }
+            let copy = Copy { community: community.clone(), post: post.into(), discord_channel: channel.into(), discord_message: id.into(), from_discord: true, content: Some(content) };
             self.store.copied(&copy, now())?;
         }
         Ok(())
@@ -465,7 +972,17 @@ impl Bridge {
             return Ok(());
         }
         let Some(copy) = message["id"].as_str().map(|id| self.store.copy_of_message(id)).transpose()?.flatten().filter(|c| c.from_discord) else { return Ok(()) };
-        let content = render_discord(message);
+        let roles_there = match message["guild_id"].as_str() {
+            Some(guild) => self.guild_roles(guild).await,
+            None => Vec::new(),
+        };
+        let role_names: HashMap<String, String> = roles_there.iter().filter_map(|r| Some((r["id"].as_str()?.to_string(), self.role_here(&copy.community, r).map(|(_, n)| n).or_else(|| r["name"].as_str().map(str::to_string))?))).collect();
+        let mut content = render_discord(message, &role_names);
+        // (Its files stay as they were; links to those that weren't kept, too.)
+        let kept: Vec<&str> = copy.content.as_deref().unwrap_or_default().lines().filter(|l| l.starts_with("https://") && !content.contains(*l)).collect();
+        for line in kept {
+            push_line(&mut content, line);
+        }
         if content.is_empty() || Some(&content) == copy.content.as_ref() {
             return Ok(());
         }
@@ -537,19 +1054,54 @@ mod tests {
     #[test]
     fn discord_text_is_written_as_wyvrn_shows_it() {
         let message = json!({
-            "content": "hi <@123> and <@!124>, see <#9> <@&5> <:wave:77> <a:dance:78> <t:1700000000:R>",
+            "content": "hi <@123> and <@!124>, see <#9> <@&5> <@&6> <:wave:77> <a:dance:78> <t:1700000000:R>",
             "mentions": [{ "id": "123", "username": "ann", "global_name": "Ann" }, { "id": "124", "username": "bo", "member": { "nick": "Bobby" } }],
             "attachments": [{ "url": "https://cdn.discordapp.com/a.png" }],
             "sticker_items": [{ "name": "Hello" }]
         });
-        assert_eq!(render_discord(&message), "hi @Ann and @Bobby, see #channel @role :wave: :dance: <t:1700000000:R>\n[sticker: Hello]\nhttps://cdn.discordapp.com/a.png");
-        assert_eq!(render_discord(&json!({ "content": "a < b > c" })), "a < b > c");
+        let roles = HashMap::from([("5".to_string(), "Mods".to_string())]);
+        assert_eq!(render_discord(&message, &roles), "hi @Ann and @Bobby, see #channel @Mods @role :wave: :dance: <t:1700000000:R>\n[sticker: Hello]");
+        assert_eq!(render_discord(&json!({ "content": "a < b > c" }), &HashMap::new()), "a < b > c");
     }
 
     #[test]
     fn a_wyvrn_post_says_what_isnt_sent_and_fits() {
-        assert_eq!(render_wyvrn(&json!({ "content": "look", "media": [{}, {}] })), "look\n-# 📎 2 files on Wyvrn");
-        assert_eq!(render_wyvrn(&json!({ "content": "x".repeat(3000) })).chars().count(), MAX_CONTENT);
+        assert_eq!(render_wyvrn("look", &footer(2)), "look\n-# 📎 2 more files on Wyvrn");
+        assert_eq!(footer_of("look\n-# 📎 2 more files on Wyvrn"), "-# 📎 2 more files on Wyvrn");
+        let long = render_wyvrn(&"x".repeat(3000), &footer(1));
+        assert_eq!(long.chars().count(), MAX_CONTENT);
+        assert!(long.ends_with("-# 📎 1 more file on Wyvrn"));
+        assert_eq!(render_wyvrn(&"x".repeat(3000), "").chars().count(), MAX_CONTENT);
+    }
+
+    #[test]
+    fn a_poll_is_asked_on_discord_for_as_long() {
+        let poll = json!({ "question": "Lunch?", "answers": [{ "id": "a", "text": "Pizza", "emoji": "🍕" }, { "id": "b", "text": "Soup" }], "multiple": true, "ends_at": 1000 + 5400 });
+        assert_eq!(
+            discord_poll(&poll, 1000),
+            Some(json!({ "question": { "text": "Lunch?" }, "answers": [{ "poll_media": { "text": "Pizza", "emoji": { "name": "🍕" } } }, { "poll_media": { "text": "Soup" } }], "duration": 2, "allow_multiselect": true }))
+        );
+        assert_eq!(discord_poll(&json!({ "question": "One?", "answers": [{ "text": "Only" }] }), 0), None);
+        assert_eq!(discord_poll(&Value::Null, 0), None);
+    }
+
+    #[test]
+    fn channels_pair_with_their_like_and_match_by_name() {
+        assert!(fits(&json!({ "kind": "text" }), &json!({ "type": 0 })));
+        assert!(fits(&json!({}), &json!({ "type": 5 })));
+        assert!(fits(&json!({ "kind": "forum" }), &json!({ "type": 15 })));
+        assert!(!fits(&json!({ "kind": "forum" }), &json!({ "type": 0 })));
+        assert!(!fits(&json!({}), &json!({ "type": 15 })));
+        assert!(!fits(&json!({ "closed": true }), &json!({ "type": 0 })));
+        assert!(same_name("Off Topic", "off-topic"));
+        assert!(!same_name("general", "general-2"));
+    }
+
+    #[test]
+    fn who_may_ping_any_role_is_read_from_their_roles() {
+        let roles = [json!({ "id": "g", "permissions": "0" }), json!({ "id": "mod", "permissions": (1u64 << 17).to_string() })];
+        assert_ne!(server_permissions("g", &["mod"], &roles) & MENTION_EVERYONE, 0);
+        assert_eq!(server_permissions("g", &[], &roles) & MENTION_EVERYONE, 0);
     }
 
     #[test]

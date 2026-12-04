@@ -57,7 +57,7 @@ fn build(config: &Config) -> anyhow::Result<(Arc<Bridge>, Option<wyvrn_service::
     let (agent, did_document) = server::build_agent(config, identity)?;
     let discord = config.discord.token.as_deref().map(|token| Discord::new(&config.discord.api, token));
     let profile = config.profile.or("BRIDGE", "Discord bridge", "Bridges this community's channels with a Discord server's.");
-    let bridge = Bridge::new(agent, open_store(config)?, discord, profile.name.as_deref().unwrap_or("Discord bridge"), profile.description.as_deref().unwrap_or_default());
+    let bridge = Bridge::new(agent, open_store(config)?, discord, profile.name.as_deref().unwrap_or("Discord bridge"), profile.description.as_deref().unwrap_or_default()).with_cdn(&config.discord.cdn);
     Ok((Arc::new(bridge), did_document))
 }
 

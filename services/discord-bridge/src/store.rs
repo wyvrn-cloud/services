@@ -4,6 +4,7 @@
 //! from a reaction).
 
 use wyvrn_service::db::{Db, Location, Schema, MYSQL_DID, MYSQL_TABLE};
+use serde_json::Value;
 use wyvrn_service::params;
 
 const SQLITE: &str = "
@@ -17,6 +18,7 @@ CREATE TABLE IF NOT EXISTS threads (community TEXT NOT NULL, root TEXT NOT NULL,
 CREATE INDEX IF NOT EXISTS threads_discord ON threads (discord_thread);
 CREATE TABLE IF NOT EXISTS reactions (community TEXT NOT NULL, post TEXT NOT NULL, user_id TEXT NOT NULL, emoji TEXT NOT NULL, PRIMARY KEY (community, post, user_id, emoji));
 CREATE TABLE IF NOT EXISTS own_reactions (community TEXT NOT NULL, post TEXT NOT NULL, emoji TEXT NOT NULL, PRIMARY KEY (community, post, emoji));
+CREATE TABLE IF NOT EXISTS avatars (community TEXT NOT NULL, user_id TEXT NOT NULL, hash TEXT NOT NULL, avatar TEXT NOT NULL, PRIMARY KEY (community, user_id));
 ";
 
 fn schema() -> Schema {
@@ -30,7 +32,8 @@ CREATE TABLE IF NOT EXISTS pairs (community {MYSQL_DID} NOT NULL, channel VARCHA
 CREATE TABLE IF NOT EXISTS copies (community {MYSQL_DID} NOT NULL, post VARCHAR(64) NOT NULL, discord_channel VARCHAR(32) NOT NULL, discord_message VARCHAR(32) NOT NULL, from_discord TINYINT NOT NULL, content MEDIUMTEXT, at BIGINT NOT NULL, PRIMARY KEY (community(200), post), KEY copies_message (discord_message)) {MYSQL_TABLE};
 CREATE TABLE IF NOT EXISTS threads (community {MYSQL_DID} NOT NULL, root VARCHAR(64) NOT NULL, discord_thread VARCHAR(32) NOT NULL, PRIMARY KEY (community(200), root), KEY threads_discord (discord_thread)) {MYSQL_TABLE};
 CREATE TABLE IF NOT EXISTS reactions (community {MYSQL_DID} NOT NULL, post VARCHAR(64) NOT NULL, user_id VARCHAR(32) NOT NULL, emoji VARCHAR(64) NOT NULL, PRIMARY KEY (community(200), post, user_id, emoji)) {MYSQL_TABLE};
-CREATE TABLE IF NOT EXISTS own_reactions (community {MYSQL_DID} NOT NULL, post VARCHAR(64) NOT NULL, emoji VARCHAR(64) NOT NULL, PRIMARY KEY (community(200), post, emoji)) {MYSQL_TABLE};"
+CREATE TABLE IF NOT EXISTS own_reactions (community {MYSQL_DID} NOT NULL, post VARCHAR(64) NOT NULL, emoji VARCHAR(64) NOT NULL, PRIMARY KEY (community(200), post, emoji)) {MYSQL_TABLE};
+CREATE TABLE IF NOT EXISTS avatars (community {MYSQL_DID} NOT NULL, user_id VARCHAR(32) NOT NULL, hash VARCHAR(64) NOT NULL, avatar TEXT NOT NULL, PRIMARY KEY (community(200), user_id)) {MYSQL_TABLE};"
         )
     });
     Schema { sqlite: SQLITE, mysql }
@@ -254,6 +257,22 @@ impl Store {
         if on {
             db.execute("INSERT INTO own_reactions (community, post, emoji) VALUES (?1, ?2, ?3)", params![community, post, emoji])?;
         }
+        Ok(())
+    }
+}
+
+impl Store {
+    /// A Discord account's picture as put at a community's files host, while it is
+    /// still the picture whose hash is `hash` (Discord's).
+    pub fn avatar_of(&self, community: &str, user: &str, hash: &str) -> anyhow::Result<Option<Value>> {
+        let kept: Option<(String, String)> = self.db.lock().query_row("SELECT hash, avatar FROM avatars WHERE community = ?1 AND user_id = ?2", params![community, user], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(kept.filter(|(h, _)| h == hash).and_then(|(_, avatar)| serde_json::from_str(&avatar).ok()))
+    }
+
+    pub fn set_avatar(&self, community: &str, user: &str, hash: &str, avatar: &Value) -> anyhow::Result<()> {
+        let mut db = self.db.lock();
+        db.execute("DELETE FROM avatars WHERE community = ?1 AND user_id = ?2", params![community, user])?;
+        db.execute("INSERT INTO avatars (community, user_id, hash, avatar) VALUES (?1, ?2, ?3, ?4)", params![community, user, hash, avatar.to_string()])?;
         Ok(())
     }
 }

@@ -22,6 +22,10 @@ tokio = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
+# Files bridged both ways: sealed as Wyvrn apps seal theirs, and put at the
+# community's files host (files/1.0's hash).
+aes-gcm = "0.10"
+wyvrn-files = { path = "../files" }
 
 [dev-dependencies]
 didcomm-quickstart = { workspace = true }

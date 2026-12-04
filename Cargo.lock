@@ -5562,6 +5562,7 @@ dependencies = [
 name = "wyvrn-discord-bridge"
 version = "0.0.1"
 dependencies = [
+ "aes-gcm",
  "anyhow",
  "axum",
  "didcomm-agent",
@@ -5576,6 +5577,7 @@ dependencies = [
  "tracing",
  "uuid",
  "wyvrn-community",
+ "wyvrn-files",
  "wyvrn-service",
 ]
 

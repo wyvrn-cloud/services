@@ -4,21 +4,32 @@ Bridges a Wyvrn community's channels with a Discord server's. In a paired
 channel, whatever is said on either side is said on the other:
 
 - **Discord to Wyvrn.** Each message is posted in the community by the bridge,
-  which is a bot member there, under the name of whoever said it on Discord
-  (community/1.0's "Posts bridged from elsewhere"). The app shows these posts
-  with a DISCORD badge. Someone who has claimed their Discord account in the
-  community (a verified linked account) is shown as themselves. Edits follow,
-  and so do deletions, which are ordinary takebacks, so moderators can still see
-  what was said. Reactions follow too, each Discord user's as their own. Replies
-  are answers here, and threads are threads.
+  which is a bot member there, under the name and picture of whoever said it on
+  Discord (community/1.0's "Posts bridged from elsewhere"). The app shows these
+  posts with a DISCORD badge. Someone who has claimed their Discord account in the
+  community (a verified linked account) is shown as themselves. Files are copied
+  into the community, sealed as a member's app seals them; one too big for it
+  stays a link. Edits follow, and so do deletions, which are ordinary takebacks,
+  so moderators can still see what was said. Reactions follow too, each Discord
+  user's as their own. Replies are answers here, threads are threads, and a forum
+  post is a forum post, with its title and tags. `@everyone`, `@here` and role
+  pings cross where Discord pinged them: `@everyone`/`@here` when Discord says it
+  did, a role when it may be mentioned or the author may ping any.
 - **Wyvrn to Discord.** Each post is sent through a webhook the bridge makes in
   the Discord channel, as the member who wrote it, with their name and picture
-  (where the community serves pictures at an https address). Nobody is pinged.
-  Edits and deletions follow. Reactions show as the bot's own, one of each emoji
-  the Wyvrn side has. A thread here grows a thread from the Discord copy of its
-  first post. Discord can't show some things, so they aren't sent: replies (a
-  webhook can't reply), and polls and files, which are mentioned in a line under
-  the post instead.
+  (the community's address for it, where that is https). Its files are attached,
+  as many as Discord takes (10 MiB a message, 25 MiB on a server boosted to level
+  2); the rest are a line under the post. An answer carries an embed naming who it
+  answers, with a line of it and a link to it on Discord. Pings cross where the
+  community let the member make them. A poll is a Discord poll (votes on each side
+  are counted apart). Edits and deletions follow. Reactions show as the bot's own,
+  one of each emoji the Wyvrn side has. A thread here grows a thread from the
+  Discord copy of its first post; a forum post is a Discord forum post.
+
+A text channel pairs with a Discord text or announcement channel, and a forum
+with a Discord forum or media channel. Roles and channels are matched as a
+Discord import matched them (the community tells the bridge, and nobody else,
+which Discord id each came from), else by name.
 
 Neither side's copies are sent back. The bridge never stores what was said, only
 which post is which message.
@@ -43,20 +54,20 @@ which post is which message.
    - **Make a code**. Add the bot to the Discord server with the link shown,
      and in that server, someone with Manage Server types
      `/wyvrn link code:<code>`. The code lasts an hour and works once.
-   - **Pair** a community channel with one of the server's text channels. The
-     bot needs Manage Webhooks there.
+   - **Pair the matching** channels at once: each paired with the Discord channel
+     a Discord import brought it from, else the one of the same name in the same
+     category. Or **pair** one channel with one of the server's. The bot needs
+     Manage Webhooks there.
 
 ## Settings
 
 `config/default.toml`, and the environment over it: `BRIDGE_BIND`,
 `BRIDGE_PUBLIC_URL`, `BRIDGE_DID_METHOD` (`web` for a public one),
-`BRIDGE_DISCORD_API`, `BRIDGE_DATABASE_URL` (MySQL or MariaDB instead of SQLite),
+`BRIDGE_DISCORD_API`, `BRIDGE_DISCORD_CDN`, `BRIDGE_DATABASE_URL` (MySQL or MariaDB instead of SQLite),
 `BRIDGE_PROFILE_NAME`, `BRIDGE_PROFILE_DESCRIPTION`, and `DISCORD_BOT_TOKEN`.
 
 ## Not yet
 
-- Files cross as links (Discord to Wyvrn: the attachment's address, which Discord
-  lets expire) or as a line saying how many (Wyvrn to Discord). They aren't copied.
-- The pictures of people on Discord aren't shown in Wyvrn.
-- A forum channel can't be paired, only text and announcement channels.
+- Polls are asked on both sides, but their votes are counted apart.
 - When Discord deletes the copy of a Wyvrn post, the post stays.
+- Pinging a person (not a role) crosses as their name, not as a ping.

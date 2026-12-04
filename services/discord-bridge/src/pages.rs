@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use serde_json::{json, Value};
 use wyvrn_service::now;
 
-use crate::bridge::Bridge;
+use crate::bridge::{fits, same_name, Bridge};
 use crate::discord::{Discord, PAIRABLE};
 use crate::store::Pair;
 
@@ -117,14 +117,32 @@ impl Pages {
                 let Some(wyvrn) = ours.iter().find(|c| c["id"] == channel) else { anyhow::bail!("Choose one of this community's channels.") };
                 let theirs = discord.guild_channels(&guild).await?;
                 let Some(there) = theirs.iter().find(|c| c["id"] == discord_channel && c["type"].as_i64().is_some_and(|t| PAIRABLE.contains(&t))) else {
-                    anyhow::bail!("Choose one of the Discord server's text channels.")
+                    anyhow::bail!("Choose one of the Discord server's text or forum channels.")
                 };
+                if !fits(wyvrn, there) {
+                    anyhow::bail!("A text channel pairs with a text channel, and a forum with a forum.");
+                }
                 if bridge.store.pair_of(community, channel)?.is_some() || bridge.store.pair_on_discord(discord_channel)?.is_some() {
                     anyhow::bail!("One of those is paired already.");
                 }
-                let (webhook_id, webhook_token) = discord.create_webhook(discord_channel, "Wyvrn").await.map_err(|e| anyhow::anyhow!("The bot couldn't make a webhook there ({e}): give it Manage Webhooks in that channel."))?;
-                bridge.store.pair(&Pair { community: community.into(), channel: channel.into(), discord_channel: discord_channel.into(), webhook_id, webhook_token }, now())?;
+                Self::paired(bridge, discord, community, wyvrn, there).await?;
                 Ok(Some(format!("#{} is paired with #{} on Discord. What is said in either from now on is said in both.", wyvrn["name"].as_str().unwrap_or(channel), there["name"].as_str().unwrap_or(discord_channel))))
+            }
+            "pair_all" => {
+                let Some((guild, _)) = bridge.store.linked(community)? else { anyhow::bail!("Link a Discord server first.") };
+                let theirs = discord.guild_channels(&guild).await?;
+                let found = matching(&bridge.channels_of(community), &bridge.categories_of(community), &theirs, &bridge.store.pairs(community)?);
+                if found.is_empty() {
+                    return Ok(Some("No channels match that aren't paired already.".into()));
+                }
+                let mut said = Vec::new();
+                for (wyvrn, there) in &found {
+                    match Self::paired(bridge, discord, community, wyvrn, there).await {
+                        Ok(()) => said.push(format!("#{}", wyvrn["name"].as_str().unwrap_or_default())),
+                        Err(error) => anyhow::bail!("Paired {} before #{} failed: {error}", if said.is_empty() { "none".into() } else { said.join(", ") }, wyvrn["name"].as_str().unwrap_or_default()),
+                    }
+                }
+                Ok(Some(format!("Paired {}: {}.", said.len(), said.join(", "))))
             }
             "unpair" => {
                 let channel = input["channel"].as_str().unwrap_or_default();
@@ -138,6 +156,14 @@ impl Pages {
             }
             _ => anyhow::bail!("That can't be done here."),
         }
+    }
+
+    /// Pairs `wyvrn` with `there`, making the webhook the bridge posts there by.
+    async fn paired(bridge: &Bridge, discord: &Discord, community: &str, wyvrn: &Value, there: &Value) -> anyhow::Result<()> {
+        let (channel, discord_channel) = (wyvrn["id"].as_str().unwrap_or_default(), there["id"].as_str().unwrap_or_default());
+        let (webhook_id, webhook_token) = discord.create_webhook(discord_channel, "Wyvrn").await.map_err(|e| anyhow::anyhow!("The bot couldn't make a webhook in #{} ({e}): give it Manage Webhooks there.", there["name"].as_str().unwrap_or(discord_channel)))?;
+        bridge.store.pair(&Pair { community: community.into(), channel: channel.into(), discord_channel: discord_channel.into(), webhook_id, webhook_token }, now())?;
+        Ok(())
     }
 
     /// The page as it stands: its items, and the events it takes.
@@ -185,7 +211,7 @@ impl Pages {
         }
         let free_here: Vec<Value> = ours
             .iter()
-            .filter(|c| c["kind"].as_str().is_none_or(|k| k == "text") && c["voice"].is_null() && c["closed"] != true)
+            .filter(|c| matches!(c["kind"].as_str().unwrap_or("text"), "text" | "forum" | "gallery") && c["voice"].is_null() && c["closed"] != true)
             .filter(|c| !pairs.iter().any(|p| c["id"] == p.channel.as_str()))
             .map(|c| json!({ "value": c["id"], "label": format!("#{}", c["name"].as_str().unwrap_or_default()) }))
             .collect();
@@ -202,9 +228,50 @@ impl Pages {
                 button("Pair", "pair", json!({}))
             ] }));
         }
+        let categories = bridge.categories_of(community);
+        let matched = matching(&ours, &categories, &theirs, &pairs).len();
+        if matched > 0 {
+            items.push(json!({ "type": "text", "text": format!("{matched} of this community's channels match one of the Discord server's: by where a Discord import brought them from, else by name and category.") }));
+            items.push(button(&format!("Pair the {matched} matching"), "pair_all", json!({})));
+        }
         items.push(json!({ "type": "row", "children": [button("Unlink the Discord server", "unlink", json!({})), button("Done", "done", json!({}))] }));
-        (Value::Array(items), vec!["pair", "unpair", "unlink", "refresh", "done"])
+        (Value::Array(items), vec!["pair", "pair_all", "unpair", "unlink", "refresh", "done"])
     }
+}
+
+/// The channels here and on Discord that match, neither paired yet: by where a
+/// Discord import brought the channel here from (`discord`), else by name in the
+/// same category (by its `discord`, else its name); each of the same kind.
+pub fn matching(ours: &[Value], categories: &[Value], theirs: &[Value], pairs: &[Pair]) -> Vec<(Value, Value)> {
+    let paired_here = |c: &Value| pairs.iter().any(|p| c["id"] == p.channel.as_str());
+    let paired_there = |c: &Value| pairs.iter().any(|p| c["id"] == p.discord_channel.as_str());
+    let category_there = |c: &Value| c["parent_id"].as_str().and_then(|parent| theirs.iter().find(|t| t["id"] == parent));
+    let same_category = |here: &Value, there: &Value| {
+        let ours = here["category"].as_str().and_then(|id| categories.iter().find(|c| c["id"] == id));
+        match (ours, category_there(there)) {
+            (None, None) => true,
+            (Some(ours), Some(theirs)) => ours["discord"] == theirs["id"] || ours["name"].as_str().zip(theirs["name"].as_str()).is_some_and(|(a, b)| same_name(a, b)),
+            _ => false,
+        }
+    };
+    let mut found: Vec<(Value, Value)> = Vec::new();
+    let taken = |found: &Vec<(Value, Value)>, here: &Value, there: &Value| found.iter().any(|(h, t)| h["id"] == here["id"] || t["id"] == there["id"]);
+    let free_here: Vec<&Value> = ours.iter().filter(|c| !paired_here(c)).collect();
+    let free_there: Vec<&Value> = theirs.iter().filter(|c| c["type"].as_i64().is_some_and(|t| PAIRABLE.contains(&t)) && !paired_there(c)).collect();
+    for here in &free_here {
+        if let Some(there) = here["discord"].as_str().and_then(|id| free_there.iter().find(|t| t["id"] == id)) {
+            if fits(here, there) && !taken(&found, here, there) {
+                found.push(((*here).clone(), (*there).clone()));
+            }
+        }
+    }
+    for here in &free_here {
+        let Some(name) = here["name"].as_str() else { continue };
+        if let Some(there) = free_there.iter().find(|t| t["name"].as_str().is_some_and(|n| same_name(n, name)) && fits(here, t) && same_category(here, t) && !taken(&found, here, t)) {
+            found.push(((*here).clone(), (*there).clone()));
+        }
+    }
+    found
 }
 
 #[cfg(test)]
@@ -218,5 +285,30 @@ mod tests {
         assert_eq!(&code[4..5], "-");
         assert!(code.chars().all(|c| c == '-' || "ABCDEFGHJKLMNPQRSTUVWXYZ23456789".contains(c)));
         assert_ne!(new_code(), new_code());
+    }
+
+    #[test]
+    fn channels_match_by_the_import_else_by_name_and_category() {
+        let ours = [
+            json!({ "id": "w-general", "name": "general" }),
+            json!({ "id": "w-renamed", "name": "chat-here", "discord": "d-chat" }),
+            json!({ "id": "w-art", "name": "Art", "category": "cat" }),
+            json!({ "id": "w-ideas", "name": "ideas", "kind": "forum" }),
+            json!({ "id": "w-paired", "name": "news" }),
+            json!({ "id": "w-wrongcat", "name": "memes" }),
+        ];
+        let categories = [json!({ "id": "cat", "name": "Creative" })];
+        let theirs = [
+            json!({ "id": "d-general", "name": "general", "type": 0 }),
+            json!({ "id": "d-chat", "name": "chat", "type": 0 }),
+            json!({ "id": "d-cat", "name": "creative", "type": 4 }),
+            json!({ "id": "d-art", "name": "art", "type": 0, "parent_id": "d-cat" }),
+            json!({ "id": "d-ideas", "name": "ideas", "type": 0 }),
+            json!({ "id": "d-news", "name": "news", "type": 5 }),
+            json!({ "id": "d-memes", "name": "memes", "type": 0, "parent_id": "d-cat" }),
+        ];
+        let pairs = [Pair { community: "c".into(), channel: "w-paired".into(), discord_channel: "d-news".into(), webhook_id: "w".into(), webhook_token: "t".into() }];
+        let found: Vec<(String, String)> = matching(&ours, &categories, &theirs, &pairs).into_iter().map(|(h, t)| (h["id"].as_str().unwrap().into(), t["id"].as_str().unwrap().into())).collect();
+        assert_eq!(found, vec![("w-renamed".into(), "d-chat".into()), ("w-general".into(), "d-general".into()), ("w-art".into(), "d-art".into())]);
     }
 }

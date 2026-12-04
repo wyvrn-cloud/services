@@ -5,6 +5,7 @@
 pub mod bridge;
 pub mod config;
 pub mod discord;
+pub mod files;
 pub mod gateway;
 pub mod pages;
 pub mod server;

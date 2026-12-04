@@ -19,6 +19,8 @@ path = "data/bridge.sqlite"
 [discord]
 # Discord's REST API. The bot's token is DISCORD_BOT_TOKEN, never written here.
 api = "https://discord.com/api/v10"
+# Where Discord serves people's pictures.
+cdn = "https://cdn.discordapp.com"
 
 [profile]
 name = "Discord bridge"

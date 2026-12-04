@@ -11,16 +11,29 @@ use serde_json::{json, Value};
 
 /// The permissions the bot asks for when it is added to a server: View Channels,
 /// Send Messages, Send Messages in Threads, Create Public Threads, Read Message
-/// History, Add Reactions and Manage Webhooks.
-pub const PERMISSIONS: u64 = (1 << 10) | (1 << 11) | (1 << 38) | (1 << 35) | (1 << 16) | (1 << 6) | (1 << 29);
+/// History, Add Reactions, Manage Webhooks, Attach Files, Embed Links (a reply
+/// is shown as one) and Mention Everyone (for a Wyvrn post that may).
+pub const PERMISSIONS: u64 = (1 << 10) | (1 << 11) | (1 << 38) | (1 << 35) | (1 << 16) | (1 << 6) | (1 << 29) | (1 << 15) | (1 << 14) | (1 << 17);
+/// Administrator, and Mention Everyone: who may ping `@everyone`, `@here` and a
+/// role that isn't mentionable.
+pub const ADMINISTRATOR: u64 = 1 << 3;
+pub const MENTION_EVERYONE: u64 = 1 << 17;
 /// Manage Server: who may link a Discord server to a community (`/wyvrn link`).
 pub const MANAGE_GUILD: u64 = 1 << 5;
 /// What the gateway sends the bot: servers and their channels, messages and
 /// reactions in them, and what messages say (a privileged intent, turned on for
 /// the bot in Discord's developer portal).
 pub const INTENTS: u64 = (1 << 0) | (1 << 9) | (1 << 10) | (1 << 15);
-/// Channels a pair may be made with: text and announcement channels.
-pub const PAIRABLE: &[i64] = &[0, 5];
+/// Channels a pair may be made with: text and announcement channels, which pair
+/// with a Wyvrn text channel, and forum and media channels, which pair with a
+/// Wyvrn forum.
+pub const PAIRABLE: &[i64] = &[0, 5, 15, 16];
+pub const FORUMS: &[i64] = &[15, 16];
+/// The most a message's files come to that the bridge sends: what Discord takes of
+/// a server with no boosts (10 MiB), and of one boosted to level 2 or more (a
+/// request is at most 25 MiB).
+pub const FILES_UNBOOSTED: u64 = 10 * 1024 * 1024;
+pub const FILES_BOOSTED: u64 = 25 * 1024 * 1024 - 64 * 1024;
 /// A thread, public, private or an announcement channel's.
 pub const THREADS: &[i64] = &[10, 11, 12];
 /// The most a message says, on Discord.
@@ -31,6 +44,14 @@ pub struct Discord {
     http: reqwest::Client,
     api: String,
     token: String,
+}
+
+/// A file sent with a message.
+#[derive(Debug, Clone)]
+pub struct Outgoing {
+    pub name: String,
+    pub media_type: String,
+    pub bytes: Vec<u8>,
 }
 
 /// What a failed call came to.
@@ -139,15 +160,44 @@ impl Discord {
         thread.map(|t| format!("{first}thread_id={t}")).unwrap_or_default()
     }
 
-    /// Posts through a webhook as `username` (with `avatar_url`), in `thread` if
-    /// one; nobody is called on. The message made.
-    pub async fn execute_webhook(&self, id: &str, token: &str, thread: Option<&str>, content: &str, username: &str, avatar_url: Option<&str>) -> Result<Value, Failed> {
-        let mut body = json!({ "content": content, "username": username, "allowed_mentions": { "parse": [] } });
-        if let Some(avatar) = avatar_url {
-            body["avatar_url"] = json!(avatar);
-        }
+    /// Posts through a webhook: `body` as Discord's Execute Webhook takes it
+    /// (`content`, `username`, `avatar_url`, `embeds`, `allowed_mentions`, `poll`,
+    /// a forum's `thread_name` and `applied_tags`), in `thread` if one, with
+    /// `files` as its attachments. The message made.
+    pub async fn execute_webhook(&self, id: &str, token: &str, thread: Option<&str>, body: &Value, files: &[Outgoing]) -> Result<Value, Failed> {
         let path = format!("/webhooks/{id}/{token}?wait=true{}", Self::thread_query(thread, '&'));
-        Ok(self.call(Method::POST, &path, Some(&body), false).await?.unwrap_or(Value::Null))
+        if files.is_empty() {
+            return Ok(self.call(Method::POST, &path, Some(body), false).await?.unwrap_or(Value::Null));
+        }
+        let mut body = body.clone();
+        body["attachments"] = json!(files.iter().enumerate().map(|(n, f)| json!({ "id": n, "filename": f.name })).collect::<Vec<_>>());
+        let url = format!("{}{path}", self.api);
+        for _ in 0..4 {
+            let mut form = reqwest::multipart::Form::new().text("payload_json", body.to_string());
+            for (n, file) in files.iter().enumerate() {
+                let part = reqwest::multipart::Part::bytes(file.bytes.clone()).file_name(file.name.clone()).mime_str(&file.media_type).unwrap_or_else(|_| reqwest::multipart::Part::bytes(file.bytes.clone()).file_name(file.name.clone()));
+                form = form.part(format!("files[{n}]"), part);
+            }
+            let response = self.http.post(&url).multipart(form).send().await.map_err(|e| Failed { status: None, said: e.without_url().to_string() })?;
+            let status = response.status();
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                let said: Value = response.json().await.unwrap_or_default();
+                tokio::time::sleep(Duration::from_secs_f64(said["retry_after"].as_f64().unwrap_or(1.0).clamp(0.05, 30.0))).await;
+                continue;
+            }
+            let text = response.text().await.unwrap_or_default();
+            if !status.is_success() {
+                let said = serde_json::from_str::<Value>(&text).ok().and_then(|v| v["message"].as_str().map(str::to_string)).unwrap_or_else(|| text.chars().take(200).collect());
+                return Err(Failed { status: Some(status), said });
+            }
+            return Ok(serde_json::from_str(&text).unwrap_or(Value::Null));
+        }
+        Err(Failed { status: Some(StatusCode::TOO_MANY_REQUESTS), said: "still limited after waiting".into() })
+    }
+
+    /// A server's roles.
+    pub async fn guild_roles(&self, guild: &str) -> Result<Vec<Value>, Failed> {
+        Ok(self.bot(Method::GET, &format!("/guilds/{guild}/roles"), None).await?.as_array().cloned().unwrap_or_default())
     }
 
     pub async fn edit_webhook_message(&self, id: &str, token: &str, thread: Option<&str>, message: &str, content: &str) -> Result<(), Failed> {
@@ -212,7 +262,7 @@ mod tests {
 
     #[test]
     fn the_invite_asks_for_what_the_bridge_does_and_no_more() {
-        assert_eq!(PERMISSIONS, 1024 + 2048 + 274877906944 + 34359738368 + 65536 + 64 + 536870912);
-        assert!(Discord::invite_url("123").contains("permissions=309774584896"));
+        assert_eq!(PERMISSIONS, 1024 + 2048 + 274877906944 + 34359738368 + 65536 + 64 + 536870912 + 32768 + 16384 + 131072);
+        assert!(Discord::invite_url("123").contains("permissions=309774765120"));
     }
 }
