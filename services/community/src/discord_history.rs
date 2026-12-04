@@ -1155,6 +1155,7 @@ pub fn seal(plain: &[u8]) -> (Vec<u8>, Value) {
 /// as a member's app sends one) and its media item: a picture's with its width and
 /// height, where they can be read of it (and without them where they can't).
 fn keep_file(files: &Files, owner: &str, path: &Path, name: &str, now: i64) -> anyhow::Result<(Value, Value)> {
+    let name = &short_name(name);
     let plain = std::fs::read(path).with_context(|| format!("{}", path.display()))?;
     // (By what it is, where it can be told: an embed's picture is kept without its
     // name's ending.)
@@ -1165,6 +1166,27 @@ fn keep_file(files: &Files, owner: &str, path: &Path, name: &str, now: i64) -> a
     let mut item = json!({ "attachment": id, "ciphering": ciphering });
     crate::picture_sizes::put(&mut item, media_type, &plain);
     Ok((attachment, item))
+}
+
+/// The longest file name kept, in characters: a file's name is held in 255
+/// (`f_files.name`), and Discord's can be longer (a picture pasted from Google:
+/// 512 random characters and `.png`).
+const NAME_CHARS: usize = 120;
+
+/// `name`, cut to [`NAME_CHARS`] where it is longer: its start, and its ending
+/// (`.png`) where it has a short one.
+fn short_name(name: &str) -> String {
+    if name.chars().count() <= NAME_CHARS {
+        return name.to_string();
+    }
+    let ending = name.rsplit_once('.').map(|(_, e)| e).filter(|e| !e.is_empty() && e.len() <= 10 && e.chars().all(|c| c.is_ascii_alphanumeric()));
+    match ending {
+        Some(ending) => {
+            let start: String = name.chars().take(NAME_CHARS - ending.len() - 1).collect();
+            format!("{}.{ending}", start.trim_end_matches('.'))
+        }
+        None => name.chars().take(NAME_CHARS).collect(),
+    }
 }
 
 /// A picture's media type, read from its first bytes.
@@ -1959,6 +1981,18 @@ mod tests {
         let (sealed, ciphering) = seal(b"a picture");
         assert_ne!(sealed, b"a picture");
         assert_eq!(crate::files::open_sealed(&sealed, &ciphering).as_deref(), Some(&b"a picture"[..]));
+    }
+
+    #[test]
+    fn a_long_file_name_is_cut_keeping_its_ending() {
+        assert_eq!(short_name("art.png"), "art.png");
+        let long = format!("{}..png", "A".repeat(508));
+        let short = short_name(&long);
+        assert_eq!(short.chars().count(), NAME_CHARS);
+        assert!(short.starts_with("AAAA") && short.ends_with("A.png"), "{short}");
+        assert_eq!(short_name(&"写".repeat(300)).chars().count(), NAME_CHARS);
+        let odd = format!("{}.not an ending", "b".repeat(200));
+        assert_eq!(short_name(&odd), "b".repeat(NAME_CHARS));
     }
 
     #[test]
