@@ -996,6 +996,12 @@ async fn a_public_channel_has_a_feed_its_posts_are_searched_and_the_widget_shows
     assert_eq!(status, 200);
     assert!(found.contains("rises") && !found.contains("is secret"), "{found}");
 
+    // No did:webvh log in its own place, said so to a browser app's DID reader
+    // (with CORS: refused for want of it, the reader stopped there).
+    let response = server.http.get(format!("{}.well-known/did.jsonl", server.url)).header("origin", "https://chat.example").send().await.unwrap();
+    assert_eq!(response.status(), 404);
+    assert_eq!(response.headers()["access-control-allow-origin"], "*");
+
     // The widget: its facts open to every site, and a page any site may frame.
     let response = server.http.get(format!("{}widget.json", server.url)).send().await.unwrap();
     assert_eq!(response.headers()["access-control-allow-origin"], "*");

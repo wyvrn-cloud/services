@@ -412,6 +412,12 @@ pub fn routes<S: Clone + Send + Sync + 'static>(did: String, published: Option<P
         .route("/.well-known/did.json", get(serve_document.clone()))
         .route("/did.json", get(serve_document))
         .route("/.well-known/did-configuration.json", get(serve_configuration))
+        // A did:web's reader first looks for a did:webvh in its own place. The
+        // service keeps none there (an address it holds is at its DID host): said
+        // here, so that the answer carries the service's own headers (a browser
+        // app's reader is told "nothing there" rather than refused for want of
+        // CORS, and goes on to the address the document names).
+        .route("/.well-known/did.jsonl", get(|| async { (StatusCode::NOT_FOUND, "this service keeps no did:webvh log here").into_response() }))
 }
 
 fn not_a_did_web() -> Response {
