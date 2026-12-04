@@ -283,6 +283,26 @@ services:
       - relay-data:/app/data
     restart: unless-stopped
 
+  # Bridges communities' channels with Discord servers' (services/discord-bridge):
+  # a bot member of each community, and a Discord bot. Its token is the
+  # environment's DISCORD_BOT_TOKEN; without one it bridges nothing.
+  discord-bridge:
+    build:
+      context: ..
+      dockerfile: wyvrn-services/services/discord-bridge/Dockerfile
+    ports:
+      - "${BRIDGE_PORT:-8090}:8080"
+    environment:
+      BRIDGE_PUBLIC_URL: "${BRIDGE_PUBLIC_URL:-http://localhost:8090/}"
+      BRIDGE_DID_METHOD: "${BRIDGE_DID_METHOD:-peer}"
+      # BRIDGE_PUBLIC_URL: "https://bridge.example/"
+      # BRIDGE_DID_METHOD: "web"
+      DISCORD_BOT_TOKEN: "${DISCORD_BOT_TOKEN:-}"
+      BRIDGE_DATABASE_URL: "${BRIDGE_DATABASE_URL:-}"
+    volumes:
+      - discord-bridge-data:/app/data
+    restart: unless-stopped
+
 volumes:
   files-data:
   community-data:
@@ -292,3 +312,4 @@ volumes:
   announce-data:
   relay-data:
   claude-data:
+  discord-bridge-data:

@@ -16,7 +16,7 @@
 # (scripts/check-dockerfiles.sh keeps them the same). It compiles every service
 # at once: their dependencies as one image layer, made again only when a
 # Cargo.toml or Cargo.lock changes, and then their code. Each service's image
-# takes its own binary from it. (Built one service at a time, each of the nine
+# takes its own binary from it. (Built one service at a time, each of the ten
 # compiled the shared crates and most dependencies again.)
 #
 # As many jobs as the builder has cores; --build-arg CARGO_JOBS=2 for a small one.
@@ -56,7 +56,7 @@ RUN --mount=type=secret,id=github_token,required=false \
     --mount=type=secret,id=ca_bundle,required=false \
     --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    cargo-secrets cargo chef cook --release --locked ${CARGO_JOBS:+-j $CARGO_JOBS} -p wyvrn-announce -p wyvrn-cards -p wyvrn-claude -p wyvrn-community -p wyvrn-community-host -p wyvrn-did-host -p wyvrn-files -p wyvrn-relay -p wyvrn-stickers --recipe-path recipe.json
+    cargo-secrets cargo chef cook --release --locked ${CARGO_JOBS:+-j $CARGO_JOBS} -p wyvrn-announce -p wyvrn-cards -p wyvrn-claude -p wyvrn-community -p wyvrn-community-host -p wyvrn-did-host -p wyvrn-discord-bridge -p wyvrn-files -p wyvrn-relay -p wyvrn-stickers --recipe-path recipe.json
 
 # Every service's code, on top of everything it depends on.
 FROM deps AS builder
@@ -70,7 +70,7 @@ RUN --mount=type=secret,id=github_token,required=false \
     --mount=type=secret,id=ca_bundle,required=false \
     --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
-    cargo-secrets cargo build --release --locked ${CARGO_JOBS:+-j $CARGO_JOBS} -p wyvrn-announce -p wyvrn-cards -p wyvrn-claude -p wyvrn-community -p wyvrn-community-host -p wyvrn-did-host -p wyvrn-files -p wyvrn-relay -p wyvrn-stickers
+    cargo-secrets cargo build --release --locked ${CARGO_JOBS:+-j $CARGO_JOBS} -p wyvrn-announce -p wyvrn-cards -p wyvrn-claude -p wyvrn-community -p wyvrn-community-host -p wyvrn-did-host -p wyvrn-discord-bridge -p wyvrn-files -p wyvrn-relay -p wyvrn-stickers
 # ---------------------------- end of the shared build ----------------------------
 
 FROM debian:bookworm-slim
