@@ -347,6 +347,7 @@ impl Bridge {
             if let Err(error) = self.agent.send(&community, &self.profile_message()).await {
                 tracing::info!(%community, error = format!("{error:#}"), "couldn't tell a community the profile");
             }
+            self.knows(&community).await;
         }
     }
 
@@ -395,6 +396,21 @@ impl Bridge {
 
     fn community_part(&self, community: &str, key: &str) -> Vec<Value> {
         lock(&self.communities).get(community).and_then(|c| c[key].as_array().cloned()).unwrap_or_default()
+    }
+
+    /// What `community` is (its channels, categories, roles, files), asked of it
+    /// if the bridge doesn't know: it is kept in memory only, and told when the
+    /// community changes, so after a restart the bridge knew no channel until the
+    /// community next changed (found 2026-12-05: its page named pairs by channel
+    /// id, and offered nothing to pair).
+    pub async fn knows(&self, community: &str) {
+        if lock(&self.communities).contains_key(community) {
+            return;
+        }
+        match self.ask(community, &format!("{C}join"), json!({})).await {
+            Ok(told) => self.took_community(community, &told),
+            Err(error) => tracing::info!(%community, error = format!("{error:#}"), "couldn't ask a community what it is"),
+        }
     }
 
     pub fn channels_of(&self, community: &str) -> Vec<Value> {

@@ -219,6 +219,7 @@ impl Pages {
 
     /// The page as it stands: its items, and the events it takes.
     async fn drawn(&self, bridge: &Bridge, community: &str, note: Option<(bool, String)>) -> (Value, Vec<&'static str>) {
+        bridge.knows(community).await;
         let mut items = vec![json!({ "type": "title", "text": "Discord" })];
         // Pairing in the background: how far it has got, or how it ended (said once).
         let note = note.or_else(|| {
