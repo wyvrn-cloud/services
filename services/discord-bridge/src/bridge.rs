@@ -74,8 +74,9 @@ pub struct Bridge {
     /// Each community as it last said it is: its `channels`, `categories`, `roles`
     /// and `files`.
     communities: Mutex<HashMap<String, Value>>,
-    /// Members, by community and member id: their name and picture, as asked.
-    members: Mutex<HashMap<(String, String), Value>>,
+    /// Members, by community and member id: their name and picture, as asked,
+    /// and when (seconds), so a changed one is asked again ([`MEMBER_FRESH`]).
+    members: Mutex<HashMap<(String, String), (i64, Value)>>,
     /// Discord threads.
     threads: Mutex<HashMap<String, Thread>>,
     /// Discord servers' roles, and the most a message's files may come to there.
@@ -434,11 +435,17 @@ impl Bridge {
         lock(&self.communities).get(community).and_then(|c| c["files"]["max_file_bytes"].as_u64())
     }
 
-    /// A member's name and picture (asked once).
+    /// A member's name and picture, asked again once [`MEMBER_FRESH`] has gone by:
+    /// a picture's address names the picture, and the community stops serving it
+    /// once the member changes it (2026-12-05: kept from the bridge's start, the
+    /// old one was sent to Discord for 21 hours, which showed no picture).
     async fn member(&self, community: &str, member: &str) -> Value {
         let key = (community.to_string(), member.to_string());
-        if let Some(known) = lock(&self.members).get(&key) {
-            return known.clone();
+        let at = now();
+        if let Some((asked, known)) = lock(&self.members).get(&key) {
+            if still_fresh(*asked, at) {
+                return known.clone();
+            }
         }
         let listed = self.ask(community, &format!("{C}members-request"), json!({ "ids": [member], "brief": true })).await.ok();
         let found = listed.as_ref().and_then(|l| l["members"].as_array()?.iter().find(|m| m["member"] == member).cloned()).unwrap_or(Value::Null);
@@ -447,7 +454,7 @@ impl Bridge {
         // whoever has it: Discord fetches it as it is, where it is https.
         let picture = found["here"]["picture"].as_str().or(found["profile"]["picture"].as_str()).filter(|p| p.starts_with("https://"));
         let said = json!({ "name": name, "picture": picture });
-        lock(&self.members).insert(key, said.clone());
+        lock(&self.members).insert(key, (at, said.clone()));
         said
     }
 
@@ -1112,9 +1119,28 @@ impl Bridge {
     }
 }
 
+/// How long a member's name and picture are kept before they're asked again, in
+/// seconds: a change shows on Discord within this, at a request per author per
+/// this at most.
+const MEMBER_FRESH: i64 = 5 * 60;
+
+/// Whether a member asked at `asked` may still be taken as they were at `at`.
+fn still_fresh(asked: i64, at: i64) -> bool {
+    (asked..asked + MEMBER_FRESH).contains(&at)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_member_is_asked_again_after_a_while() {
+        assert!(still_fresh(1_000, 1_000));
+        assert!(still_fresh(1_000, 1_000 + MEMBER_FRESH - 1));
+        assert!(!still_fresh(1_000, 1_000 + MEMBER_FRESH));
+        // A clock set back doesn't keep one for good.
+        assert!(!still_fresh(1_000, 999));
+    }
 
     #[test]
     fn discord_text_is_written_as_wyvrn_shows_it() {
