@@ -602,15 +602,22 @@ fn kind_here(channel: &crate::store::Channel) -> &'static str {
 }
 
 /// Discord's ids for the channels the history brought in went to: from each
-/// channel's earliest post not in a thread, the Discord channel it was in.
+/// channel's earliest post brought in, not in a thread, the Discord channel it was
+/// in. Asked a channel at a time, along its posts by time, which stops at the
+/// first such post: imported history is a channel's oldest, so that is near the
+/// start, where one query over every imported post read them all (25 s for 1.26M).
 pub(crate) fn channels_by_history(store: &Store) -> anyhow::Result<HashMap<String, String>> {
-    let firsts: Vec<(String, String)> = store.db.lock().query(
-        "SELECT p.channel, MIN(p.id) FROM posts p LEFT JOIN post_state s ON s.post = p.id WHERE p.id LIKE 'discord-%' AND s.thread IS NULL GROUP BY p.channel",
-        params![],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
+    let channels: Vec<String> = store.db.lock().query("SELECT id FROM channels", params![], |row| row.get(0))?;
     let mut found = HashMap::new();
-    for (channel, post) in firsts {
+    for channel in channels {
+        let first: Option<String> = store.db.lock().query_row(
+            "SELECT p.id FROM posts p LEFT JOIN post_state s ON s.post = p.id \
+             WHERE p.channel = ?1 AND p.id LIKE 'discord-%' AND s.thread IS NULL \
+             ORDER BY p.channel, p.posted_at, p.seq LIMIT 1",
+            params![channel],
+            |row| row.get(0),
+        )?;
+        let Some(post) = first else { continue };
         let extra: Option<String> = store.db.lock().query_row("SELECT extra FROM post_extra WHERE post = ?1", params![post], |row| row.get(0))?;
         if let Some(from) = extra.and_then(|text| serde_json::from_str::<Value>(&text).ok()).and_then(|extra| extra["imported"]["channel"].as_str().map(str::to_string)) {
             found.entry(from).or_insert(channel);

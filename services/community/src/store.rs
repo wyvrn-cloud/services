@@ -531,7 +531,11 @@ const POST_COLUMNS: &str = "serial, channel, seq, id, content, posted_at, author
     (SELECT at FROM announce_published WHERE announce_published.post = posts.id)";
 /// A channel not in the trash (`channel_trash`), said of `channels`.
 const NOT_TRASHED: &str = "NOT EXISTS (SELECT 1 FROM channel_trash WHERE channel_trash.channel = channels.id)";
-const CHANNEL_COLUMNS: &str = "id, name, topic, closed, created_at, created_by, (SELECT COALESCE(MAX(seq), 0) FROM posts WHERE posts.channel = channels.id), \
+// A channel's latest seq is read as the last of its `(channel, seq)` index: a
+// correlated MAX(seq) walks all of the channel's posts on MariaDB and MySQL (1.26M
+// rows for every channel list on a community with Discord history imported), and
+// MySQL sorts them unless the ORDER BY names both of the index's columns.
+const CHANNEL_COLUMNS: &str = "id, name, topic, closed, created_at, created_by, COALESCE((SELECT seq FROM posts WHERE posts.channel = channels.id ORDER BY posts.channel DESC, posts.seq DESC LIMIT 1), 0), \
     (SELECT settings FROM channel_voice WHERE channel_voice.channel = channels.id), \
     (SELECT seconds FROM channel_slow WHERE channel_slow.channel = channels.id), \
     (SELECT position FROM channel_order WHERE channel_order.channel = channels.id), \
