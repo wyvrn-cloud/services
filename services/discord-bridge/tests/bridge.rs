@@ -396,8 +396,22 @@ async fn files_pictures_replies_pings_polls_and_forums_cross_and_matching_channe
     let instance = world.linked().await;
     let page = admin.page("advance", json!({ "instance_id": instance, "event": "refresh", "input": {} })).await;
     assert!(texts(&page).contains("Pair the 2 matching"), "{page}");
-    let paired = admin.page("advance", json!({ "instance_id": instance, "event": "pair_all", "input": {} })).await;
+    // Paired in the background (a server's worth takes minutes): the answer says
+    // so at once, and the page says how it ended once it has.
+    let pairing = admin.page("advance", json!({ "instance_id": instance, "event": "pair_all", "input": {} })).await;
+    assert!(texts(&pairing).contains("Pairing 2 channels"), "{pairing}");
+    let mut paired = Value::Null;
+    for _ in 0..50 {
+        paired = admin.page("advance", json!({ "instance_id": instance, "event": "refresh", "input": {} })).await;
+        if texts(&paired).contains("Paired 2") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     assert!(texts(&paired).contains("Paired 2: #lobby, #ideas"), "{paired}");
+    // Said once: drawn again, the page offers nothing more to pair.
+    let again = admin.page("advance", json!({ "instance_id": instance, "event": "refresh", "input": {} })).await;
+    assert!(!texts(&again).contains("Paired 2") && !texts(&again).contains("Pair the"), "{again}");
     assert_eq!(bridge.store.pair_on_discord("900").unwrap().unwrap().channel, lobby);
     assert_eq!(bridge.store.pair_on_discord("910").unwrap().unwrap().channel, forum_id);
 

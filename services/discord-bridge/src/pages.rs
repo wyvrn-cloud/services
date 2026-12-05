@@ -9,7 +9,7 @@
 //! permissions), taken only from a community the bridge is in (server.rs).
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 use wyvrn_service::now;
@@ -34,6 +34,31 @@ struct Open {
 #[derive(Default)]
 pub struct Pages {
     open: Mutex<HashMap<String, Open>>,
+    /// Pairing going on in the background, by community: how far it has got (or
+    /// how it ended), said on the page until it is next drawn after it ended.
+    pairing: Arc<Mutex<HashMap<String, Pairing>>>,
+}
+
+/// Channels being paired at once ("Pair the matching"), one webhook after
+/// another: Discord limits how fast a bot makes them, so pairing a server's
+/// worth takes minutes, longer than anyone waits for an answer.
+#[derive(Debug, Clone)]
+struct Pairing {
+    total: usize,
+    paired: Vec<String>,
+    /// Ended: how (`Ok`, or the channel it stopped at and why).
+    ended: Option<Result<(), String>>,
+}
+
+impl Pairing {
+    fn said(&self) -> (bool, String) {
+        let names = || self.paired.join(", ");
+        match &self.ended {
+            None => (true, format!("Pairing {} channels: {} done so far. Refresh to see how far it has got.", self.total, self.paired.len())),
+            Some(Ok(())) => (true, format!("Paired {}: {}.", self.paired.len(), names())),
+            Some(Err(why)) => (false, format!("Paired {} before {why}", if self.paired.is_empty() { "none".to_string() } else { names() })),
+        }
+    }
 }
 
 /// A refusal, as workflow/1.0's `problem-report`.
@@ -55,7 +80,7 @@ fn new_code() -> String {
 
 impl Pages {
     /// A workflow message from `community` for the page: its answer.
-    pub async fn handle(&self, bridge: &Bridge, community: &str, kind: &str, body: &Value) -> (String, Value) {
+    pub async fn handle(&self, bridge: &Arc<Bridge>, community: &str, kind: &str, body: &Value) -> (String, Value) {
         let permissions: Vec<&str> = body["opener"]["permissions"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         if !permissions.iter().any(|p| MAY.contains(p)) {
             return problem("not_authorized", "The Discord bridge's page takes Manage community.");
@@ -95,7 +120,7 @@ impl Pages {
     }
 
     /// What an event does: what to say of it.
-    async fn act(&self, bridge: &Bridge, community: &str, event: &str, input: &Value) -> anyhow::Result<Option<String>> {
+    async fn act(&self, bridge: &Arc<Bridge>, community: &str, event: &str, input: &Value) -> anyhow::Result<Option<String>> {
         let discord = bridge.discord.as_ref().ok_or_else(|| anyhow::anyhow!("This bridge has no Discord bot set up."))?;
         match event {
             "link" => {
@@ -135,14 +160,40 @@ impl Pages {
                 if found.is_empty() {
                     return Ok(Some("No channels match that aren't paired already.".into()));
                 }
-                let mut said = Vec::new();
-                for (wyvrn, there) in &found {
-                    match Self::paired(bridge, discord, community, wyvrn, there).await {
-                        Ok(()) => said.push(format!("#{}", wyvrn["name"].as_str().unwrap_or_default())),
-                        Err(error) => anyhow::bail!("Paired {} before #{} failed: {error}", if said.is_empty() { "none".into() } else { said.join(", ") }, wyvrn["name"].as_str().unwrap_or_default()),
+                {
+                    let mut pairing = self.pairing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if pairing.get(community).is_some_and(|p| p.ended.is_none()) {
+                        anyhow::bail!("Channels are being paired already. Refresh to see how far it has got.");
                     }
+                    pairing.insert(community.to_string(), Pairing { total: found.len(), paired: Vec::new(), ended: None });
                 }
-                Ok(Some(format!("Paired {}: {}.", said.len(), said.join(", "))))
+                // In the background, for as long as it takes: the page says how far
+                // it has got each time it is drawn. (Done within the answer, it was
+                // cut off when the community stopped waiting: 52 of storm's ~160.)
+                let count = found.len();
+                let (bridge, discord, community, progress) = (bridge.clone(), discord.clone(), community.to_string(), self.pairing.clone());
+                tokio::spawn(async move {
+                    tracing::info!(%community, channels = found.len(), "pairing channels");
+                    let mark = |change: &dyn Fn(&mut Pairing)| {
+                        if let Some(p) = progress.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(&community) {
+                            change(p);
+                        }
+                    };
+                    for (wyvrn, there) in &found {
+                        let name = format!("#{}", wyvrn["name"].as_str().unwrap_or_default());
+                        match Self::paired(&bridge, &discord, &community, wyvrn, there).await {
+                            Ok(()) => mark(&|p| p.paired.push(name.clone())),
+                            Err(error) => {
+                                tracing::warn!(%community, channel = %name, %error, "pairing stopped");
+                                mark(&|p| p.ended = Some(Err(format!("{name} failed: {error}"))));
+                                return;
+                            }
+                        }
+                    }
+                    tracing::info!(%community, channels = found.len(), "paired");
+                    mark(&|p| p.ended = Some(Ok(())));
+                });
+                Ok(Some(format!("Pairing {count} channels. It takes a while (Discord limits how fast webhooks are made): refresh to see how far it has got.")))
             }
             "unpair" => {
                 let channel = input["channel"].as_str().unwrap_or_default();
@@ -169,6 +220,15 @@ impl Pages {
     /// The page as it stands: its items, and the events it takes.
     async fn drawn(&self, bridge: &Bridge, community: &str, note: Option<(bool, String)>) -> (Value, Vec<&'static str>) {
         let mut items = vec![json!({ "type": "title", "text": "Discord" })];
+        // Pairing in the background: how far it has got, or how it ended (said once).
+        let note = note.or_else(|| {
+            let mut pairing = self.pairing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let said = pairing.get(community).map(Pairing::said);
+            if pairing.get(community).is_some_and(|p| p.ended.is_some()) {
+                pairing.remove(community);
+            }
+            said
+        });
         if let Some((ok, said)) = note {
             items.push(json!({ "type": if ok { "pass" } else { "fail" }, "text": said }));
         }
