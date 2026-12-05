@@ -23,5 +23,7 @@ api = "https://discord.com/api/v10"
 cdn = "https://cdn.discordapp.com"
 
 [profile]
-name = "Discord bridge"
-description = "Bridges this community's channels with a Discord server's."
+# What it is in a community (BRIDGE_PROFILE_NAME / _DESCRIPTION / _PICTURE over
+# these). With no picture named, it is Discord's logo (assets/discord-bridge.png).
+name = "Discord Bridge"
+description = "An unofficial bridge between this community and a Discord server: posts, replies, reactions and files pass both ways between paired channels. Not made by or affiliated with Discord."
