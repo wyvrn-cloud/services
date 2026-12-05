@@ -13,7 +13,7 @@ Each service believes `X-Forwarded-For` only from its trusted proxies, and with 
 | Service | Reads |
 |---|---|
 | `wyvrn-community` | `COMMUNITY_TRUSTED_PROXIES` (else `COMMUNITY_WEB_TRUSTED_PROXIES`) |
-| `wyvrn-community-host` (and the communities it keeps) | `COMMUNITY_HOST_WEB_TRUSTED_PROXIES` |
+| `wyvrn-community-host` (and the Storms it keeps) | `COMMUNITY_HOST_WEB_TRUSTED_PROXIES` |
 | `wyvrn-relay` | `RELAY_TRUSTED_PROXIES` |
 | `wyvrn-verify` | `VERIFY_TRUSTED_PROXIES` |
 | mediator, socketdock | `TRUSTED_PROXIES` |
@@ -22,11 +22,11 @@ Each service believes `X-Forwarded-For` only from its trusted proxies, and with 
 
 ## A live connection over its limit is slowed, not closed (new 2026-12-03, new image, nothing to add)
 
-A community's WebSocket past its address's 300 messages a minute no longer has the connection closed with 1013: the server reads no more of it until the minute turns, then carries on, so nothing sent on it is lost. A server moving a community in (community-move/1.0) now asks for the pieces on the old server's WebSocket (`wss://`, listed in its DID document) where it has one: one connection, so Caddy's `rate_limit` on `/c/*` and community-host's 600 posts a minute per address see one request, not one per piece. It falls back to HTTPS where the socket can't be used.
+A Storm's WebSocket past its address's 300 messages a minute no longer has the connection closed with 1013: the server reads no more of it until the minute turns, then carries on, so nothing sent on it is lost. A server moving a Storm in (community-move/1.0) now asks for the pieces on the old server's WebSocket (`wss://`, listed in its DID document) where it has one: one connection, so Caddy's `rate_limit` on `/c/*` and community-host's 600 posts a minute per address see one request, not one per piece. It falls back to HTTPS where the socket can't be used.
 
-## A moved community can go back (new 2026-12-03, new images on both sides)
+## A moved Storm can go back (new 2026-12-03, new images on both sides)
 
-A community that moved to another server goes back to the server it came from with `wyvrn-community move-back` on the server it went to (community-move/1.0's `return`), and only that way: the old server (a host, or a community run on its own) opens it again only at that server's word, never from its own CLI or admin page. On the server it went to, with the server running (the old server reads its `did:web` document from it), then restarted so it goes read-only:
+A Storm that moved to another server goes back to the server it came from with `wyvrn-community move-back` on the server it went to (community-move/1.0's `return`), and only that way: the old server (a host, or a Storm run on its own) opens it again only at that server's word, never from its own CLI or admin page. On the server it went to, with the server running (the old server reads its `did:web` document from it), then restarted so it goes read-only:
 
 ```
 docker compose exec community wyvrn-community move-back                       # where it moved after this release
@@ -34,11 +34,11 @@ docker compose exec community wyvrn-community move-back did:web:c.wyvrn.app:c:<n
 docker compose restart community
 ```
 
-It asks the old server first and changes nothing unless it agrees; then goes read-only (pointing back), writes its public address's next entry if it held the address (the old server publishes it), and carries the community's keys back as they are now. The old server is open again within seconds, telling its members (a standalone old server whose keys changed stays read-only until restarted). **Anything written on the server it went to since the move stays there**: it is an undo, not a move in reverse. Both servers need this release. Run it again if it stops part way.
+It asks the old server first and changes nothing unless it agrees; then goes read-only (pointing back), writes its public address's next entry if it held the address (the old server publishes it), and carries the Storm's keys back as they are now. The old server is open again within seconds, telling its members (a standalone old server whose keys changed stays read-only until restarted). **Anything written on the server it went to since the move stays there**: it is an undo, not a move in reverse. Both servers need this release. Run it again if it stops part way.
 
-## Restarting a community: its voice relay too, until each pair shares a network of its own
+## Restarting a Storm: its voice relay too, until each pair shares a network of its own
 
-`community-voice` and `community-host-voice` run in the network of `community` and `community-host` (`network_mode: service:...`). Recreating either community container (a new image) leaves its relay in the old container's network, where nothing reaches it: voice channels say "Can't reach the voice server" (seen 2026-11-07). Recreate the relay with it:
+`community-voice` and `community-host-voice` run in the network of `community` and `community-host` (`network_mode: service:...`). Recreating either Storm container (a new image) leaves its relay in the old container's network, where nothing reaches it: voice channels say "Can't reach the voice server" (seen 2026-11-07). Recreate the relay with it:
 
 ```sh
 docker-compose -f compose.yml up -d --no-deps community community-host
@@ -67,11 +67,11 @@ docker-compose -f compose.yml up -d --no-deps --force-recreate community-voice c
 docker-compose -f compose.yml up -d --force-recreate community-net community community-voice community-host-net community-host community-host-voice
 ```
 
-After that a new community image is `up -d --no-deps community community-host` alone; the relays carry on. A service restart is then ridden out by the apps (community-voice/1.0's rejoin after a live connection comes back): each joins again as the participant it was, the relay holding its session meanwhile.
+After that a new Storm image is `up -d --no-deps community community-host` alone; the relays carry on. A service restart is then ridden out by the apps (community-voice/1.0's rejoin after a live connection comes back): each joins again as the participant it was, the relay holding its session meanwhile.
 
-## 1. The community web view (in `wyvrn-community`, no new image)
+## 1. The Storm web view (in `wyvrn-community`, no new image)
 
-Each community server now answers a browser at its own address with its web view: its page, its public channels, and signing in. The web view of a community that existed before this release stays off until an admin turns it on in the app (Admin, On the web).
+Each Storm server now answers a browser at its own address with its web view: its page, its public channels, and signing in. The web view of a Storm that existed before this release stays off until an admin turns it on in the app (Admin, On the web).
 
 **.env**
 
@@ -95,11 +95,11 @@ COMMUNITY_WEB_TRUSTED_PROXIES=172.16.0.0/12
 
 | Path | Who asks |
 |---|---|
-| `POST /`, and WebSocket upgrades on `/` | Apps (DIDComm). Already let through if the community works today. |
-| `/.well-known/openid-configuration`, `/.well-known/oauth-authorization-server` | Other websites' servers, signing in with the community |
+| `POST /`, and WebSocket upgrades on `/` | Apps (DIDComm). Already let through if the Storm works today. |
+| `/.well-known/openid-configuration`, `/.well-known/oauth-authorization-server` | Other websites' servers, signing in with the Storm |
 | `/oauth/token`, `/oauth/userinfo`, `/oauth/jwks`, `/oauth/revoke`, `/oauth/register` | The same |
 | `/voice/auth` | The voice relay (moq-relay) |
-| `/u/*`, `/f/*`, `/s/*` | Apps: files members attach, and the community's sticker packs |
+| `/u/*`, `/f/*`, `/s/*` | Apps: files members attach, and the Storm's sticker packs |
 | `/robots.txt`, `/sitemap.xml` | Search engines, if the pages are to be found. Check that Anubis's bot policy lets the crawlers you want through. |
 
 `/oauth/authorize` and `/sign-in/*` are opened in the person's own browser and can stay behind the challenge.
@@ -121,11 +121,11 @@ With an Anubis new enough for CEL expressions (1.18 and later), in its bot polic
 
 With an older one, which matches paths only (`path_regex`), the paths can still be let through, except `/` itself: let the domain's `POST` requests reach the service without Anubis in Caddy instead (a `@didcomm method POST` matcher before the Anubis `reverse_proxy`).
 
-## 2. The community host (`wyvrn-community-host`)
+## 2. The Storm host (`wyvrn-community-host`)
 
-Many communities in one process, each at `https://<its domain>/c/<name>/` with a did:web of its own there. Its admins make, change and remove communities from the app. Each community gets a MySQL database of its own.
+Many Storms in one process, each at `https://<its domain>/c/<name>/` with a did:web of its own there. Its admins launch, change and remove Storms from the app. Each Storm gets a MySQL database of its own.
 
-**DNS**: a domain for it, say `communities.wyvrn.app`. It is part of every community's DID, so choose it once.
+**DNS**: a domain for it, say `communities.wyvrn.app`. It is part of every Storm's DID, so choose it once.
 
 **MySQL**:
 
@@ -194,7 +194,7 @@ communities.wyvrn.app {
 
 (or through Anubis, as the other sites are).
 
-**Anubis**: as for a community (section 1), with every path also under `/c/<name>/`: `POST /c/<name>/` and WebSocket upgrades, `/c/<name>/.well-known/*`, `/c/<name>/oauth/*` but `authorize`, `/c/<name>/u/*`, `/f/*` and `/s/*`. Also `POST /` (the host's own DIDComm, for its admins), `/voice/auth`, and `/export/*` (a community moving out to a server of its own fetches its export). In CEL:
+**Anubis**: as for a Storm (section 1), with every path also under `/c/<name>/`: `POST /c/<name>/` and WebSocket upgrades, `/c/<name>/.well-known/*`, `/c/<name>/oauth/*` but `authorize`, `/c/<name>/u/*`, `/f/*` and `/s/*`. Also `POST /` (the host's own DIDComm, for its admins), `/voice/auth`, and `/export/*` (a Storm moving out to a server of its own fetches its export). In CEL:
 
 ```yaml
 - name: wyvrn-community-host-machines
@@ -213,7 +213,7 @@ communities.wyvrn.app {
 
 ## 3. Claude rooms (`wyvrn-claude`)
 
-A community server whose rooms Claude answers in, on the operator's Anthropic API key. Everything posted in a room is sent to Anthropic, and the app tells every member so. Who may use it is who the community lets in, as in any community.
+A Storm server whose rooms Claude answers in, on the operator's Anthropic API key. Everything posted in a room is sent to Anthropic, and the app tells every member so. Who may use it is who the Storm lets in, as in any Storm.
 
 **DNS**: a domain, say `claude.wyvrn.app`.
 
@@ -265,37 +265,37 @@ CLAUDE_PERIOD_TOKENS=
       CLAUDE_PERIOD_TOKENS: "${CLAUDE_PERIOD_TOKENS:-}"
 ```
 
-**Caddy**: as for the community host, to `127.0.0.1:8190`.
+**Caddy**: as for the Storm host, to `127.0.0.1:8190`.
 
-**Anubis**: as for a community (section 1). It is one.
+**Anubis**: as for a Storm (section 1). It is one.
 
 **Check**: `curl https://claude.wyvrn.app/healthz` says `ok`, and `docker compose logs claude` doesn't say "No ANTHROPIC_API_KEY".
 
-## 4. Several owners of a community (new 2026-11-06)
+## 4. Several owners of a Storm (new 2026-11-06)
 
-A community can have more than one owner, all equal: each holds every permission, is an admin, and can't be taken out, banned or timed out by anyone. Owners are named only where the server is run, never from the app.
+A Storm can have more than one owner, all equal: each holds every permission, is an admin, and can't be taken out, banned or timed out by anyone. Owners are named only where the server is run, never from the app.
 
-**A community on its own** (`wyvrn-community`): in `.env`, and in the service's `environment` as `COMMUNITY_OWNERS: "${COMMUNITY_OWNERS:-}"`:
+**A Storm on its own** (`wyvrn-community`): in `.env`, and in the service's `environment` as `COMMUNITY_OWNERS: "${COMMUNITY_OWNERS:-}"`:
 
 ```sh
 # DIDs, separated by commas or spaces. Empty: one owner, as before.
 COMMUNITY_OWNERS=
 ```
 
-**A community on the host**: the owner it was made for, and in the host's configuration file (`community-host.toml` on the server) those beside them, by the community's name:
+**A Storm on the host**: the owner it was made for, and in the host's configuration file (`community-host.toml` on the server) those beside them, by the Storm's name:
 
 ```toml
 [owners]
 saikous = ["did:web:id.wyvrn.app:...", "did:peer:2..."]
 ```
 
-Taken up when the community is next opened (restart the host to have it at once). A community with owners named here can't be handed on from the app.
+Taken up when the Storm is next opened (restart the host to have it at once). A Storm with owners named here can't be handed on from the app.
 
-Name an owner by their public address (`did:web:id.wyvrn.app:...`) where they have one: they are an owner under the DID they write from once they next write to the community, and stay one when their app moves to a new DID. One named by a `did:peer` stays one when they move too (from the version of 2026-11-07; before it, a move lost them it).
+Name an owner by their public address (`did:web:id.wyvrn.app:...`) where they have one: they are an owner under the DID they write from once they next write to the Storm, and stay one when their app moves to a new DID. One named by a `did:peer` stays one when they move too (from the version of 2026-11-07; before it, a move lost them it).
 
-## 5. Bringing a community run on its own onto the host (the Niko community)
+## 5. Bringing a Storm run on its own onto the host (the Niko community)
 
-`wyvrn-community-host import` copies a community run by `wyvrn-community` onto the host: its keys, everything it keeps, its sticker packs and its members' files. It keeps its public address (`community:<name>` at the DID host): once the host opens it, the address's document names the host, with the same keys, so members who hold the community by its address (`did:web:id.wyvrn.app:community:saikous`) reach it there without doing anything. A member who holds it by its own `did:web` (`did:web:saikous.community.<domain>`) doesn't: nothing answers there once the old server is stopped, and they add it again by its address. Nothing of the old server is changed, so going back is starting it again (and removing the community from the host: `wyvrn-community-host delete <name>`).
+`wyvrn-community-host import` copies a Storm run by `wyvrn-community` onto the host: its keys, everything it keeps, its sticker packs and its members' files. It keeps its public address (`community:<name>` at the DID host): once the host opens it, the address's document names the host, with the same keys, so members who hold the Storm by its address (`did:web:id.wyvrn.app:community:saikous`) reach it there without doing anything. A member who holds it by its own `did:web` (`did:web:saikous.community.<domain>`) doesn't: nothing answers there once the old server is stopped, and they add it again by its address. Nothing of the old server is changed, so going back is starting it again (and removing the Storm from the host: `wyvrn-community-host delete <name>`).
 
 For the Niko community (`community-niko`, address `community:saikous`, kept in the MySQL database `COMMUNITY_DB2` names, with its packs and files in `./community2`):
 
@@ -314,25 +314,25 @@ For the Niko community (`community-niko`, address `community:saikous`, kept in t
 
    It says how many tables and rows it copied. A name already taken, or a copy that fails, leaves nothing on the host. (If `COMMUNITY_STICKERS_DIR2` or `COMMUNITY_FILES_DIR2` in `.env` name other places than `/community/stickers` and `/community/files`, use those, under `/import`.)
 4. Its other owners, in `community-host.toml`'s `[owners]` (section 4), then `docker compose restart community-host`.
-5. Check: `docker compose logs community-host | grep saikous` shows it opened, and the app opens the community as before.
+5. Check: `docker compose logs community-host | grep saikous` shows it opened, and the app opens the Storm as before.
 6. Once it works, remove the `community-niko` service from the compose file, and Caddy's `saikous.community` route.
 
-Before step 2, check in the app which DID the community is held by (its profile, or Settings, Developer): the address (`did:web:id.wyvrn.app:community:saikous`) moves with it; its own `did:web` doesn't, and every member holding that one adds it again by the address afterwards.
+Before step 2, check in the app which DID the Storm is held by (its profile, or Settings, Developer): the address (`did:web:id.wyvrn.app:community:saikous`) moves with it; its own `did:web` doesn't, and every member holding that one adds it again by the address afterwards.
 
-## 6. Events sent out from a community (new 2026-11-17, no new image)
+## 6. Events sent out from a Storm (new 2026-11-17, no new image)
 
-A community's admin can now name a receiver in Admin, Channels, Webhooks, "Sending events out": the community server then POSTs new posts, changed posts and members coming and going to it, signed. Nothing to add on the server: the two tables (`event_hooks`, `event_queue`) make themselves.
+A Storm's admin can now name a receiver in Admin, Channels, Webhooks, "Sending events out": the Storm server then POSTs new posts, changed posts and members coming and going to it, signed. Nothing to add on the server: the two tables (`event_hooks`, `event_queue`) make themselves.
 
-The server sends only to `https://` addresses out on the internet, so a receiver must be reachable from the container over the internet. A receiver on the server's own network (another container) is refused unless the community's config allows it, which is for testing only:
+The server sends only to `https://` addresses out on the internet, so a receiver must be reachable from the container over the internet. A receiver on the server's own network (another container) is refused unless the Storm's config allows it, which is for testing only:
 
 ```toml
 [community]
 outgoing_private = true
 ```
 
-## 7. Making a community from the app (new 2026-11-17, in `wyvrn-community-host`, no new image)
+## 7. Launching a Storm from the app (new 2026-11-17, in `wyvrn-community-host`, no new image)
 
-Nothing to add: it starts closed. To open it, a host admin chooses on the host's admin page (Communities) who may make one: whoever has a code made there, or anyone. Its other settings, in the host's config if wanted:
+Nothing to add: it starts closed. To open it, a host admin chooses on the host's admin page (Storms) who may launch one: whoever has a code made there, or anyone. Its other settings, in the host's config if wanted:
 
 ```toml
 [creating]
@@ -341,11 +341,11 @@ per_owner = 3          # communities one person may have made here
 every_seconds = 600    # how long between two from the same person
 ```
 
-The app offers it under "Add a community or channel" when the host (`did:web:communities.wyvrn.app`) lists it.
+The app offers it under "Add a Storm or channel" when the host (`did:web:communities.wyvrn.app`) lists it.
 
-## 8. Backups of each hosted community (new 2026-11-17, in `wyvrn-community-host`)
+## 8. Backups of each hosted Storm (new 2026-11-17, in `wyvrn-community-host`)
 
-Off until a key is set: a backup holds each community's keys. To turn them on, make a key and keep a copy of it somewhere else (without it no backup opens):
+Off until a key is set: a backup holds each Storm's keys. To turn them on, make a key and keep a copy of it somewhere else (without it no backup opens):
 
 ```sh
 openssl rand -hex 32 > community-host-backup.key
@@ -362,13 +362,13 @@ every_hours = 24
 keep = 7
 ```
 
-Each community is then backed up once a day, sealed (AES-256-GCM), the last 7 kept; Admin, Communities shows when and has "Back up now". To open one: `docker compose run --rm community-host open-backup <file> /tmp/out.tar.gz`, which is what an export is (it runs as its own `wyvrn-community`, or can be brought back in with `import`).
+Each Storm is then backed up once a day, sealed (AES-256-GCM), the last 7 kept; Admin, Storms shows when and has "Back up now". To open one: `docker compose run --rm community-host open-backup <file> /tmp/out.tar.gz`, which is what an export is (it runs as its own `wyvrn-community`, or can be brought back in with `import`).
 
-Also new on that page: a community's roles, posts a minute from everyone, its store's size, and its own packs: 1 sticker pack of 25 and 1 emoji pack of 75 unless set, under What it may hold.
+Also new on that page: a Storm's roles, posts a minute from everyone, its store's size, and its own packs: 1 sticker pack of 25 and 1 emoji pack of 75 unless set, under What it may hold.
 
-## Communities' keys sealed at rest, and communities at their own domains (2026-11-22)
+## Storms' keys sealed at rest, and Storms at their own domains (2026-11-22)
 
-**Keys at rest.** Give the community host a key and every community's keys are sealed with it (AES-256-GCM), in their folders and databases alike; keys found unsealed are sealed as each community is next opened. Keep the key out of the store and its backups: in `.env` or a secrets file.
+**Keys at rest.** Give the Storm host a key and every Storm's keys are sealed with it (AES-256-GCM), in their folders and databases alike; keys found unsealed are sealed as each Storm is next opened. Keep the key out of the store and its backups: in `.env` or a secrets file.
 
 ```sh
 openssl rand -base64 32   # once; keep it safe: without it no community opens
@@ -382,11 +382,11 @@ openssl rand -base64 32   # once; keep it safe: without it no community opens
 
 It is optional: without a key, keys are kept as before (readable by whoever can read the store).
 
-**Rotating it.** Make a new key, set it as `COMMUNITY_HOST_SEAL_KEY` and put the old one in `COMMUNITY_HOST_SEAL_KEY_PREVIOUS` (or `COMMUNITY_HOST_SEAL_KEY_PREVIOUS_FILE`; several, separated by commas). Keys sealed with the old one still open and are sealed with the new one as each community is next opened; `wyvrn-community-host reseal` does all of them (and the host's own) at once, and says if any couldn't be read. Then drop the previous key. To turn sealing off, give only `COMMUNITY_HOST_SEAL_KEY_PREVIOUS` and run `reseal`: everything is kept unsealed again. Keep the old key as long as you keep backups taken under it.
+**Rotating it.** Make a new key, set it as `COMMUNITY_HOST_SEAL_KEY` and put the old one in `COMMUNITY_HOST_SEAL_KEY_PREVIOUS` (or `COMMUNITY_HOST_SEAL_KEY_PREVIOUS_FILE`; several, separated by commas). Keys sealed with the old one still open and are sealed with the new one as each Storm is next opened; `wyvrn-community-host reseal` does all of them (and the host's own) at once, and says if any couldn't be read. Then drop the previous key. To turn sealing off, give only `COMMUNITY_HOST_SEAL_KEY_PREVIOUS` and run `reseal`: everything is kept unsealed again. Keep the old key as long as you keep backups taken under it.
 
 A backup then holds sealed keys: opening one to run elsewhere needs this key too. An owner's move-out export carries its keys readable, for their own server.
 
-**Own domains.** Owners may put their community's web pages at a domain of their own (Admin, "Your own domain": a CNAME to the host and a TXT record `_wyvrn.<domain>` the page gives, checked over DNS-over-HTTPS). Off unless turned on:
+**Own domains.** Owners may put their Storm's web pages at a domain of their own (Admin, "Your own domain": a CNAME to the host and a TXT record `_wyvrn.<domain>` the page gives, checked over DNS-over-HTTPS). Off unless turned on:
 
 ```toml
 [domains]
@@ -413,11 +413,11 @@ https:// {
 
 (That is for a Caddy in Docker on this stack's network; `community-host` listens on 8095 inside its container. A Caddy on the machine itself goes to `127.0.0.1:8189`, `COMMUNITY_HOST_PORT`: see `Caddyfile.example`.)
 
-The community's DID stays as it is (members' apps know it by it); its web view and the links it gives use the domain.
+The Storm's DID stays as it is (members' apps know it by it); its web view and the links it gives use the domain.
 
 ## Hardening after the security review (2026-11-22)
 
-**Community host limits (WYV-22).** A community whose limits aren't set now gets `posts_per_minute = 600` and `store_bytes = 10 GiB` (they were unlimited). Set them per community (`wyvrn-community-host limits`) or in `[limits]` if yours need more. Opening one community no longer holds up opening others. Rate-limit `/c/*` at Caddy too, so a client walking through many names can't keep the host busy opening and closing them; with the `caddy-ratelimit` module:
+**Storm host limits (WYV-22).** A Storm whose limits aren't set now gets `posts_per_minute = 600` and `store_bytes = 10 GiB` (they were unlimited). Set them per Storm (`wyvrn-community-host limits`) or in `[limits]` if yours need more. Opening one Storm no longer holds up opening others. Rate-limit `/c/*` at Caddy too, so a client walking through many names can't keep the host busy opening and closing them; with the `caddy-ratelimit` module:
 
 ```caddy
 rate_limit {
@@ -430,19 +430,19 @@ rate_limit {
 }
 ```
 
-**Deploying (WYV-52, WYV-53).** The files service answers `/f/` with a sandboxing Content-Security-Policy, and keeps 100 GiB in all unless `FILES_TOTAL_BYTES` says otherwise (a host that set its own keeps it). Caddyfile.example has a `(wyvrn-headers)` snippet (HSTS, nosniff, no framing, no referrer) imported by each site: add it to yours. The community's web view now believes `X-Forwarded-*` only from the Docker networks' gateways (`172.16.0.1` to `172.31.0.1`), not the whole `172.16.0.0/12`, so another container can't pass as Caddy; if your network's gateway is elsewhere (`docker network inspect`), set `COMMUNITY_WEB_TRUSTED_PROXIES`. The mediator's and socketdock's images now run as a user of their own (they keep nothing on disk), and every image builds `--locked`. Two things left to you: pin the base images you build from by digest (`FROM debian:bookworm-slim@sha256:...`), and run deploys as a user other than root, in the `docker` group, with its own SSH key.
+**Deploying (WYV-52, WYV-53).** The files service answers `/f/` with a sandboxing Content-Security-Policy, and keeps 100 GiB in all unless `FILES_TOTAL_BYTES` says otherwise (a host that set its own keeps it). Caddyfile.example has a `(wyvrn-headers)` snippet (HSTS, nosniff, no framing, no referrer) imported by each site: add it to yours. The Storm's web view now believes `X-Forwarded-*` only from the Docker networks' gateways (`172.16.0.1` to `172.31.0.1`), not the whole `172.16.0.0/12`, so another container can't pass as Caddy; if your network's gateway is elsewhere (`docker network inspect`), set `COMMUNITY_WEB_TRUSTED_PROXIES`. The mediator's and socketdock's images now run as a user of their own (they keep nothing on disk), and every image builds `--locked`. Two things left to you: pin the base images you build from by digest (`FROM debian:bookworm-slim@sha256:...`), and run deploys as a user other than root, in the `docker` group, with its own SSH key.
 
-**The host as a whole (WYV-22).** Besides each community's `store_bytes`, the host now stops new posts in every community when the disk its `storage.dir` is on has less than `storage.min_free_bytes` free (1 GiB unless set; 0 not to look), or all the communities' stores together reach `storage.budget_bytes` (0, the default, for no budget). Posting starts again by itself once there is room.
+**The host as a whole (WYV-22).** Besides each Storm's `store_bytes`, the host now stops new posts in every Storm when the disk its `storage.dir` is on has less than `storage.min_free_bytes` free (1 GiB unless set; 0 not to look), or all the Storms' stores together reach `storage.budget_bytes` (0, the default, for no budget). Posting starts again by itself once there is room.
 
-**Communities gone for good (WYV-46, WYV-48).** A community deleted or moved is now purged once its time to be kept runs out (`sealed_until`): its tables (in MySQL, its own; a database of its own is left empty for you to drop), its folder, and its name in the registry, which is then free again. Back up first if you want to keep them longer. A new community or an import is refused over a folder left at its name (keys and all); a failed import now leaves nothing behind.
+**Storms gone for good (WYV-46, WYV-48).** A Storm deleted or moved is now purged once its time to be kept runs out (`sealed_until`): its tables (in MySQL, its own; a database of its own is left empty for you to drop), its folder, and its name in the registry, which is then free again. Back up first if you want to keep them longer. A new Storm or an import is refused over a folder left at its name (keys and all); a failed import now leaves nothing behind.
 
-**Backups, version 2 (WYV-47).** A community's backup is now packed and sealed in one go (no unsealed archive on disk), its snapshot staged where only the service's user can read it, and each piece bound to the file's header and the community's name. `open-backup` opens both versions and says whose a new one is.
+**Backups, version 2 (WYV-47).** A Storm's backup is now packed and sealed in one go (no unsealed archive on disk), its snapshot staged where only the service's user can read it, and each piece bound to the file's header and the Storm's name. `open-backup` opens both versions and says whose a new one is.
 
 **Keys sealed for every service (WYV-32).** `WYVRN_SEAL_KEY` (and `_FILE`, `_PREVIOUS`) seals each service's own keys, the mediator's and verify's included; see the README's "Keys at rest". Give each service a database user of its own.
 
 **Mediator (WYV-05, WYV-13/14).** socketdock's webhooks are now on a listener of their own: set `WEBHOOK_BIND=0.0.0.0:8081` (not published) and `SOCKETDOCK_URL=http://socketdock:8765` on the mediator, and point socketdock's `--connect-uri`/`--message-uri`/`--disconnect-uri` at `http://mediator:8081/webhooks/...`. Until you do, live delivery stops. New, all optional: `QUEUE_MAX_MESSAGES` (10000), `QUEUE_MAX_MB` (256), `FORWARD_MAX_MB` (10), `FORWARDS_PER_MINUTE` (600), `QUEUE_TTL_DAYS` (30), `REQUESTS_PER_MINUTE_PER_IP` (1200; behind Caddy set `TRUST_FORWARDED_FOR=true`).
 
-**Community-host sees each client (WYV-74).** The host believes `X-Forwarded-For` only from its trusted proxies, now settable as `COMMUNITY_HOST_WEB_TRUSTED_PROXIES` (comma-separated addresses or ranges) and, when unset, the Docker networks' gateways (`172.16.0.1` to `172.31.0.1`), as the standalone community has it. Its communities take the same list, so their web view's per-minute limit and live-page caps count each visitor rather than Caddy. Add `COMMUNITY_HOST_WEB_TRUSTED_PROXIES: "${COMMUNITY_HOST_WEB_TRUSTED_PROXIES:-}"` to the host's environment if your Caddy reaches it from somewhere other than a gateway (`docker network inspect`).
+**Community-host sees each client (WYV-74).** The host believes `X-Forwarded-For` only from its trusted proxies, now settable as `COMMUNITY_HOST_WEB_TRUSTED_PROXIES` (comma-separated addresses or ranges) and, when unset, the Docker networks' gateways (`172.16.0.1` to `172.31.0.1`), as the standalone Storm has it. Its Storms take the same list, so their web view's per-minute limit and live-page caps count each visitor rather than Caddy. Add `COMMUNITY_HOST_WEB_TRUSTED_PROXIES: "${COMMUNITY_HOST_WEB_TRUSTED_PROXIES:-}"` to the host's environment if your Caddy reaches it from somewhere other than a gateway (`docker network inspect`).
 
 **Mediator and socketdock: one rule for who a client is (WYV-86).** Both now believe `X-Forwarded-For` only from `TRUSTED_PROXIES` (comma-separated addresses or ranges; the Docker gateways `172.16.0.1`-`172.31.0.1` when unset), and take the rightmost address that isn't a proxy, an IPv6 client by its /64. `TRUST_FORWARDED_FOR` is no longer read (a warning says so if it is still set): remove it. Socketdock now counts every client against `SOCKETS_PER_ADDRESS` but this machine's own, rather than only public addresses.
 
@@ -455,21 +455,21 @@ rate_limit {
 - An expired control message (past its `expires_time`) is answered `e.p.req.time` and not acted on; expired forwards are still delivered.
 - `SOCKETDOCK_URL` unset no longer means "any send URL": it means socketdock's default `http://127.0.0.1:8765`, and a live connection elsewhere is refused (403), with a warning at start-up. The server's compose already sets `SOCKETDOCK_URL=http://socketdock:8765`; check that it does.
 
-**Sealed keys: what is found unsealed is no longer taken quietly (WYV-32).** With `WYVRN_SEAL_KEY` (or the host's `COMMUNITY_HOST_SEAL_KEY`) set, a service that finds its keys or secrets unsealed now refuses to start, rather than sealing whatever it found (someone able to write its store could have put keys of their own there). **The first start with a seal key** on a service whose keys are still plain: set `WYVRN_SEAL_ADOPT_PLAIN=true` for that one start, then remove it. Also new: each hosted community's keys in a shared database are sealed under its own database and prefix (those sealed under the service alone still open, and are sealed again so), the community's OIDC ID-token signing keys and web secret are sealed too (bound to the community's DID, so they move with it), and setting only `WYVRN_SEAL_KEY_PREVIOUS` is warned about.
+**Sealed keys: what is found unsealed is no longer taken quietly (WYV-32).** With `WYVRN_SEAL_KEY` (or the host's `COMMUNITY_HOST_SEAL_KEY`) set, a service that finds its keys or secrets unsealed now refuses to start, rather than sealing whatever it found (someone able to write its store could have put keys of their own there). **The first start with a seal key** on a service whose keys are still plain: set `WYVRN_SEAL_ADOPT_PLAIN=true` for that one start, then remove it. Also new: each hosted Storm's keys in a shared database are sealed under its own database and prefix (those sealed under the service alone still open, and are sealed again so), the Storm's OIDC ID-token signing keys and web secret are sealed too (bound to the Storm's DID, so they move with it), and setting only `WYVRN_SEAL_KEY_PREVIOUS` is warned about.
 
 **Mediator: lookups a client may cause (WYV-73).** An authcrypted message's sender is looked up (its did:web or did:webvh document fetched) before anything is decrypted, so anyone could make the mediator fetch without end. Each client address may now cause `FETCHES_PER_MINUTE_PER_IP` (60; 0 for no limit) a minute; past it the message is answered 429 with Retry-After. Fetches the mediator makes for its own work, and ones from the machine itself, aren't counted. The resolvers' caches are now bounded (about 1,000 documents, oldest first) with failed lookups remembered for a minute.
 
-**Community: who a client is, with the web view on or off (WYV-97, WYV-98, WYV-106; 2026-11-23).**
-- New, optional: `COMMUNITY_TRUSTED_PROXIES` (`[server] trusted_proxies`), the proxies whose `X-Forwarded-For` every per-address limit believes: DIDComm messages, live connections and the web view, whether or not the web view is on. Unset, `COMMUNITY_WEB_TRUSTED_PROXIES` is still read; with neither, the Docker gateways (`172.16.0.1` to `172.31.0.1`) and loopback. A standalone community with `COMMUNITY_WEB=off` behind Caddy no longer counts every member as one address. If Caddy reaches it from anywhere else (another container's address, a host proxy), set it.
+**Storm: who a client is, with the web view on or off (WYV-97, WYV-98, WYV-106; 2026-11-23).**
+- New, optional: `COMMUNITY_TRUSTED_PROXIES` (`[server] trusted_proxies`), the proxies whose `X-Forwarded-For` every per-address limit believes: DIDComm messages, live connections and the web view, whether or not the web view is on. Unset, `COMMUNITY_WEB_TRUSTED_PROXIES` is still read; with neither, the Docker gateways (`172.16.0.1` to `172.31.0.1`) and loopback. A standalone Storm with `COMMUNITY_WEB=off` behind Caddy no longer counts every member as one address. If Caddy reaches it from anywhere else (another container's address, a host proxy), set it.
 - A request from a trusted proxy with nobody forwarded (the proxy's own, a health check) isn't counted. The first request from a private or loopback address that isn't trusted is warned about in the log: that is usually a proxy to add.
 - Each frame on a member's live connection now counts against the 300 messages a minute per address, as a POST does; past it the connection is closed with WebSocket code 1013 (try again later) and the app reconnects (since 2026-12-03: slowed to the next minute instead, see above). Frames on a member's connection from anyone else are dropped unopened.
 - The web view's per-minute limit and OIDC's registrations an hour count an IPv6 client by its /64.
 - In every service, an `X-Forwarded-For` entry that isn't an address (`unknown`) now ends the reading there, and all such clients share one bucket, rather than being skipped (which believed what the client wrote further left). `ip:port` entries are read as the address.
 
-**Community: event receivers pause with their maker (WYV-99, WYV-115).** An event receiver (Admin, Webhooks, sending events out) whose maker left or was banned is sent nothing until they are back, and what was queued for it is dropped, as their incoming webhooks are already paused. A member who moves to a new DID keeps their channels, webhooks, event receivers and bot approvals.
+**Storm: event receivers pause with their maker (WYV-99, WYV-115).** An event receiver (Admin, Webhooks, sending events out) whose maker left or was banned is sent nothing until they are back, and what was queued for it is dropped, as their incoming webhooks are already paused. A member who moves to a new DID keeps their channels, webhooks, event receivers and bot approvals.
 
-**Community: signing secrets sealed, and every sealed secret opened at start-up (WYV-32, WYV-111).** With `WYVRN_SEAL_KEY` (or the host's `COMMUNITY_HOST_SEAL_KEY`) set, event receivers' and announcement followers' signing secrets are now sealed too. The web secret, the OIDC keys and those secrets are opened when the community starts, so the one start with `WYVRN_SEAL_ADOPT_PLAIN=true` adopts all of them, not only those it happened to use. **If your communities already run with a seal key** and their web secret or OIDC keys were never used since (still plain), the next start refuses with "keys were found unsealed" (on community-host, that community doesn't open and is answered 503): start once with `WYVRN_SEAL_ADOPT_PLAIN=true`, then remove it. A receiver's secret that doesn't open is warned about and nothing is sent to it until an admin gives it a new secret. On MySQL, the two secret columns are widened to TEXT at the first start (a quick ALTER; nothing to do). OIDC token and userinfo requests now fail with `server_error` if the web secret can't be opened, instead of giving every member a new `sub`.
+**Storm: signing secrets sealed, and every sealed secret opened at start-up (WYV-32, WYV-111).** With `WYVRN_SEAL_KEY` (or the host's `COMMUNITY_HOST_SEAL_KEY`) set, event receivers' and announcement followers' signing secrets are now sealed too. The web secret, the OIDC keys and those secrets are opened when the Storm starts, so the one start with `WYVRN_SEAL_ADOPT_PLAIN=true` adopts all of them, not only those it happened to use. **If your Storms already run with a seal key** and their web secret or OIDC keys were never used since (still plain), the next start refuses with "keys were found unsealed" (on community-host, that Storm doesn't open and is answered 503): start once with `WYVRN_SEAL_ADOPT_PLAIN=true`, then remove it. A receiver's secret that doesn't open is warned about and nothing is sent to it until an admin gives it a new secret. On MySQL, the two secret columns are widened to TEXT at the first start (a quick ALTER; nothing to do). OIDC token and userinfo requests now fail with `server_error` if the web secret can't be opened, instead of giving every member a new `sub`.
 
-**Community-host: custom domains, the first to prove wins (WYV-81).** Naming a domain no longer holds it against other communities: any of them may name it, each with its own TXT token, and the first to prove it has it (the other claims are let go). An unproved claim runs out a day after it was made, and naming it again doesn't renew it. A new table, `domain_pending`, is made at start-up.
+**Community-host: custom domains, the first to prove wins (WYV-81).** Naming a domain no longer holds it against other Storms: any of them may name it, each with its own TXT token, and the first to prove it has it (the other claims are let go). An unproved claim runs out a day after it was made, and naming it again doesn't renew it. A new table, `domain_pending`, is made at start-up.
 
 **Every service: a reply that couldn't be delivered (WYV-92).** When a service can't deliver its reply to the sender's endpoint, the sender is answered 502 "couldn't deliver the reply"; the reason is in the service's log only.

@@ -6,13 +6,13 @@ that they share crates instead of each carrying its own copy of the same plumbin
 | | |
 |---|---|
 | [`services/announce`](services/announce) | A one-way announcement channel: people subscribe, admins post, everyone subscribed receives it, and a web page shows every post. |
-| [`services/community`](services/community) | A community server: channels that the people let in, and nobody else, read and post in. A post can ask a question, answered as a form. |
+| [`services/community`](services/community) | A Storm (the `wyvrn-community` server): channels that the people let in, and nobody else, read and post in. A post can ask a question, answered as a form. |
 | [`services/did-host`](services/did-host) | Hosts short, stable `did:webvh` DIDs, and their parallel `did:web`, for agents that write and sign them themselves. |
 | [`services/cards`](services/cards) | Link cards: what a link to a public address or a contact invite looks like where it is posted, as OpenGraph tags and a drawn picture. Not a DIDComm service: it has no identity and keeps nothing. |
 | [`services/stickers`](services/stickers) | Hosts sticker and custom-emoji packs. They are made by talking to it, as `workflow/1.0` workflows, and fetched from it over HTTPS. |
 | [`services/files`](services/files) | A files service: files too big for a message, put there in resumable chunks by the agents it allows (`files/1.0`) and served to anyone with the link. |
 | [`services/relay`](services/relay) | An outbound relay: agents registered with it send through it over a WebSocket (`outbound-relay/1.0`), so that where their messages go sees the relay and not them; set to, it carries their own mediator traffic too. |
-| [`services/discord-bridge`](services/discord-bridge) | Bridges a community's channels with a Discord server's: a bot member of the community, with an admin page that links a Discord server and pairs channels, and a Discord bot; what is said in a paired channel on either side is said on the other. |
+| [`services/discord-bridge`](services/discord-bridge) | Bridges a Storm's channels with a Discord server's: a bot member of the Storm, with an admin page that links a Discord server and pairs channels, and a Discord bot; what is said in a paired channel on either side is said on the other. |
 | [`crates/wyvrn-service`](crates/wyvrn-service) | What every DIDComm service does, whatever it is for. |
 | [`crates/wyvrn-hosted-did`](crates/wyvrn-hosted-did) | A hosted DID from both ends: the holder writing and signing its log, and anyone reading it -- from a `did:web` to the `did:webvh` behind it, verified, and its whois profile. Works on what was fetched; the fetching is the caller's. |
 | [`crates/wyvrn-hosted-did-wasm`](crates/wyvrn-hosted-did-wasm) | The same for a web app, as a WebAssembly module. |
@@ -60,7 +60,7 @@ the announcement channel's picture is its `channel.picture`. In Docker each
 picture is a file mounted into the container. They are read when the service
 starts: changing one is replacing the file, or the setting, and restarting it.
 
-An admin of an announcement channel or a community can change its name,
+An admin of an announcement channel or a Storm can change its name,
 description and picture from the app (their `set-profile`). What was changed is
 kept in the service's database and laid over these settings; emptying a field
 puts the setting back. The banner and background are only ever the settings'.
@@ -206,7 +206,7 @@ compiles what all the services have in common (the dependencies of
 in each, Docker builds it once and every other service's build reuses it, however
 the images are built (`docker build -f wyvrn-services/services/<name>/Dockerfile .`
 one after another from the folder this repository is in, or compose). It is made again only when a `Cargo.toml` or `Cargo.lock`
-changes. The build context is that parent folder because the community server
+changes. The build context is that parent folder because the Storm server
 depends on [wyvrn-sign-in](https://github.com/wyvrn-cloud/signin) by path, from
 beside this repository (its repository is private), and cargo reads every
 member's dependencies to read the lock file: each `Dockerfile.dockerignore` sends
