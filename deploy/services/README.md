@@ -11,11 +11,11 @@ With no web server yet, [`deploy/did-host`](../did-host) brings its own Caddy.
 |---|---|---|
 | `did-host` | `did:web:id.wyvrn.app`, unless built with `VITE_DID_HOST_DID` | Yes: public addresses |
 | `stickers` | `did:web:stickers.wyvrn.app`, unless built with `VITE_STICKER_SERVICE_DID` | Yes: making and sending sticker packs |
-| `community` | Nothing: people are given its DID | No |
+| `community` | Nothing: people are given its DID (it is a Storm) | No |
 | `announce` | Nothing: people are given its DID | No |
 | `files` | Nothing: an uploader is given its DID | No |
 | `relay` | Nothing: people are given its DID (Settings, Developer, in the app) | No |
-| `community-host` | Nothing: many communities, each given its own DID | No |
+| `community-host` | Nothing: many Storms, each given its own DID | No |
 | `claude` | Nothing: people are given its DID | No |
 
 What a server already running some of these needs before the newest images can
@@ -62,7 +62,7 @@ for everything, `'wyvrn'@'%'`, still works, and is what an older setup has.)
 as they are next read; a database dump alone then makes nobody any service. Keep
 the key out of the database and its backups. To rotate it, give the new one and
 the old in `WYVRN_SEAL_KEY_PREVIOUS`. Without the key, nothing sealed opens. (The
-community host's own `COMMUNITY_HOST_SEAL_KEY` works as before.)
+Storm host's own `COMMUNITY_HOST_SEAL_KEY` works as before.)
 
 A service makes its own tables the first time it starts. MySQL 8 and MariaDB 11
 are what the tests are run against.

@@ -2,9 +2,9 @@
 
 Rooms in which the people let in talk with Claude together, over DIDComm.
 
-It is a community server (`community/1.0`; `services/community`) whose every
-channel is a room with a Claude session in it. Any Wyvrn app joins it as it joins
-a community: adding the service by its DID, then reading and posting in its rooms
+It is a Storm server (`community/1.0`; `services/community`) whose every
+channel is a room with a Claude session in it. Any Wyvrn app enters it as it enters
+a Storm: adding the service by its DID, then reading and posting in its rooms
 as in channels. Every post in a room is answered by Claude, in the post's thread
 where it is in one, from that room's (or thread's) latest posts. The answer is a
 post of the server's own DID, signed "Claude". The server says so to everyone it
@@ -18,7 +18,7 @@ ANTHROPIC_API_KEY=... CLAUDE_ADMINS=did:... docker compose --profile claude up -
 ```
 
 or `cargo run -p wyvrn-claude` with `config/default.toml`. The operator's key pays
-for every room. Settings beyond a community server's (`[assistant]`; the
+for every room. Settings beyond a Storm server's (`[assistant]`; the
 environment overrides the first four):
 
 | Setting | Environment | Default | |
@@ -32,8 +32,8 @@ environment overrides the first four):
 | `max_tokens` | | 2048 | The longest answer. |
 | `context_posts` | | 40 | How many of a room's latest posts Claude is given. |
 
-Who may use it is who the community lets in: its admins (`COMMUNITY_ADMINS`, or
+Who may use it is who the Storm lets in: its admins (`COMMUNITY_ADMINS`, or
 `CLAUDE_ADMINS` in docker-compose.yml) choose admission in the app (by an admin,
-by invite, or open) and manage members and rooms, as in any community. A member
+by invite, or open) and manage members and rooms, as in any Storm. A member
 over their day's limit, or the service over its period's, is told so in the room
 and the model isn't asked. `wyvrn-claude usage` prints the period's tokens.
