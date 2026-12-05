@@ -222,6 +222,9 @@ pub struct Reacted {
     pub emoji: String,
     pub count: i64,
     pub by: Vec<String>,
+    /// Those of `by` a post was brought in for from elsewhere (no members), by
+    /// DID: what they were called there.
+    pub named: Vec<(String, String)>,
 }
 
 impl Reacted {
@@ -1583,6 +1586,14 @@ const SQLITE: &str = "CREATE TABLE IF NOT EXISTS members (
         did TEXT PRIMARY KEY,
         role TEXT NOT NULL
     );
+    -- What each Discord account a history import brought something in for (a post,
+    -- a reaction, a mention) was shown as there: how it is named where it is no
+    -- member (who reacted, who posted last in a thread).
+    CREATE TABLE IF NOT EXISTS imported_names (
+        discord_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        at INTEGER NOT NULL
+    );
     -- Each Discord account a server's member list named: what it is called, whether
     -- it is a bot, and its roles there as the roles here they matched (JSON).
     CREATE TABLE IF NOT EXISTS discord_accounts (
@@ -2362,6 +2373,11 @@ fn schema() -> Schema {
                 did {MYSQL_DID} NOT NULL,
                 role VARCHAR(64) NOT NULL,
                 PRIMARY KEY (did(255))
+            ) {MYSQL_TABLE};
+            CREATE TABLE IF NOT EXISTS imported_names (
+                discord_id VARCHAR(64) NOT NULL PRIMARY KEY,
+                name TEXT NOT NULL,
+                at BIGINT NOT NULL
             ) {MYSQL_TABLE};
             CREATE TABLE IF NOT EXISTS discord_accounts (
                 discord_id VARCHAR(64) NOT NULL PRIMARY KEY,
@@ -3597,7 +3613,7 @@ impl Store {
             |row| Ok((row.get::<String>(0)?, row.get::<String>(1)?, row.get::<i64>(2)?)),
         )?;
         for (post, emoji, count) in counted {
-            on.entry(post).or_default().push(Reacted { emoji, count, by: Vec::new() });
+            on.entry(post).or_default().push(Reacted { emoji, count, by: Vec::new(), named: Vec::new() });
         }
         let first = db.query(
             &format!(
@@ -3612,7 +3628,51 @@ impl Store {
                 reacted.by.push(did);
             }
         }
+        for reacted in on.values_mut() {
+            Self::name_imported(db, reacted)?;
+        }
         Ok(on)
+    }
+
+    /// Names those of each of `reacted`'s `by` a post was brought in for (no
+    /// members): as an import kept them, else as the server's member list named
+    /// the account, else "Discord". (An app names a member id it doesn't know "New
+    /// member": a role-picker's reactions were rows of them.)
+    fn name_imported(db: &mut Session<'_>, reacted: &mut [Reacted]) -> Result<()> {
+        let ids: Vec<String> = reacted
+            .iter()
+            .flat_map(|r| r.by.iter())
+            .filter_map(|did| did.strip_prefix(crate::discord_history::AUTHOR_PREFIX).map(str::to_string))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        for chunk in ids.chunks(200) {
+            let values: Vec<wyvrn_service::db::Value> = chunk.iter().map(wyvrn_service::db::ToValue::to_value).collect();
+            for table in ["imported_names", "discord_accounts"] {
+                for (id, name) in db.query(
+                    &format!("SELECT discord_id, name FROM {table} WHERE name IS NOT NULL AND discord_id IN ({})", marks(chunk.len())),
+                    &values,
+                    |row| Ok((row.get::<String>(0)?, row.get::<String>(1)?)),
+                )? {
+                    names.entry(id).or_insert(name);
+                }
+            }
+        }
+        for r in reacted.iter_mut() {
+            r.named = r
+                .by
+                .iter()
+                .filter_map(|did| {
+                    let id = did.strip_prefix(crate::discord_history::AUTHOR_PREFIX)?;
+                    Some((did.clone(), names.get(id).cloned().unwrap_or_else(|| "Discord".to_string())))
+                })
+                .collect();
+        }
+        Ok(())
     }
 
     /// Everyone who put each emoji on post `id` (or `emoji` alone), in the order
@@ -3623,12 +3683,13 @@ impl Store {
         for (put, did) in rows.into_iter().filter(|(put, _)| emoji.is_none_or(|e| e == put)) {
             match all.iter_mut().find(|r| r.emoji == put) {
                 Some(reacted) => reacted.by.push(did),
-                None => all.push(Reacted { emoji: put, count: 0, by: vec![did] }),
+                None => all.push(Reacted { emoji: put, count: 0, by: vec![did], named: Vec::new() }),
             }
         }
         for reacted in &mut all {
             reacted.count = reacted.by.len() as i64;
         }
+        Self::name_imported(&mut self.db.lock(), &mut all)?;
         Ok(all)
     }
 
@@ -4021,12 +4082,25 @@ impl Store {
         Ok((threads.len(), authors.len(), sections))
     }
 
+    /// Keeps what each Discord account an import brought something in for was
+    /// shown as there (`users`: Discord id -> name), the newest import's word.
+    pub fn keep_imported_names(&self, users: &std::collections::HashMap<String, String>, now: i64) -> Result<()> {
+        let mut db = self.db.lock();
+        for (id, name) in users {
+            db.execute("INSERT OR REPLACE INTO imported_names (discord_id, name, at) VALUES (?1, ?2, ?3)", params![id, name, now])?;
+        }
+        Ok(())
+    }
+
     /// What to call `did`, where it is someone a post was brought in for from
     /// Discord (no member): the name the newest of their posts says, else "Discord".
     fn imported_name(db: &mut wyvrn_service::db::Session<'_>, did: Option<&str>) -> Result<Option<String>> {
         let Some(did) = did.filter(|did| did.starts_with(crate::discord_history::AUTHOR_PREFIX)) else { return Ok(None) };
-        let named: Option<String> =
-            db.query_row("SELECT author_name FROM posts WHERE author_did = ?1 AND author_name IS NOT NULL ORDER BY serial DESC LIMIT 1", params![did], |row| row.get(0))?;
+        let id = &did[crate::discord_history::AUTHOR_PREFIX.len()..];
+        let named: Option<String> = match db.query_row("SELECT name FROM imported_names WHERE discord_id = ?1", params![id], |row| row.get(0))? {
+            Some(name) => Some(name),
+            None => db.query_row("SELECT author_name FROM posts WHERE author_did = ?1 AND author_name IS NOT NULL ORDER BY serial DESC LIMIT 1", params![did], |row| row.get(0))?,
+        };
         Ok(Some(named.unwrap_or_else(|| "Discord".to_string())))
     }
 

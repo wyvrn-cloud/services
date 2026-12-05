@@ -536,7 +536,7 @@ mod tests {
         assert_eq!(store.claim_imported("111", "did:example:ann", 200).unwrap(), ["discord-1"]);
         let post = store.post_by_id("discord-1").unwrap().unwrap();
         assert_eq!(post.author_did, "did:example:ann");
-        assert_eq!(post.reactions, vec![crate::store::Reacted { emoji: "❤️".to_string(), count: 1, by: vec!["did:example:ann".to_string()] }]);
+        assert_eq!(post.reactions, vec![crate::store::Reacted { emoji: "❤️".to_string(), count: 1, by: vec!["did:example:ann".to_string()], named: Vec::new() }]);
         assert_eq!(post.mentions[0].who, "did:example:ann");
         assert_eq!(post.extra.unwrap()["imported"]["claimed"], true);
         // Not sent again post by post (storm: 84,140 of them): the two member ids

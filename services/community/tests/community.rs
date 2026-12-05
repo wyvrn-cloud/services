@@ -6121,6 +6121,11 @@ async fn an_imported_channel_heavy_with_reactions_is_read_back_whole() {
     assert_eq!(by.len(), wyvrn_community::store::REACTORS_SHOWN + 1, "the first, and theirs: {cats}");
     assert!(by.iter().any(|id| *id == json!(me)), "{cats}");
     assert!(by.iter().all(|id| !id.as_str().unwrap().starts_with("did:")), "{cats}");
+    // Those brought in from Discord named beside `by` (nothing names them here: by
+    // where they were), the member added after them not.
+    let names = cats["names"].as_array().unwrap();
+    assert_eq!(names.len(), wyvrn_community::store::REACTORS_SHOWN, "{cats}");
+    assert!(names.iter().all(|name| name == "Discord"), "{cats}");
     // Not cut short: as before.
     let likes = &messages[0]["reactions"][0];
     assert_eq!((likes["count"].as_u64(), likes["by"].as_array().map(Vec::len)), (Some(20 + 6), Some(20)), "{likes}");

@@ -1405,6 +1405,9 @@ fn card(e: &Embed, rewrite: &mut dyn FnMut(&str) -> String) -> Option<Value> {
 
 /// Writes `export`'s posts into `channel`, oldest first, those not there yet.
 pub fn write(store: &Store, export: &impl Messages, channel: &Channel, ctx: &Context, progress: impl Fn(usize, usize)) -> anyhow::Result<Written> {
+    // Who everyone in it was there, kept even where its posts are all here already:
+    // how those who are no members are named (who reacted, who posted last).
+    store.keep_imported_names(&ctx.users, ctx.now)?;
     let have = imported_here(store, &channel.id)?;
     let source = export.channel().clone();
     // A thread: its posts are in the thread that grew from the post of its id (in a
@@ -2057,7 +2060,15 @@ mod tests {
         assert!(art.pinned);
         assert_eq!(art.rev, 0);
         assert_eq!(art.author_did, "did:wyvrn:tmp:discord:111");
-        assert_eq!(art.reactions, vec![crate::store::Reacted { emoji: "❤️".to_string(), count: 2, by: vec!["did:wyvrn:tmp:discord:222".to_string(), "did:wyvrn:tmp:discord:333".to_string()] }]);
+        let (bo, cy) = ("did:wyvrn:tmp:discord:222".to_string(), "did:wyvrn:tmp:discord:333".to_string());
+        // Who reacted, no members, named: as nothing names them here, by where they were.
+        let unnamed = vec![(bo.clone(), "Discord".to_string()), (cy.clone(), "Discord".to_string())];
+        assert_eq!(art.reactions, vec![crate::store::Reacted { emoji: "❤️".to_string(), count: 2, by: vec![bo.clone(), cy.clone()], named: unnamed }]);
+        // As an import kept them, once it has (every import keeps everyone in it).
+        store.keep_imported_names(&HashMap::from([("222".to_string(), "Bo".to_string())]), 2).unwrap();
+        let named = store.post_by_id("discord-10").unwrap().unwrap().reactions[0].named.clone();
+        assert_eq!(named, vec![(bo.clone(), "Bo".to_string()), (cy.clone(), "Discord".to_string())]);
+        assert_eq!(store.reactors("discord-10", None).unwrap()[0].named, named);
         assert_eq!(art.extra.as_ref().unwrap()["imported"]["id"], "10");
         let answer = store.post_by_id("discord-11").unwrap().unwrap();
         assert_eq!(answer.reply_to.as_deref(), Some("discord-10"));

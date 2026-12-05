@@ -1025,6 +1025,20 @@ impl Community {
         Ok(json!({ "reports": reports }))
     }
 
+    /// One emoji on a post as members are told it: who put it there (`by`), and,
+    /// where some of them are someone a post was brought in for from elsewhere (no
+    /// members), what each of `by` was called there (`names`, `null` for a member).
+    /// (Beside `by`, not with each id again: a role-picker post brought in from
+    /// Discord carries hundreds of reactors.)
+    fn reaction_body(r: &crate::store::Reacted) -> Value {
+        let mut body = json!({ "emoji": r.emoji, "count": r.count, "by": r.by });
+        if !r.named.is_empty() {
+            let named: std::collections::HashMap<&str, &str> = r.named.iter().map(|(who, name)| (who.as_str(), name.as_str())).collect();
+            body["names"] = r.by.iter().map(|who| named.get(who.as_str()).map_or(Value::Null, |name| json!(name))).collect();
+        }
+        body
+    }
+
     fn message_body(post: &Post) -> Value {
         let mut author = json!({ "did": post.author_did });
         if let Some(name) = &post.author_name {
@@ -1096,7 +1110,7 @@ impl Community {
         if !post.reactions.is_empty() {
             // `by` the first of them (and the reader's own, `own_reactions_shown`) where
             // `count` is more: `reactions-request` names everyone.
-            body["reactions"] = post.reactions.iter().map(|r| json!({ "emoji": r.emoji, "count": r.count, "by": r.by })).collect();
+            body["reactions"] = post.reactions.iter().map(Self::reaction_body).collect();
         }
         if let Some(thread) = &post.grew {
             let mut grew = json!({ "created_by": thread.created_by, "created_at": thread.created_at, "count": thread.count });
@@ -2396,7 +2410,7 @@ impl Community {
                     return refuse(message, "e.p.msg.unknown-post", "There is no such post.");
                 };
                 let emoji = body["emoji"].as_str().filter(|e| !e.is_empty());
-                let reactions: Vec<Value> = self.store.reactors(&post.id, emoji)?.iter().map(|r| json!({ "emoji": r.emoji, "count": r.count, "by": r.by })).collect();
+                let reactions: Vec<Value> = self.store.reactors(&post.id, emoji)?.iter().map(Self::reaction_body).collect();
                 Ok(Outcome::reply(reply_to(message, REACTIONS, json!({ "channel": post.channel, "id": post.id, "reactions": reactions }))))
             }
 
