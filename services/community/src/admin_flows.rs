@@ -395,8 +395,8 @@ impl Community {
         if powers.owner {
             items.push(json!({ "type": "divider" }));
             items.push(json!({ "type": "form", "children": [
-                { "type": "text", "text": "You own this community. Handing it on makes someone else its owner, who can then do anything here, including take you out." },
-                { "type": "text-input", "form-id": "member", "label": "Hand the community to", "placeholder": "Their name, or their DID", "required": true },
+                { "type": "text", "text": "You own this Storm. Handing it on makes someone else its owner, who can then do anything here, including take you out." },
+                { "type": "text-input", "form-id": "member", "label": "Hand the Storm to", "placeholder": "Their name, or their DID", "required": true },
                 button("Hand it on", "hand_over", json!({}))
             ] }));
             events.push("hand_over");
@@ -469,8 +469,8 @@ impl Community {
         if powers.owner {
             items.push(json!({ "type": "divider" }));
             items.push(json!({ "type": "form", "children": [
-                { "type": "text", "text": "You own this community. Handing it on makes someone else its owner, who can then do anything here, including take you out." },
-                { "type": "text-input", "form-id": "member", "label": "Hand the community to", "placeholder": "Their name, or their DID", "required": true },
+                { "type": "text", "text": "You own this Storm. Handing it on makes someone else its owner, who can then do anything here, including take you out." },
+                { "type": "text-input", "form-id": "member", "label": "Hand the Storm to", "placeholder": "Their name, or their DID", "required": true },
                 button("Hand it on", "hand_over", json!({}))
             ] }));
             events.push("hand_over");
@@ -498,7 +498,7 @@ impl Community {
             }
         }
         let mut kept = Vec::new();
-        for (heading, permissions) in [("In the community", COMMUNITY_PERMISSIONS), ("In channels (each channel can change these)", CHANNEL_PERMISSIONS)] {
+        for (heading, permissions) in [("In the Storm", COMMUNITY_PERMISSIONS), ("In channels (each channel can change these)", CHANNEL_PERMISSIONS)] {
             fields.push(json!({ "type": "title", "text": heading }));
             for (name, label) in permissions {
                 let holds = role.permissions.iter().any(|p| p == name);
@@ -817,7 +817,7 @@ impl Community {
             }
             JOIN_GATES_FLOW | ONBOARDING_SETUP_FLOW => {
                 if !powers.has("manage_community") {
-                    return Err(not_allowed("That takes Manage the community."));
+                    return Err(not_allowed("That takes Manage the Storm."));
                 }
                 json!({})
             }
@@ -833,7 +833,7 @@ impl Community {
                     return Err(Refusal::new("template_not_found", "This server shows nothing on the web."));
                 }
                 if !powers.has("manage_community") {
-                    return Err(not_allowed("The community on the web takes Manage the community."));
+                    return Err(not_allowed("The Storm on the web takes Manage the Storm."));
                 }
                 json!({})
             }
@@ -952,7 +952,7 @@ impl Community {
                 let name = line(&input["name"], MAX_ROLE_NAME).ok_or_else(|| refused("A role needs a name."))?;
                 let roles = self.store.roles().map_err(failed)?;
                 if roles.len() >= self.max_roles() {
-                    return Err(refused("This community has as many roles as it can hold."));
+                    return Err(refused("This Storm has as many roles as it can hold."));
                 }
                 if self.role_name_taken(&name, "").map_err(failed)? {
                     return Err(refused("There is a role called that already."));
@@ -1015,10 +1015,10 @@ impl Community {
             }
             (ROLES, "list" | "edit", "hand_over") => {
                 if !powers.owner {
-                    return Err(not_allowed("Only the owner hands the community on."));
+                    return Err(not_allowed("Only the owner hands the Storm on."));
                 }
                 if !self.config.owners.is_empty() {
-                    return Err(refused("This community's owners are set where it is run, not handed on from here."));
+                    return Err(refused("This Storm's owners are set where it is run, not handed on from here."));
                 }
                 let given = input["member"].as_str().unwrap_or_default().trim();
                 let members = self.store.members().map_err(failed)?;
@@ -1033,7 +1033,7 @@ impl Community {
                 }
                 self.store.set_setting("owner", &heir.did).map_err(failed)?;
                 self.audit(now, &flow.owner, "owner.transfer", Some(&heir.did), None);
-                flow.data["note"] = json!(format!("{} owns the community now.", heir.name.clone().unwrap_or_else(|| heir.did.clone())));
+                flow.data["note"] = json!(format!("{} owns the Storm now.", heir.name.clone().unwrap_or_else(|| heir.did.clone())));
                 true
             }
             (AUTOMOD_FLOW, _, _) | (JOIN_GATES_FLOW, _, _) => self.advance_moderation_flow(&mut flow, event, input, now)?,
@@ -1664,7 +1664,7 @@ impl Community {
                     items.push(json!({ "type": "text", "text": welcome }));
                 }
                 if self.rules()?.is_some() {
-                    items.push(json!({ "type": "information", "text": "This community has rules: they are in its menu." }));
+                    items.push(json!({ "type": "information", "text": "This Storm has rules: they are in its menu." }));
                 }
                 items.push(button("Next", "next", json!({})));
                 (Value::Array(items), vec!["next"])
@@ -1728,7 +1728,7 @@ impl Community {
                 let name = line(&input["name"], 40).ok_or_else(|| refused("A category needs a name."))?;
                 let categories = self.store.categories().map_err(failed)?;
                 if categories.len() >= 50 {
-                    return Err(refused("That is as many categories as a community holds."));
+                    return Err(refused("That is as many categories as a Storm holds."));
                 }
                 let id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
                 let position = categories.iter().map(|c| c.position).max().unwrap_or(-1) + 1;

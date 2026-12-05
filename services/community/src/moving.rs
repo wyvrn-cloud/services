@@ -600,10 +600,10 @@ async fn returning(state: &Arc<AppState>, departure: &dyn Departure, received: &
     let store = &state.community.store;
     let refuse = |code: &str, comment: &str| -> anyhow::Result<Option<Value>> { Ok(Some(received.problem_report(code, comment, &[]))) };
     let Some(moved) = store.setting(MOVED_TO_SETTING)?.and_then(|text| serde_json::from_str::<Value>(&text).ok()) else {
-        return refuse("e.p.req.not-moved", "The community hasn't moved away from here.");
+        return refuse("e.p.req.not-moved", "The Storm hasn't moved away from here.");
     };
     if moved["did"].as_str() != Some(sender) {
-        return refuse("e.p.req.not-moved-there", "Only the community, where it moved to, can bring it back.");
+        return refuse("e.p.req.not-moved-there", "Only the Storm, where it moved to, can bring it back.");
     }
     let reply = |kind: &str, body: Value| -> anyhow::Result<Option<Value>> { Ok(Some(received.reply(&format!("{PIURI}/{kind}"), body))) };
     match kind {
@@ -620,10 +620,10 @@ async fn returning(state: &Arc<AppState>, departure: &dyn Departure, received: &
             // The community's keys as they are now: those the DID it moved to lists
             // (they may have changed while it was away).
             let Some(keys) = body.get("identity").and_then(|identity| Identity::from_json(&identity.to_string()).ok()) else {
-                return refuse("e.p.msg.keys-missing", "The community's keys didn't come with it.");
+                return refuse("e.p.msg.keys-missing", "The Storm's keys didn't come with it.");
             };
             if !crate::moving_in::the_communitys(&keys, sender).await? {
-                return refuse("e.p.msg.keys-not-the-communitys", "Those aren't the keys the community has where it moved.");
+                return refuse("e.p.msg.keys-not-the-communitys", "Those aren't the keys the Storm has where it moved.");
             }
             let log = match (body["address_did"].as_str(), body["address_log"].as_str()) {
                 (Some(did), Some(log)) => Some(wyvrn_service::hosted_address::Log { did: did.to_string(), log: log.to_string() }),
@@ -688,7 +688,7 @@ async fn answering(state: &Arc<AppState>, received: &Received, binaries: &mut Bi
     let body = &received.message["body"];
     let refuse = |code: &str, comment: &str| -> anyhow::Result<Option<Value>> { Ok(Some(received.problem_report(code, comment, &[]))) };
     let Some(departure) = state.departure.clone() else {
-        return refuse("e.p.req.not-supported", "This server can't move a community out.");
+        return refuse("e.p.req.not-supported", "This server can't move a Storm out.");
     };
     let store = &state.community.store;
     if kind == "request" {
@@ -705,7 +705,7 @@ async fn answering(state: &Arc<AppState>, received: &Received, binaries: &mut Bi
     if out.state == "handed-off" {
         return match kind.as_str() {
             "complete" => reply("handed-off", handed_off_body(&out)),
-            _ => refuse("e.p.req.handed-off", "The community has moved: there is nothing more to send."),
+            _ => refuse("e.p.req.handed-off", "The Storm has moved: there is nothing more to send."),
         };
     }
     match kind.as_str() {
@@ -801,7 +801,7 @@ fn request(state: &Arc<AppState>, departure: &dyn Departure, received: &Received
     // answered as before (its answer may have been lost); any other is refused.
     if let Some(out) = transfer_kept(store)? {
         if out.state == "handed-off" {
-            return Ok(Some(received.problem_report("e.p.req.handed-off", "The community has moved: there is nothing more to send.", &[])));
+            return Ok(Some(received.problem_report("e.p.req.handed-off", "The Storm has moved: there is nothing more to send.", &[])));
         }
         if out.receiver == sender && out.code == id {
             return manifest_reply(state, received, &out);

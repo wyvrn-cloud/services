@@ -106,8 +106,8 @@ impl Pages for AppState {
     fn pages(&self) -> Vec<Page> {
         vec![Page {
             id: COMMUNITIES,
-            title: "Communities",
-            summary: "Every community kept here; make one, set what it may hold, suspend or remove it.",
+            title: "Storms",
+            summary: "Every Storm kept here; launch one, set what it may hold, suspend or remove it.",
             events: &["create", "suspend", "resume", "delete", "restore", "limits", "move", "handed", "creating", "code", "revoke_code", "backup", "keep"],
         }]
     }
@@ -116,7 +116,7 @@ impl Pages for AppState {
         let host = &self.host;
         let defaults = &host.config.limits;
         let mut items = vec![json!({ "type": "form", "children": [
-            { "type": "text", "text": "Make a community. Its name is its address here (c/<name>/) and at the DID host (community:<name>); its owner is its first admin, who can then hand it on." },
+            { "type": "text", "text": "Launch a Storm. Its name is its address here (c/<name>/) and at the DID host (community:<name>); its owner is its first admin, who can then hand it on." },
             { "type": "text-input", "form-id": "name", "label": "Name (lowercase letters, digits and -)", "value": "" },
             { "type": "text-input", "form-id": "title", "label": "What it is called", "value": "" },
             { "type": "text-input", "form-id": "owner", "label": "Its owner (a DID)", "value": "" },
@@ -126,7 +126,7 @@ impl Pages for AppState {
         // Making a community from the app (creating.rs): who may, and the codes.
         let mode = self.creating_mode();
         items.push(json!({ "type": "form", "children": [
-            { "type": "text", "text": format!("Who may make a community here from their app, as its owner (each up to {}).", host.config.creating.per_owner) },
+            { "type": "text", "text": format!("Who may launch a Storm here from their app, as its owner (each up to {}).", host.config.creating.per_owner) },
             { "type": "drop-down", "form-id": "mode", "label": "Who may make one", "value": mode.as_str(), "options": [
                 { "value": "closed", "label": "Only you, here" },
                 { "value": "codes", "label": "Whoever has a code you hand out" },
@@ -136,7 +136,7 @@ impl Pages for AppState {
         ]}));
         if mode == crate::creating::Mode::Codes {
             items.push(json!({ "type": "form", "children": [
-                { "type": "text-input", "form-id": "uses", "label": "A new code, good for how many communities", "value": "1" },
+                { "type": "text-input", "form-id": "uses", "label": "A new code, good for how many Storms", "value": "1" },
                 { "type": "text-input", "form-id": "note", "label": "For whom (only you see this)", "value": "" },
                 button("Make a code", "code", json!({})),
             ]}));
@@ -153,7 +153,7 @@ impl Pages for AppState {
         ) }));
         let records = host.registry.all()?;
         if records.is_empty() {
-            items.push(json!({ "type": "text", "text": "No communities yet." }));
+            items.push(json!({ "type": "text", "text": "No Storms yet." }));
         }
         for record in records {
             let mut what = format!("{} · {} · {} · {} · owner {}", record.name, record.title, record.state.as_str(), record.storage.as_str(), short(&record.owner));
@@ -265,9 +265,9 @@ impl Pages for AppState {
                 self.set_creating_mode(mode).map_err(failed)?;
                 tracing::info!(mode = mode.as_str(), by = %admin, "who may make a community here changed");
                 return Ok(Some(match mode {
-                    crate::creating::Mode::Closed => "Only host admins make communities here now.".to_string(),
-                    crate::creating::Mode::Codes => "Whoever has a code may make a community now. Make codes below.".to_string(),
-                    crate::creating::Mode::Anyone => "Anyone may make a community here now.".to_string(),
+                    crate::creating::Mode::Closed => "Only host admins launch Storms here now.".to_string(),
+                    crate::creating::Mode::Codes => "Whoever has a code may launch a Storm now. Make codes below.".to_string(),
+                    crate::creating::Mode::Anyone => "Anyone may launch a Storm here now.".to_string(),
                 }));
             }
             "code" => {
@@ -275,7 +275,7 @@ impl Pages for AppState {
                 // Ten letters and digits from a fresh UUID's randomness: easy to read out, hard to guess.
                 let code: String = uuid::Uuid::new_v4().simple().to_string().chars().filter(|c| c.is_ascii_alphanumeric()).take(10).collect::<String>().to_uppercase();
                 host.registry.add_code(&code, uses, field(input, "note"), admin, now).map_err(failed)?;
-                return Ok(Some(format!("A code: {code}. Hand it to whoever is to make a community.")));
+                return Ok(Some(format!("A code: {code}. Hand it to whoever is to launch a Storm.")));
             }
             "revoke_code" => {
                 host.registry.revoke_code(field(input, "code")).map_err(failed)?;
@@ -306,7 +306,7 @@ impl Pages for AppState {
             tracing::info!(community = %record.name, owner = %record.owner, by = %admin, "made a community from an admin page");
             return Ok(Some(format!("{} is made, at {}c/{}/.", record.name, host.config.server.public_url, record.name)));
         }
-        let record = host.registry.get(&name).map_err(failed)?.ok_or_else(|| format!("There is no community called {name:?}."))?;
+        let record = host.registry.get(&name).map_err(failed)?.ok_or_else(|| format!("There is no Storm called {name:?}."))?;
         let said = match event {
             "suspend" => {
                 host.set_state(&name, State::Suspended, None).map_err(failed)?;

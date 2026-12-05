@@ -15,7 +15,7 @@ path = "data/identity.json"
 path = "data/community.sqlite"
 
 [community]
-name = "A community"
+name = "A Storm"
 description = ""
 # Who is let in. Nobody else is answered. An admin can also let people in, and
 # make other admins, from their app; the lists here are added to what the

@@ -199,7 +199,7 @@ impl Community {
                 }
             }
             if blocked {
-                let mut report = problem(message, "e.p.msg.automod", "This community's AutoMod doesn't let that be posted.");
+                let mut report = problem(message, "e.p.msg.automod", "This Storm's AutoMod doesn't let that be posted.");
                 report["body"]["args"] = json!({ "rule": rule_name });
                 outcome.reply = Some(report);
                 return Ok(Verdict::Stopped(outcome));

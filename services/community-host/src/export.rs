@@ -110,14 +110,14 @@ pub struct MoveOut {
 
 impl Pages for MoveOut {
     fn pages(&self) -> Vec<Page> {
-        vec![Page { id: MOVE_OUT, title: "Move to your own server", summary: "Take this community to a server you run, keeping its members, posts and address.", events: &["begin", "export", "cancel", "code"] }]
+        vec![Page { id: MOVE_OUT, title: "Move to your own server", summary: "Take this Storm to a server you run, keeping its members, posts and address.", events: &["begin", "export", "cancel", "code"] }]
     }
 
     fn view(&self, _page: &str, _owner: &str, now: i64) -> anyhow::Result<Vec<Value>> {
         let Some(host) = self.host.upgrade() else { return Ok(vec![]) };
         let Some(record) = host.registry.get(&self.community)? else { return Ok(vec![]) };
         let address = host.address(&self.community)?.map(|address| address.did_web);
-        let mut items = vec![json!({ "type": "text", "text": "Your community can move to a server you run yourself (wyvrn-community), and stay the same community: its members, channels, posts, roles and address go with it, and members' apps follow it without doing anything." })];
+        let mut items = vec![json!({ "type": "text", "text": "Your Storm can move to a server you run yourself (wyvrn-community), and stay the same Storm: its members, channels, posts, roles and address go with it, and members' apps follow it without doing anything." })];
         // A move server to server (community-move/1.0), with a code: what it stands at.
         let tenant = host.loaded(&self.community);
         let store = tenant.as_ref().map(|tenant| &tenant.state.community.store);
@@ -127,7 +127,7 @@ impl Pages for MoveOut {
             Standing::Active => {
                 items.push(json!({ "type": "text", "text": "While it moves it is read-only here: people can read it, and nobody can post or change anything, until your server takes over. You can call it off until then." }));
                 items.push(button("Begin moving", "begin", json!({})));
-                items.push(json!({ "type": "text", "text": "Or let your server take it straight from here: make a migration code, and start your server (wyvrn-community) with COMMUNITY_MOVE_CODE set to it. Nothing changes here until your server uses the code; then it is read-only here while everything is sent, and once your server has it all, this copy stays read-only for a while, saying where the community went." }));
+                items.push(json!({ "type": "text", "text": "Or let your server take it straight from here: make a migration code, and start your server (wyvrn-community) with COMMUNITY_MOVE_CODE set to it. Nothing changes here until your server uses the code; then it is read-only here while everything is sent, and once your server has it all, this copy stays read-only for a while, saying where the Storm went." }));
                 if code_out {
                     items.push(json!({ "type": "information", "text": "A migration code is out, not yet used. A new one replaces it." }));
                     items.push(button("Forget the code", "cancel", json!({})));
@@ -174,7 +174,7 @@ impl Pages for MoveOut {
             tracing::error!(community = %self.community, error = %format!("{error:#}"), "moving out failed");
             format!("That didn't work: {error}")
         };
-        let record = host.registry.get(&self.community).map_err(failed)?.ok_or("This community is gone.")?;
+        let record = host.registry.get(&self.community).map_err(failed)?.ok_or("This Storm is gone.")?;
         let said = match (event, record.state) {
             ("begin", Standing::Active) => {
                 host.set_state(&self.community, Standing::Moving, None).map_err(failed)?;
@@ -207,7 +207,7 @@ impl Pages for MoveOut {
                 let code = tokio::task::block_in_place(|| host.move_code(&self.community, wyvrn_community::moving::CODE_FOR)).map_err(failed)?;
                 tracing::info!(community = %self.community, by = %owner, "the owner made a migration code");
                 return Ok(Some(format!(
-                    "Your migration code, good for an hour and once (it isn't shown again; whoever holds it can move the community):\n\n{}\n\nStart your server with COMMUNITY_MOVE_CODE set to it.",
+                    "Your migration code, good for an hour and once (it isn't shown again; whoever holds it can move the Storm):\n\n{}\n\nStart your server with COMMUNITY_MOVE_CODE set to it.",
                     code.text()
                 )));
             }

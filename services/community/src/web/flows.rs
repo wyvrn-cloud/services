@@ -184,7 +184,7 @@ impl Community {
             items.push(json!({ "type": "text", "text": note }));
         }
         if flow.state == "add" {
-            items.push(json!({ "type": "text", "text": "A website that may sign members in with this community. It is shown to them as verified, since you added it." }));
+            items.push(json!({ "type": "text", "text": "A website that may sign members in with this Storm. It is shown to them as verified, since you added it." }));
             items.push(json!({ "type": "form", "children": [
                 { "type": "text-input", "form-id": "name", "label": "Its name, as members are shown it", "value": "" },
                 { "type": "text-area", "form-id": "redirect_uris", "label": "Where it is sent back to: exact addresses, one a line (https://, or http://localhost for testing)", "value": "" },
@@ -197,7 +197,7 @@ impl Community {
         let theme = Theme::load(&self.store);
         let css = self.store.setting(super::CSS)?.unwrap_or_default();
         let url = self.web_url.clone().unwrap_or_default();
-        items.push(json!({ "type": "text", "text": format!("The community's page is at {url}. Whether it is on, and who sees who is in voice, are in the community's settings; this is how it looks, and the websites members sign in to with it.") }));
+        items.push(json!({ "type": "text", "text": format!("The Storm's page is at {url}. Whether it is on, and who sees who is in voice, are in the Storm's settings; this is how it looks, and the websites members sign in to with it.") }));
         let colour_input = |id: &str, label: &str, value: &str| json!({ "type": "text-input", "form-id": id, "format": "color", "label": label, "value": value });
         let fonts: Vec<Value> = FONTS.iter().map(|(id, label, _)| json!({ "value": id, "label": label })).collect();
         items.push(json!({ "type": "form", "children": [
@@ -219,12 +219,12 @@ impl Community {
             { "type": "check-box", "form-id": "dynamic", "label": "Websites may register themselves (shown to members as unverified)", "value": self.store.setting(super::DYNAMIC)?.as_deref() == Some("1") },
             { "type": "check-box", "form-id": "indieauth", "label": "Websites may be known by their address, IndieAuth (shown as unverified)", "value": self.store.setting(super::INDIEAUTH)?.as_deref() == Some("1") },
             { "type": "title", "text": "Pictures from other sites" },
-            { "type": "check-box", "form-id": "outside_pictures", "label": "Show pictures linked from other sites (an image's address, a GIF from Tenor or Giphy) in public posts, fetched through the community, so visitors' browsers still contact only this site", "value": super::outside_pictures(&self.store) },
+            { "type": "check-box", "form-id": "outside_pictures", "label": "Show pictures linked from other sites (an image's address, a GIF from Tenor or Giphy) in public posts, fetched through the Storm, so visitors' browsers still contact only this site", "value": super::outside_pictures(&self.store) },
             button("Save", "save", json!({})),
         ] }));
         // The widget, for a website to show the community (`widget`, framable by any site).
         items.push(json!({ "type": "title", "text": "The widget" }));
-        items.push(json!({ "type": "text", "text": "A website can show the community's name, who is here and its public channels, with a way to join, by putting this in its page. Add ?channel=<a public channel's id> after widget to show that channel's newest posts." }));
+        items.push(json!({ "type": "text", "text": "A website can show the Storm's name, who is here and its public channels, with a way to enter it, by putting this in its page. Add ?channel=<a public channel's id> after widget to show that channel's newest posts." }));
         items.push(json!({ "type": "text", "copyable": true, "label": "To put in a page", "text": widget_snippet(&url, &self.changed().name.clone().unwrap_or_else(|| self.config.name.clone())) }));
         items.push(json!({ "type": "title", "text": "Websites" }));
         let clients = self.store.clients()?;
@@ -338,7 +338,7 @@ impl Community {
 
     /// The `signed-in-sites` workflow's list.
     pub fn sites_flow_ui(&self, flow: &Flow) -> anyhow::Result<(Value, Vec<&'static str>)> {
-        let mut items = vec![json!({ "type": "title", "text": "Websites you sign in to with this community" })];
+        let mut items = vec![json!({ "type": "title", "text": "Websites you sign in to with this Storm" })];
         if let Some(note) = flow.data["note"].as_str() {
             items.push(json!({ "type": "text", "text": note }));
         }

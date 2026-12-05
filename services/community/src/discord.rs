@@ -458,13 +458,13 @@ impl Community {
         let mut unmapped_permissions: BTreeSet<&str> = BTreeSet::new();
 
         // The community itself: its name and what it says of itself.
-        let name = guild["name"].as_str().or(template["name"].as_str()).unwrap_or("A community");
-        let want = json!({ "name": line(&json!(name), 100).unwrap_or_else(|| "A community".into()), "description": guild["description"].as_str().or(template["description"].as_str()).unwrap_or_default() });
+        let name = guild["name"].as_str().or(template["name"].as_str()).unwrap_or("A Storm");
+        let want = json!({ "name": line(&json!(name), 100).unwrap_or_else(|| "A Storm".into()), "description": guild["description"].as_str().or(template["description"].as_str()).unwrap_or_default() });
         let changed = self.changed();
         let here = json!({ "name": changed.name.unwrap_or_else(|| self.config.name.clone()), "description": changed.description.unwrap_or_else(|| self.config.description.clone()) });
         let record = self.store.imported("community")?.into_iter().next();
         let (take, conflicts) = compare(&want, &here, record.as_ref().map(|r| &r.applied), &[]);
-        plan.items.push(Planned { kind: "community", source_id: "guild".into(), source: json!({ "name": name, "description": guild["description"] }), label: "The community".into(), local: Some("community".into()), record, want, here: Some(here), take, conflicts, deleted_here: false });
+        plan.items.push(Planned { kind: "community", source_id: "guild".into(), source: json!({ "name": name, "description": guild["description"] }), label: "The Storm".into(), local: Some("community".into()), record, want, here: Some(here), take, conflicts, deleted_here: false });
         for (field, says) in [
             ("verification_level", "Verification level (who may post, by how long they have been there)"),
             ("explicit_content_filter", "Discord's filter of explicit images"),
@@ -696,7 +696,7 @@ impl Community {
             // One of a kind this community's host turned off isn't made.
             let wanted = wanted_kind(&want);
             if local.is_none() && self.kind_off(wanted) {
-                miss(format!("{} channels: whoever hosts this community has turned them off", capitalised(wanted)));
+                miss(format!("{} channels: whoever hosts this Storm has turned them off", capitalised(wanted)));
                 continue;
             }
             let deleted_here = record.is_some() && local.is_none();
@@ -898,12 +898,12 @@ impl Community {
         let mut said = Vec::new();
         if new("channel") > room {
             said.push(format!(
-                "This community may have {} channels and has {open}, so only {room} of the template's {} new channels can be made: the first ones, in the template's order. Whoever hosts the community can let it have more; then import the template again and the rest come over.",
+                "This Storm may have {} channels and has {open}, so only {room} of the template's {} new channels can be made: the first ones, in the template's order. Whoever hosts the Storm can let it have more; then import the template again and the rest come over.",
                 self.config.max_channels, new("channel")
             ));
         }
         if new("role") > roles_room {
-            said.push(format!("A community may have {} roles, so only {roles_room} of the template's {} new roles can be made.", self.max_roles(), new("role")));
+            said.push(format!("A Storm may have {} roles, so only {roles_room} of the template's {} new roles can be made.", self.max_roles(), new("role")));
         }
         (!said.is_empty()).then(|| said.join(" "))
     }
@@ -1049,12 +1049,12 @@ impl Community {
         let mut report = format!("From “{name}”: {made} made, {changed} changed, {removed} removed.");
         if no_room_channels > 0 {
             report.push_str(&format!(
-                " {no_room_channels} channels weren't made: this community may have only {} channels. Once it may have more, import the template again and they come over.",
+                " {no_room_channels} channels weren't made: this Storm may have only {} channels. Once it may have more, import the template again and they come over.",
                 self.config.max_channels
             ));
         }
         if no_room_roles > 0 {
-            report.push_str(&format!(" {no_room_roles} roles weren't made: a community may have only {} roles.", self.max_roles()));
+            report.push_str(&format!(" {no_room_roles} roles weren't made: a Storm may have only {} roles.", self.max_roles()));
         }
         Ok(report)
     }

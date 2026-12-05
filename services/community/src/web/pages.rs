@@ -1799,7 +1799,7 @@ async fn widget(State(state): State<Arc<AppState>>, Query(asked): Query<WidgetAs
         .collect();
     let recent_heading = body["recent"]["channel"].as_str().map(|c| format!("<div class=\"s\">Lately in #{}</div>", escape(c))).unwrap_or_default();
     let html = format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{name}</title><style>{style}</style></head><body><div class=\"w\"><div class=\"h\">{icon}<div><div class=\"n\">{name}</div><div class=\"s\">{online} online · {voice} in voice</div></div></div><a class=\"j\" href=\"{join}\" target=\"_blank\" rel=\"noopener\">Join in Wyvrn</a><ul>{channels}</ul>{recent_heading}<ul>{posts}</ul><div class=\"s\"><a href=\"{url}\" target=\"_blank\" rel=\"noopener\">Open on the web</a></div></div></body></html>",
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{name}</title><style>{style}</style></head><body><div class=\"w\"><div class=\"h\">{icon}<div><div class=\"n\">{name}</div><div class=\"s\">{online} online · {voice} in voice</div></div></div><a class=\"j\" href=\"{join}\" target=\"_blank\" rel=\"noopener\">Enter the Storm in Wyvrn</a><ul>{channels}</ul>{recent_heading}<ul>{posts}</ul><div class=\"s\"><a href=\"{url}\" target=\"_blank\" rel=\"noopener\">Open on the web</a></div></div></body></html>",
         name = text(&body["name"]),
         style = WIDGET_STYLE,
         online = body["online"],

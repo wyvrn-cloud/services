@@ -235,9 +235,9 @@ impl Pages for OwnBucketPage {
     fn act(&self, _page: &str, event: &str, input: &Value, owner: &str, now: i64) -> Result<Option<String>, String> {
         let host = self.host.upgrade().ok_or("The host is stopping.")?;
         if !host.config.storage.own_buckets {
-            return Err("This host doesn't take buckets of communities' own.".into());
+            return Err("This host doesn't take buckets of Storms' own.".into());
         }
-        let record = host.registry.get(&self.community).map_err(|e| e.to_string())?.ok_or("There is no such community.")?;
+        let record = host.registry.get(&self.community).map_err(|e| e.to_string())?.ok_or("There is no such Storm.")?;
         let failed = |error: anyhow::Error| {
             tracing::warn!(community = %self.community, %error, "a community's own bucket");
             error.to_string()

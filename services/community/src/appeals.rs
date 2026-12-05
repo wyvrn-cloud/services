@@ -305,7 +305,7 @@ impl Community {
         let powers = self.powers(sender)?;
         if message_type == SET_APPEALS {
             if !powers.has("manage_community") {
-                return refuse(message, "e.p.trust.not-authorized", "That takes Manage community.").map(Some);
+                return refuse(message, "e.p.trust.not-authorized", "That takes Manage the Storm.").map(Some);
             }
             if let Some(on) = body["on"].as_bool() {
                 self.store.set_setting("appeals", if on { "on" } else { "off" })?;

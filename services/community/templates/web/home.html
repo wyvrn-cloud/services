@@ -6,7 +6,7 @@
     <h1>{{ site.name }}</h1>
     {% if !site.description.is_empty() %}<p class="lede">{{ site.description }}</p>{% endif %}
     <p class="facts"><span>{{ members }} {% if members == 1 %}member{% else %}members{% endif %}</span>{% if public_count > 0 %}<span>{{ public_count }} {% if public_count == 1 %}channel{% else %}channels{% endif %} to read</span>{% endif %}</p>
-    <p class="cta"><a class="button primary" href="{{ site.in_app }}">Join in Wyvrn</a></p>
+    <p class="cta"><a class="button primary" href="{{ site.in_app }}">Enter this Storm in Wyvrn</a></p>
   </div>
 </section>
 {% for group in groups %}

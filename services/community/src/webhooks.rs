@@ -241,7 +241,7 @@ fn hook_for(community: &Community, id: &str, token: &str) -> Result<Webhook, Res
     // it (WYV-20): it posts as they allowed, and they no longer may.
     let now = crate::gates::now();
     if !community.maker_here(&hook.created_by, now) {
-        return Err(problem(StatusCode::FORBIDDEN, 50013, "This webhook is paused: whoever made it is no longer in the community. An admin can make it again."));
+        return Err(problem(StatusCode::FORBIDDEN, 50013, "This webhook is paused: whoever made it is no longer in the Storm. An admin can make it again."));
     }
     Ok(hook)
 }
@@ -294,13 +294,13 @@ fn keep_files(community: &Community, hook: &Webhook, sent: &Sent, now: i64) -> R
         return Ok((attachments, by_name));
     }
     let Some(files) = &community.files else {
-        return Err(problem(StatusCode::BAD_REQUEST, 50035, "This community keeps no files."));
+        return Err(problem(StatusCode::BAD_REQUEST, 50035, "This Storm keeps no files."));
     };
     // Nothing more where the community has used all its host gives it (WYV-20).
     let room = community.config.max_store_bytes;
     let adding: u64 = sent.files.iter().map(|(_, _, _, bytes)| bytes.len() as u64).sum();
     if room > 0 && community.used_bytes.load(std::sync::atomic::Ordering::Relaxed) + adding > room {
-        return Err(problem(StatusCode::PAYLOAD_TOO_LARGE, 40005, "This community has used all the room its host gives it."));
+        return Err(problem(StatusCode::PAYLOAD_TOO_LARGE, 40005, "This Storm has used all the room its host gives it."));
     }
     // What each was said to be: `attachments: [{ id, description }]`, `id` the n of `files[n]`.
     let described: Vec<&Value> = sent.payload["attachments"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
@@ -457,7 +457,7 @@ fn post_sent(state: &Arc<AppState>, hook: &Webhook, sent: Sent, query: &ExecuteQ
         Err(_) => return problem(StatusCode::INTERNAL_SERVER_ERROR, 0, "Something went wrong."),
     }
     if community.moving().unwrap_or(false) {
-        return problem(StatusCode::FORBIDDEN, 50001, "This community is moving, and takes no posts until it has.");
+        return problem(StatusCode::FORBIDDEN, 50001, "This Storm is moving, and takes no posts until it has.");
     }
     let content: String = sent.payload["content"].as_str().unwrap_or_default().trim().chars().collect();
     if content.chars().count() > MAX_CONTENT {
