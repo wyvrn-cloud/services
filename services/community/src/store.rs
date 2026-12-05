@@ -3370,7 +3370,18 @@ impl Store {
     /// Every channel: open ones first, then in no category, then by category, each
     /// group in the order set (a channel never placed last, oldest first).
     pub fn channels(&self) -> Result<Vec<Channel>> {
-        let mut channels = self.db.lock().query(&format!("SELECT {CHANNEL_COLUMNS} FROM channels WHERE {NOT_TRASHED} ORDER BY closed, created_at, id"), params![], channel_from)?;
+        self.channels_where("")
+    }
+
+    /// The voice channels (those with voice settings), in the same order: what is
+    /// asked every 25 s on each live connection (presence), read without every
+    /// other channel.
+    pub fn voice_channels(&self) -> Result<Vec<Channel>> {
+        self.channels_where(" AND EXISTS (SELECT 1 FROM channel_voice WHERE channel_voice.channel = channels.id)")
+    }
+
+    fn channels_where(&self, and: &str) -> Result<Vec<Channel>> {
+        let mut channels = self.db.lock().query(&format!("SELECT {CHANNEL_COLUMNS} FROM channels WHERE {NOT_TRASHED}{and} ORDER BY closed, created_at, id"), params![], channel_from)?;
         let categories = self.categories()?;
         let rank = |channel: &Channel| {
             let category = channel.category.as_ref().and_then(|id| categories.iter().find(|c| c.id == *id)).map_or(-1, |c| c.position);
