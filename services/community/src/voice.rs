@@ -242,7 +242,7 @@ impl Rooms {
     /// still be joined, whoever holds it now.
     fn token_of_an_open_room(&self, community: &Community, token: &str) -> bool {
         let Some((id, _)) = token.strip_prefix(self.token_prefix.as_str()).and_then(|rest| rest.split_once('.')) else { return false };
-        let Ok(channels) = community.store.channels() else { return false };
+        let Ok(channels) = community.store.voice_channels() else { return false };
         channels.iter().filter(|channel| channel.voice.is_some() && !channel.closed && !community.channel_off(channel)).any(|channel| self.token_for(id, &channel.id) == token)
     }
 }
@@ -640,7 +640,7 @@ impl Rooms {
                 }
                 let channels: Vec<Value> = community
                     .store
-                    .channels()?
+                    .voice_channels()?
                     .iter()
                     .filter(|channel| channel.voice.is_some() && !channel.closed)
                     .filter(|channel| community.sees_id(sender, &channel.id).unwrap_or(false))
