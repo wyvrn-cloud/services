@@ -11,6 +11,7 @@ publish.workspace = true
 wyvrn-service = { workspace = true }
 didcomm-agent = { workspace = true }
 anyhow = { workspace = true }
+base64 = { workspace = true }
 axum = { workspace = true }
 futures-util = "0.3"
 reqwest = { workspace = true, features = ["json", "multipart"] }

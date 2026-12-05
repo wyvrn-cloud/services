@@ -210,6 +210,14 @@ impl World {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        // It said its name with its picture, and the community took them.
+        for _ in 0..50 {
+            if store.member(&bridge.agent.did()).unwrap().and_then(|m| m.name).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(store.member(&bridge.agent.did()).unwrap().and_then(|m| m.name).as_deref(), Some("Discord bridge"));
         let bot_id = store.member_id(&bridge.agent.did(), 1).unwrap();
         admin.ask(&format!("{C}approve-bot"), json!({ "member": bot_id, "approved": true })).await;
         admin.ask(&format!("{C}set-member"), json!({ "did": bridge.agent.did(), "role": "admin" })).await;

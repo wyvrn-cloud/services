@@ -66,6 +66,8 @@ pub struct Bridge {
     /// What the bridge says it is, in a community.
     pub name: String,
     pub description: String,
+    /// Its picture there: Discord's logo unless the settings name another.
+    pub picture: Option<wyvrn_service::profile::Picture>,
     /// The bot's own user id and application id, once the gateway said.
     pub me: RwLock<Option<String>>,
     pub application: RwLock<Option<String>>,
@@ -243,6 +245,13 @@ fn server_permissions(guild: &str, member_roles: &[&str], roles: &[Value]) -> u6
         .fold(0, |all, p| all | p)
 }
 
+/// The bridge's own picture: Discord's logo (simple-icons, CC0), white on
+/// Discord's blurple, so that it stands out among a community's members.
+pub fn default_picture() -> wyvrn_service::profile::Picture {
+    use base64::Engine;
+    wyvrn_service::profile::Picture { media_type: "image/png".into(), base64: base64::engine::general_purpose::STANDARD.encode(include_bytes!("../assets/discord-bridge.png")) }
+}
+
 impl Bridge {
     pub fn new(agent: Agent, store: Store, discord: Option<Discord>, name: &str, description: &str) -> Self {
         Self {
@@ -253,6 +262,7 @@ impl Bridge {
             http: crate::files::client(),
             name: name.to_string(),
             description: description.to_string(),
+            picture: Some(default_picture()),
             me: RwLock::new(None),
             application: RwLock::new(None),
             communities: Mutex::new(HashMap::new()),
@@ -291,14 +301,53 @@ impl Bridge {
         Ok(answer.message["body"].clone())
     }
 
-    /// The bridge's profile in a community: a bot, with its admin page.
+    /// Another picture than Discord's logo, or none.
+    pub fn with_picture(mut self, picture: Option<wyvrn_service::profile::Picture>) -> Self {
+        self.picture = picture;
+        self
+    }
+
+    /// The bridge's profile in a community: a bot, with its admin page. Its
+    /// picture, if it has one, is the attachment [`Self::profile_attachments`]
+    /// gives (user-profile/1.0's `displayPicture`).
     pub fn profile(&self) -> Value {
         json!({ "profile": {
             "displayName": self.name,
             "description": self.description,
+            "displayPicture": if self.picture.is_some() { json!("#picture") } else { Value::Null },
             "bot": true,
             "admin_pages": [{ "id": crate::pages::PAGE, "name": "Discord", "section": "bridges", "description": "Pair this community's channels with a Discord server's." }]
         } })
+    }
+
+    /// The attachments [`Self::profile`] names: its picture.
+    pub fn profile_attachments(&self) -> Value {
+        match &self.picture {
+            Some(picture) => json!([{ "id": "picture", "media_type": picture.media_type, "data": { "base64": picture.base64 } }]),
+            None => json!([]),
+        }
+    }
+
+    /// The whole user-profile/1.0 `profile` message, picture and all.
+    pub fn profile_message(&self) -> Value {
+        json!({ "type": PROFILE, "id": uuid::Uuid::new_v4().to_string(), "body": self.profile(), "attachments": self.profile_attachments() })
+    }
+
+    /// Tells every community it is in who it is now: at start, so that a changed
+    /// name, description or picture reaches the communities it joined before.
+    pub async fn tell_profile(&self) {
+        let communities = match self.store.communities() {
+            Ok(communities) => communities,
+            Err(error) => {
+                tracing::warn!(%error, "couldn't read the communities to tell them the profile");
+                return;
+            }
+        };
+        for (community, _) in communities {
+            if let Err(error) = self.agent.send(&community, &self.profile_message()).await {
+                tracing::info!(%community, error = format!("{error:#}"), "couldn't tell a community the profile");
+            }
+        }
     }
 
     /// Joins a community (with an invite's code, if one), agreeing to its rules as
@@ -316,7 +365,7 @@ impl Bridge {
                 "community" => {
                     self.store.joined(community, said["body"]["name"].as_str(), now())?;
                     self.took_community(community, &said["body"]);
-                    self.agent.send(community, &json!({ "type": PROFILE, "id": uuid::Uuid::new_v4().to_string(), "body": self.profile() })).await?;
+                    self.agent.send(community, &self.profile_message()).await?;
                     return Ok(true);
                 }
                 "waiting" => {
@@ -1116,5 +1165,22 @@ mod tests {
         assert!(is_unicode_emoji("❤️"));
         assert!(!is_unicode_emoji(":wave:"));
         assert!(!is_unicode_emoji("pepe"));
+    }
+
+    /// The profile it sends is one a community reads, picture and all, with the
+    /// same reader the community server uses (user-profile/1.0's `displayPicture`).
+    #[test]
+    fn its_profile_carries_its_name_and_picture_as_a_community_reads_them() {
+        use wyvrn_service::profile::{Change, Field};
+        let agent = didcomm_agent::Agent::with_endpoint(didcomm_agent::Identity::generate().unwrap(), "http://127.0.0.1:1/").unwrap();
+        let bridge = super::Bridge::new(agent, crate::store::Store::scratch().unwrap(), None, "Discord Bridge", "An unofficial bridge");
+        let message = bridge.profile_message();
+        assert_eq!(message["body"]["profile"]["bot"], true);
+        let change = Change::read(&message).unwrap();
+        assert_eq!(change.name, Field::Set("Discord Bridge".to_string()));
+        match change.picture {
+            Field::Set(read) => assert_eq!(read.media_type, "image/png"),
+            other => panic!("no picture: {other:?}"),
+        }
     }
 }

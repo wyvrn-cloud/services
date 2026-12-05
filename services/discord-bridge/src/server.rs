@@ -63,7 +63,9 @@ impl Service for BridgeService {
             return Ok(Some(received.reply(&answer_type, answer)));
         }
         if message_type == REQUEST_PROFILE {
-            return Ok(Some(received.reply(PROFILE, bridge.profile())));
+            let mut told = received.reply(PROFILE, bridge.profile());
+            told["attachments"] = bridge.profile_attachments();
+            return Ok(Some(told));
         }
         // What is posted, in the order it comes, apart from the answer to it.
         let bridge = bridge.clone();

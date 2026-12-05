@@ -64,7 +64,13 @@ which post is which message.
 `config/default.toml`, and the environment over it: `BRIDGE_BIND`,
 `BRIDGE_PUBLIC_URL`, `BRIDGE_DID_METHOD` (`web` for a public one),
 `BRIDGE_DISCORD_API`, `BRIDGE_DISCORD_CDN`, `BRIDGE_DATABASE_URL` (MySQL or MariaDB instead of SQLite),
-`BRIDGE_PROFILE_NAME`, `BRIDGE_PROFILE_DESCRIPTION`, and `DISCORD_BOT_TOKEN`.
+`BRIDGE_PROFILE_NAME`, `BRIDGE_PROFILE_DESCRIPTION`, `BRIDGE_PROFILE_PICTURE` (a PNG,
+JPEG, WebP or GIF file of at most 200 KB), and `DISCORD_BOT_TOKEN`.
+
+In a community the bridge is "Discord Bridge", says it is an unofficial bridge
+between the community and a Discord server, and has Discord's logo (from
+simple-icons, CC0) as its picture, unless those settings say otherwise. It tells
+every community it is in its profile each time it starts.
 
 ## Not yet
 
