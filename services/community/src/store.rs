@@ -350,6 +350,10 @@ pub struct Thread {
     pub last_at: Option<i64>,
     /// Who posted last (a DID).
     pub last_by: Option<String>,
+    /// Their name, where they are someone a post was brought in for from
+    /// elsewhere (Discord), no member to be named by: their name there, or
+    /// where from when no post of theirs says one.
+    pub last_by_name: Option<String>,
     /// Listed first, in a forum.
     pub sticky: bool,
     /// Only those who manage posts post in it.
@@ -3705,6 +3709,7 @@ impl Store {
                     count: 0,
                     last_at: None,
                     last_by: None,
+                    last_by_name: None,
                     sticky: row.get::<Option<i64>>(5)?.unwrap_or(0) != 0,
                     locked: row.get::<Option<i64>>(6)?.unwrap_or(0) != 0,
                     section: row.get(7)?,
@@ -3717,6 +3722,7 @@ impl Store {
         for mut thread in threads {
             if let Some(tally) = tallies.remove(&thread.id) {
                 (thread.count, thread.last_at, thread.last_by) = (tally.count, tally.last_at, tally.last_by);
+                thread.last_by_name = Self::imported_name(&mut db, thread.last_by.as_deref())?;
             }
             if let Some(n) = at(&thread.id) {
                 posts[n].grew = Some(thread);
@@ -3902,6 +3908,7 @@ impl Store {
                     count: 0,
                     last_at: None,
                     last_by: None,
+                    last_by_name: None,
                     sticky: row.get::<Option<i64>>(5)?.unwrap_or(0) != 0,
                     locked: row.get::<Option<i64>>(6)?.unwrap_or(0) != 0,
                     section: row.get(7)?,
@@ -3912,6 +3919,7 @@ impl Store {
         let Some(mut thread) = found else { return Ok(None) };
         if let Some(tally) = Self::thread_tallies(&mut db, std::slice::from_ref(&thread.id))?.remove(&thread.id) {
             (thread.count, thread.last_at, thread.last_by) = (tally.count, tally.last_at, tally.last_by);
+            thread.last_by_name = Self::imported_name(&mut db, thread.last_by.as_deref())?;
         }
         Ok(Some(thread))
     }
@@ -4011,6 +4019,15 @@ impl Store {
             }
         }
         Ok((threads.len(), authors.len(), sections))
+    }
+
+    /// What to call `did`, where it is someone a post was brought in for from
+    /// Discord (no member): the name the newest of their posts says, else "Discord".
+    fn imported_name(db: &mut wyvrn_service::db::Session<'_>, did: Option<&str>) -> Result<Option<String>> {
+        let Some(did) = did.filter(|did| did.starts_with(crate::discord_history::AUTHOR_PREFIX)) else { return Ok(None) };
+        let named: Option<String> =
+            db.query_row("SELECT author_name FROM posts WHERE author_did = ?1 AND author_name IS NOT NULL ORDER BY serial DESC LIMIT 1", params![did], |row| row.get(0))?;
+        Ok(Some(named.unwrap_or_else(|| "Discord".to_string())))
     }
 
     /// The threads `ids`' counts, kept or else worked out (and then kept).

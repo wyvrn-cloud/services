@@ -1115,6 +1115,11 @@ impl Community {
                 }
                 if let Some(last_by) = &thread.last_by {
                     grew["last_by"] = json!(last_by);
+                    // Someone a post was brought in from elsewhere for (Discord), and
+                    // so no member to be named by: their name there, else where from.
+                    if let Some(name) = &thread.last_by_name {
+                        grew["last_by_name"] = json!(name);
+                    }
                 }
             }
             if thread.sticky {

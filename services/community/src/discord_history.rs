@@ -2095,7 +2095,10 @@ mod tests {
         write(&store, &post, &games, &ctx(&dir), |_, _| {}).unwrap();
         let root = store.post_by_id("discord-60").unwrap().unwrap();
         assert_eq!((root.thread.as_deref(), root.extra.as_ref().unwrap()["title"].as_str()), (None, Some("Forum Rules")));
-        assert_eq!(store.thread("discord-60").unwrap().unwrap().count, 1);
+        let forum_thread = store.thread("discord-60").unwrap().unwrap();
+        assert_eq!(forum_thread.count, 1);
+        // Who answered last is no member, but named as they were there (not "New member").
+        assert_eq!((forum_thread.last_by.as_deref(), forum_thread.last_by_name.as_deref()), (Some(format!("{AUTHOR_PREFIX}111").as_str()), Some("Ann")));
         // A thread whose first post isn't anywhere: one to grow from, named for it.
         let lost = export("70", "GuildPublicThread", "lost start", Some("900"), vec![message("71", "2023-01-01T00:00:00+00:00", "where did it go")]);
         write(&store, &lost, &art, &ctx(&dir), |_, _| {}).unwrap();
