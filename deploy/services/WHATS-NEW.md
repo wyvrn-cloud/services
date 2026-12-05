@@ -100,6 +100,9 @@ COMMUNITY_WEB_TRUSTED_PROXIES=172.16.0.0/12
 | `/oauth/token`, `/oauth/userinfo`, `/oauth/jwks`, `/oauth/revoke`, `/oauth/register` | The same |
 | `/voice/auth` | The voice relay (moq-relay) |
 | `/u/*`, `/f/*`, `/s/*` | Apps: files members attach, and the Storm's sticker packs |
+| `/invite/*` | Apps taking up an invite link, and link previews (Discord, Telegram, Wyvrn's own) that are sent on to the invite's page |
+| `/m/*`, `/picture/*` | Apps: members' pictures and banners, and the Storm's own picture |
+| `/api/webhooks/*`, `/calendar/*.ics` | Other programs posting to a webhook; calendar apps reading a feed |
 | `/robots.txt`, `/sitemap.xml` | Search engines, if the pages are to be found. Check that Anubis's bot policy lets the crawlers you want through. |
 
 `/oauth/authorize` and `/sign-in/*` are opened in the person's own browser and can stay behind the challenge.
@@ -117,6 +120,8 @@ With an Anubis new enough for CEL expressions (1.18 and later), in its bot polic
       - path.startsWith("/oauth/") && path != "/oauth/authorize"
       - path == "/voice/auth"
       - path.startsWith("/u/") || path.startsWith("/f/") || path.startsWith("/s/")
+      - path.startsWith("/invite/")
+      - path.matches("^/(m/[^/]+/[^/]+/[^/]+|picture/[^/]+|api/webhooks/.+|calendar/[^/]+\\.ics)$")
 ```
 
 With an older one, which matches paths only (`path_regex`), the paths can still be let through, except `/` itself: let the domain's `POST` requests reach the service without Anubis in Caddy instead (a `@didcomm method POST` matcher before the Anubis `reverse_proxy`).
@@ -194,7 +199,7 @@ communities.wyvrn.app {
 
 (or through Anubis, as the other sites are).
 
-**Anubis**: as for a Storm (section 1), with every path also under `/c/<name>/`: `POST /c/<name>/` and WebSocket upgrades, `/c/<name>/.well-known/*`, `/c/<name>/oauth/*` but `authorize`, `/c/<name>/u/*`, `/f/*` and `/s/*`. Also `POST /` (the host's own DIDComm, for its admins), `/voice/auth`, and `/export/*` (a Storm moving out to a server of its own fetches its export). In CEL:
+**Anubis**: as for a Storm (section 1), with every path also under `/c/<name>/`: `POST /c/<name>/` and WebSocket upgrades, `/c/<name>/.well-known/*`, `/c/<name>/oauth/*` but `authorize`, `/c/<name>/u/*`, `/f/*` and `/s/*`, `/c/<name>/invite/*`, and its pictures, webhooks and calendar feeds. Also `POST /` (the host's own DIDComm, for its admins), `/voice/auth`, and `/export/*` (a Storm moving out to a server of its own fetches its export). In CEL:
 
 ```yaml
 - name: wyvrn-community-host-machines
@@ -206,7 +211,8 @@ communities.wyvrn.app {
       - path.matches("^(/c/[^/]+)?/\\.well-known/")
       - path.matches("^(/c/[^/]+)?/oauth/") && !path.endsWith("/oauth/authorize")
       - path == "/voice/auth" || path.startsWith("/export/")
-      - path.matches("^/c/[^/]+/(u|f|s)/")
+      - path.matches("^/c/[^/]+/(u|f|s|invite)/")
+      - path.matches("^/c/[^/]+/(m/[^/]+/[^/]+/[^/]+|picture/[^/]+|api/webhooks/.+|calendar/[^/]+\\.ics)$")
 ```
 
 **Check**: `curl https://communities.wyvrn.app/healthz` says `ok`.
