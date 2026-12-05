@@ -244,7 +244,7 @@ pub const DEFAULT_ADMISSION: &str = "invite";
 impl Default for CommunityConfig {
     fn default() -> Self {
         Self {
-            name: "A community".to_string(),
+            name: "A Storm".to_string(),
             description: String::new(),
             admins: Vec::new(),
             owners: Vec::new(),

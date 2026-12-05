@@ -522,7 +522,7 @@ async fn relay_page(state: &Arc<AppState>, sender: &str, message: &Value) -> any
         "start" if body["template_id"].as_str().is_some_and(|t| t.starts_with(PREFIX)) => {
             let template = body["template_id"].as_str().unwrap_or_default();
             if community.store.member(sender)?.is_none() {
-                return Ok(Some(Some(workflow_problem(id, "not_authorized", "Only a member opens this community's pages."))));
+                return Ok(Some(Some(workflow_problem(id, "not_authorized", "Only a member opens this Storm's pages."))));
             }
             let Some(page) = community.page_named(sender, template)? else {
                 return Ok(Some(Some(workflow_problem(id, "template_not_found", "There is no such page here, or it isn't yours to open."))));
@@ -723,14 +723,14 @@ impl CommunityService {
             let hosts = state.community.address_hosts()?;
             let named: Vec<String> = named.into_iter().filter(|address| crate::community::Community::address_at_listed_host(address, &hosts)).collect();
             let Some(address) = wyvrn_service::named::holder_among(state.resolver.as_ref(), &named, &sender, kid).await.map(str::to_string) else {
-                let refused = crate::community::refuse(&received.message, "e.p.msg.address-required", "This community lets in only someone with a verified public address: set one up in Settings, Public address, then ask again.")?;
+                let refused = crate::community::refuse(&received.message, "e.p.msg.address-required", "This Storm lets in only someone with a verified public address: set one up in Settings, Public address, then ask again.")?;
                 return Ok(refused.reply);
             };
             // The same address as someone banned: banned, under whichever DID.
             let at = now();
             let banned_address = store.bans(at)?.iter().any(|ban| store.member_profile(&ban.did).ok().flatten().and_then(|p| p.public_address).as_deref() == Some(address.as_str()));
             if banned_address {
-                let refused = crate::community::refuse(&received.message, "e.p.trust.not-authorized", "This community is by invitation: you are not on its list.")?;
+                let refused = crate::community::refuse(&received.message, "e.p.trust.not-authorized", "This Storm is by invitation: you are not on its list.")?;
                 return Ok(refused.reply);
             }
         }
@@ -772,7 +772,7 @@ impl CommunityService {
         // everything is but reading (Community::handle). Voice changes nothing kept.
         let reads_forms = ["/discover", "/fetch-template", "/status"].iter().any(|kind| message_type.ends_with(kind));
         if ((message_type.starts_with(questions::PIURI) && !reads_forms) || crate::files::is_files(&received.message)) && state.community.moving()? {
-            return Ok(Some(community::problem(&received.message, "e.p.req.moving", "This community is moving to another server. It can be read, and nothing changed, until it has.")));
+            return Ok(Some(community::problem(&received.message, "e.p.req.moving", "This Storm is moving to another server. It can be read, and nothing changed, until it has.")));
         }
         // A bot's admin page: passed on to the bot, and its answers back.
         if let Some(answer) = relay_page(state, &sender, &received.message).await? {
@@ -1244,7 +1244,7 @@ async fn answer_post(state: &Arc<AppState>, id: &str) -> anyhow::Result<()> {
 /// if it came on one.
 fn answer_voice(state: &Arc<AppState>, sender: &str, message: &Value, live: Option<u64>) -> anyhow::Result<Option<Value>> {
     let Some(member) = state.community.store.member(sender)? else {
-        return Ok(Some(community::problem(message, "e.p.trust.not-authorized", "This community is by invitation: you are not on its list.")));
+        return Ok(Some(community::problem(message, "e.p.trust.not-authorized", "This Storm is by invitation: you are not on its list.")));
     };
     let did = state.voice.speaking_as().unwrap_or_else(|| state.agent.did());
     let outcome = state.rooms.handle(&state.community, &did, &member, message, live, now())?;
@@ -1257,7 +1257,7 @@ fn answer_voice(state: &Arc<AppState>, sender: &str, message: &Value, live: Opti
 /// where an app catches up from. Speaking of it settles what reaches them otherwise.
 fn watch(state: &Arc<AppState>, live: u64, sender: &str, message: &Value) -> anyhow::Result<Option<Value>> {
     let Some(member) = state.community.store.member(sender)? else {
-        return Ok(Some(community::problem(message, "e.p.trust.not-authorized", "This community is by invitation: you are not on its list.")));
+        return Ok(Some(community::problem(message, "e.p.trust.not-authorized", "This Storm is by invitation: you are not on its list.")));
     };
     state.community.store.settle_notify_level(sender, DEFAULT_LEVEL)?;
     let mut watching = state.watching.lock().unwrap_or_else(|p| p.into_inner());
@@ -2147,7 +2147,7 @@ async fn root(
 /// Says what this is and how to reach it. Nothing of who is in it or what is said.
 async fn index(State(state): State<Arc<AppState>>) -> String {
     format!(
-        "This is a Wyvrn community server.\nIts DID: {}\nIt is by invitation, and spoken to over DIDComm: {}\n",
+        "This is a Wyvrn Storm server.\nIts DID: {}\nIt is by invitation, and spoken to over DIDComm: {}\n",
         state.agent.did(),
         community::PIURI
     )

@@ -367,7 +367,7 @@ fn back_to(redirect_uri: &str, fields: &[(&str, &str)], state: Option<&str>) -> 
 #[allow(clippy::result_large_err)] // a page to show, made once per request
 async fn checked(state: &AppState, asking: &Asking) -> Result<(Client, Vec<String>), Response> {
     let Some(client) = client_named(state, &asking.client_id).await else {
-        return Err(page_error(StatusCode::BAD_REQUEST, "Unknown website", "The website that sent you here isn't one this community knows."));
+        return Err(page_error(StatusCode::BAD_REQUEST, "Unknown website", "The website that sent you here isn't one this Storm knows."));
     };
     if !redirect_of(&client, &asking.redirect_uri) {
         return Err(page_error(StatusCode::BAD_REQUEST, "Wrong address", "The website asked to send you back somewhere it didn't register, so you've been stopped here."));
@@ -410,10 +410,10 @@ struct ConsentPage {
 
 fn tells(scope: &str) -> &'static str {
     match scope {
-        "openid" => "That you're a member of this community",
+        "openid" => "That you're a member of this Storm",
         "did" => "Your DID, which lets it message you in Wyvrn",
         "profile" => "Your name and picture",
-        "roles" => "Your roles in this community",
+        "roles" => "Your roles in this Storm",
         _ => "",
     }
 }

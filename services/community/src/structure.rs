@@ -216,7 +216,7 @@ impl Community {
             categories.push(crate::store::Category { id: id.to_string(), name, position: position as i64 });
         }
         if categories.len() > MAX_CATEGORIES {
-            return refuse(message, "e.p.msg.too-many", "That is as many categories as a community holds.");
+            return refuse(message, "e.p.msg.too-many", "That is as many categories as a Storm holds.");
         }
         let held = self.store.channels()?;
         let mut order: Vec<(String, Option<String>)> = Vec::new();

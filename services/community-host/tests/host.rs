@@ -153,7 +153,7 @@ async fn two_communities_in_one_host_are_two_servers_that_know_nothing_of_each_o
         assert!(running.host.folder(name).join("community.sqlite").exists(), "{name}");
     }
     // The host answers for itself at its root, and for nobody it doesn't keep.
-    assert!(reqwest::get(&running.url).await.unwrap().text().await.unwrap().contains("keeps Wyvrn communities"));
+    assert!(reqwest::get(&running.url).await.unwrap().text().await.unwrap().contains("keeps Wyvrn Storms"));
     assert_eq!(reqwest::get(format!("{}c/nobody/", running.url)).await.unwrap().status(), 404);
 }
 
@@ -714,7 +714,7 @@ async fn a_community_at_its_own_domain_once_proved_by_its_txt_record() {
     let (own, at_path) = (own.text().await.unwrap(), at_path.text().await.unwrap());
     assert_eq!(own, at_path, "the community's own answer, not the host's");
     // The host's own name is still the host's.
-    assert!(client.get(&running.url).send().await.unwrap().text().await.unwrap().contains("keeps Wyvrn communities"));
+    assert!(client.get(&running.url).send().await.unwrap().text().await.unwrap().contains("keeps Wyvrn Storms"));
     // And its web view's address is the domain.
     assert_eq!(running.host.settings(&running.host.registry.get("club").unwrap().unwrap()).web.public_url.as_deref(), Some("https://club.example.org/"));
 }

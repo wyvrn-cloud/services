@@ -658,10 +658,10 @@ impl Rooms {
                     return refuse(message, "e.p.msg.closed", "That voice channel is closed.");
                 }
                 if community.channel_off(&channel) {
-                    return refuse(message, "e.p.msg.kind-off", "Voice was turned off for this community.");
+                    return refuse(message, "e.p.msg.kind-off", "Voice was turned off for this Storm.");
                 }
                 if community.rules_owed_by(sender)? {
-                    return refuse(message, "e.p.msg.rules-not-accepted", "Accept this community's rules first.");
+                    return refuse(message, "e.p.msg.rules-not-accepted", "Accept this Storm's rules first.");
                 }
                 // Moved here by a moderator (`moderate`'s `move_to`): let in, as on Discord,
                 // whatever its limit and Connect.

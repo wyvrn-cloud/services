@@ -186,7 +186,7 @@ async fn the_page_is_on_for_a_new_community_and_off_for_one_from_before() {
     let old = start(Options { fresh: false, ..Options::default() }).await;
     let (status, text) = old.text("").await;
     assert_eq!(status, 200);
-    assert!(text.starts_with("This is a Wyvrn community server"), "{text}");
+    assert!(text.starts_with("This is a Wyvrn Storm server"), "{text}");
     assert_eq!(old.text("sitemap.xml").await.0, 404);
 }
 
@@ -537,7 +537,7 @@ async fn admins_turn_the_page_off_and_choose_who_sees_voice() {
     assert_eq!(answer["body"]["web"]["page"], false);
     assert_eq!(answer["body"]["web"]["voice"], "names");
     let (_, text) = server.text("").await;
-    assert!(text.starts_with("This is a Wyvrn community server"));
+    assert!(text.starts_with("This is a Wyvrn Storm server"));
     assert_eq!(server.text("sign-in").await.0, 404);
     assert_eq!(server.text(".well-known/openid-configuration").await.0, 404);
 }
@@ -638,7 +638,7 @@ async fn a_website_signs_a_member_in_with_the_community() {
     let page = consent.text().await.unwrap();
     assert!(page.contains("The Wiki"));
     assert!(page.contains("Verified"));
-    assert!(page.contains("Your roles in this community"));
+    assert!(page.contains("Your roles in this Storm"));
 
     // Allowed: back to the website with a code.
     let fields = [("client_id", "wiki"), ("redirect_uri", "https://wiki.example/cb"), ("response_type", "code"), ("scope", "openid profile roles did"), ("state", "s1"), ("nonce", "n1"), ("code_challenge", challenge.as_str()), ("code_challenge_method", "S256"), ("csrf", csrf.as_str()), ("decision", "allow")];
@@ -1013,7 +1013,7 @@ async fn a_public_channel_has_a_feed_its_posts_are_searched_and_the_widget_shows
     assert!(response.headers().get("x-frame-options").is_none());
     assert!(response.headers()["content-security-policy"].to_str().unwrap().contains("frame-ancestors *"));
     let html = response.text().await.unwrap();
-    assert!(html.contains("Join in Wyvrn") && html.contains("rises") && !html.contains("<dragon>"), "{html}");
+    assert!(html.contains("Enter the Storm in Wyvrn") && html.contains("rises") && !html.contains("<dragon>"), "{html}");
 }
 
 #[tokio::test]

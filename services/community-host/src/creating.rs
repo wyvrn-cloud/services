@@ -90,14 +90,14 @@ impl Pages for ForAnyone<'_> {
         if self.0.creating_mode() == Mode::Closed {
             return Vec::new();
         }
-        vec![Page { id: CREATE, title: "Make a community", summary: "A community of your own, kept by this host.", events: &["create"] }]
+        vec![Page { id: CREATE, title: "Launch a Storm", summary: "A Storm of your own, kept by this host.", events: &["create"] }]
     }
 
     fn view(&self, _page: &str, _owner: &str, _now: i64) -> anyhow::Result<Vec<Value>> {
         let state = self.0;
         let mode = state.creating_mode();
         if mode == Mode::Closed {
-            return Ok(vec![json!({ "type": "text", "text": "Only this host's admins make communities here now." })]);
+            return Ok(vec![json!({ "type": "text", "text": "Only this host's admins launch Storms here now." })]);
         }
         let creating = &state.host.config.creating;
         let mut fields = vec![
@@ -119,7 +119,7 @@ impl Pages for ForAnyone<'_> {
         }
         let mode = state.creating_mode();
         if mode == Mode::Closed {
-            return Err("Only this host's admins make communities here now.".into());
+            return Err("Only this host's admins launch Storms here now.".into());
         }
         let registry = &state.host.registry;
         let creating = &state.host.config.creating;
@@ -128,7 +128,7 @@ impl Pages for ForAnyone<'_> {
             "Something went wrong here; try again.".to_string()
         };
         if registry.made_by(owner).map_err(failed)? >= creating.per_owner {
-            return Err(format!("You have made {} communities here, as many as one person may.", creating.per_owner));
+            return Err(format!("You have launched {} Storms here, as many as one person may.", creating.per_owner));
         }
         if registry.last_made_by(owner).map_err(failed)?.is_some_and(|at| now - at < creating.every_seconds) {
             return Err("You made one a moment ago: wait a little before making another.".into());

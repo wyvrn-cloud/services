@@ -1441,7 +1441,7 @@ async fn voice_turned_off_ends_the_rooms_saying_why_and_none_is_joined_after() {
     store.add_channel("old-lounge", "lounge", "", &dave.did(), 1).unwrap();
     store.set_channel_voice("old-lounge", &json!({})).unwrap();
     let refused = voice(&dave, "join", json!({ "channel": "old-lounge" })).await;
-    assert_eq!((refused["body"]["code"].as_str(), refused["body"]["comment"].as_str()), (Some("e.p.msg.kind-off"), Some("Voice was turned off for this community.")), "{refused}");
+    assert_eq!((refused["body"]["code"].as_str(), refused["body"]["comment"].as_str()), (Some("e.p.msg.kind-off"), Some("Voice was turned off for this Storm.")), "{refused}");
 }
 
 /// Waits for the server to have noticed that `n` live connections are open.
@@ -3285,7 +3285,7 @@ async fn an_import_past_the_channel_limit_says_what_it_left_out_and_brings_it_ne
     let done = advance(&owner, "l1", "import", json!({ "choose-community-guild": "template", "choose-role-0": "template" })).await;
     assert_eq!(done["body"]["state"], "done", "{done}");
     let said = done["body"]["ui"].to_string();
-    assert!(said.contains("3 channels weren't made: this community may have only 4 channels"), "{said}");
+    assert!(said.contains("3 channels weren't made: this Storm may have only 4 channels"), "{said}");
     assert_eq!(owner.community("join", json!({})).await["body"]["channels"].as_array().unwrap().len(), 4);
 
     // Those left out are still to be made, next time.

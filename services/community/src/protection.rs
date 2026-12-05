@@ -210,7 +210,7 @@ impl Community {
         }
         let gates = self.gates()?;
         if gates["linked_account"] == true && self.store.member_accounts(&member.did)?.is_empty() {
-            return refused("e.p.msg.needs-linked-account", "This community asks for a verified linked account to post: show one in your profile here.", json!({}));
+            return refused("e.p.msg.needs-linked-account", "This Storm asks for a verified linked account to post: show one in your profile here.", json!({}));
         }
         if self.is_new_member(member, now)? {
             let content = post["content"].as_str().unwrap_or_default();
@@ -229,7 +229,7 @@ impl Community {
         if self.raid(now)?.is_some() {
             if let Some(last) = self.store.last_post_by(&member.did)? {
                 if last + RAID_SLOW > now {
-                    return refused("e.p.msg.slow-mode", "This community is slowed down for now.", json!({ "retry_after": last + RAID_SLOW - now }));
+                    return refused("e.p.msg.slow-mode", "This Storm is slowed down for now.", json!({ "retry_after": last + RAID_SLOW - now }));
                 }
             }
         }

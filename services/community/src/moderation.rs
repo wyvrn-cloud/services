@@ -139,12 +139,12 @@ impl Community {
     pub fn host_refused(&self, now: i64) -> anyhow::Result<Option<Refused>> {
         let whole = self.config.max_community_posts_per_minute as i64;
         if whole > 0 && self.store.all_posts_since(now - 60)? >= whole {
-            return Ok(Some(Refused { code: "e.p.req.rate-limited", comment: "This community takes as many posts a minute as its host allows. Wait a moment.".into(), args: json!({ "retry_after": 60 }) }));
+            return Ok(Some(Refused { code: "e.p.req.rate-limited", comment: "This Storm takes as many posts a minute as its host allows. Wait a moment.".into(), args: json!({ "retry_after": 60 }) }));
         }
         if self.host_full.get().is_some_and(|full| full.load(std::sync::atomic::Ordering::Relaxed)) {
             return Ok(Some(Refused {
                 code: "e.p.msg.quota",
-                comment: "The server this community is on is full for now: nothing more can be posted until its host makes room.".into(),
+                comment: "The server this Storm is on is full for now: nothing more can be posted until its host makes room.".into(),
                 args: json!({}),
             }));
         }
@@ -152,7 +152,7 @@ impl Community {
         if room > 0 && self.used_bytes.load(std::sync::atomic::Ordering::Relaxed) >= room {
             return Ok(Some(Refused {
                 code: "e.p.msg.quota",
-                comment: "This community has used all the room its host gives it: nothing more can be posted until its host gives it more.".into(),
+                comment: "This Storm has used all the room its host gives it: nothing more can be posted until its host gives it more.".into(),
                 args: json!({}),
             }));
         }

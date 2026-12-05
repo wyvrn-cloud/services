@@ -238,7 +238,7 @@ impl Community {
             }
             REBUILD_COUNTS => {
                 if !self.powers(did)?.has("manage_community") {
-                    return refuse(message, "e.p.trust.not-authorized", "Recounting takes Manage the community.").map(Some);
+                    return refuse(message, "e.p.trust.not-authorized", "Recounting takes Manage the Storm.").map(Some);
                 }
                 let (threads, members, sections) = self.store.rebuild_counts()?;
                 self.audit(crate::gates::now(), did, "counts.rebuilt", None, Some(json!({ "threads": threads, "members": members, "sections": sections })));

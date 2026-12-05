@@ -795,7 +795,7 @@ impl Community {
         here.at = now;
         self.store.set_member_here(sender, &here)?;
         let Some(member) = self.store.member(sender)? else {
-            return refuse(message, "e.p.trust.not-authorized", "You aren't in this community.");
+            return refuse(message, "e.p.trust.not-authorized", "You aren't in this Storm.");
         };
         let mut outcome = Outcome::reply(self.change_answer(message, &member, sender)?);
         outcome.live.push(self.member_changed(sender)?);

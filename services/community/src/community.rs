@@ -654,7 +654,7 @@ impl Community {
             "from": did,
             "body": {
                 "goal_code": "wyvrn.community.join",
-                "goal": if name.is_empty() { "Join this community".to_string() } else { format!("Join {name}") },
+                "goal": if name.is_empty() { "Join me in my Storm".to_string() } else { format!("Join {name}") },
                 "accept": ["didcomm/v2+cbor", "didcomm/v2"],
             },
             "attachments": [{ "id": "profile", "media_type": "application/json", "data": { "json": attached } }],
@@ -1296,7 +1296,7 @@ impl Community {
     fn join_from_outside(&self, sender: &str, message: &Value, now: i64) -> anyhow::Result<Outcome> {
         // Someone banned is answered as anyone is who isn't let in.
         if self.store.banned(sender, now)?.is_some() {
-            return refuse(message, "e.p.trust.not-authorized", "This community is by invitation: you are not on its list.");
+            return refuse(message, "e.p.trust.not-authorized", "This Storm is by invitation: you are not on its list.");
         }
         let code = message["body"]["invite"].as_str().filter(|code| !code.is_empty() && code.len() <= 255);
         let invite = match code {
@@ -1310,7 +1310,7 @@ impl Community {
             Admission::Admin => false,
         };
         if lets_in && self.full()? {
-            return refuse(message, "e.p.req.community-full", "This community has as many members as it can.");
+            return refuse(message, "e.p.req.community-full", "This Storm has as many members as it can.");
         }
         let let_in = match self.admission()? {
             Admission::Open => {
@@ -1432,7 +1432,7 @@ impl Community {
 
     /// The refusal of a kind of channel its host turned off.
     fn kind_off_refusal(message: &Value, kind: &str) -> anyhow::Result<Outcome> {
-        refuse(message, "e.p.msg.kind-off", &format!("Whoever hosts this community has turned off {kind} channels."))
+        refuse(message, "e.p.msg.kind-off", &format!("Whoever hosts this Storm has turned off {kind} channels."))
     }
 
     fn may_open_channels(&self, member: &Member) -> anyhow::Result<bool> {
@@ -1483,10 +1483,10 @@ impl Community {
         // where the community turned it on: posted in as any channel, by the same
         // permissions.
         if channel.voice.is_some() && !self.voice_text_chat()? {
-            return refuse(message, "e.p.msg.voice-channel", "This community's voice channels have no text chat.");
+            return refuse(message, "e.p.msg.voice-channel", "This Storm's voice channels have no text chat.");
         }
         if channel.calendar {
-            return refuse(message, "e.p.msg.calendar-channel", "A calendar channel takes no posts: it shows the community's events.");
+            return refuse(message, "e.p.msg.calendar-channel", "A calendar channel takes no posts: it shows the Storm's events.");
         }
         if channel.form.is_some() {
             return refuse(message, "e.p.msg.form-channel", "A form channel takes no posts: it is filled in.");
@@ -1776,12 +1776,12 @@ impl Community {
             if let Some(moved) = self.store.setting(crate::moving::MOVED_TO_SETTING)?.and_then(|text| serde_json::from_str::<Value>(&text).ok()) {
                 let (did, url) = (moved["did"].as_str().unwrap_or_default(), moved["url"].as_str().unwrap_or_default());
                 if !did.is_empty() {
-                    let mut report = problem(message, "e.p.req.moving", "This community has moved to {2} ({1}). It can be read here, and nothing changed.");
+                    let mut report = problem(message, "e.p.req.moving", "This Storm has moved to {2} ({1}). It can be read here, and nothing changed.");
                     report["body"]["args"] = json!([did, url]);
                     return Ok(Outcome::reply(report));
                 }
             }
-            return refuse(message, "e.p.req.moving", "This community is moving to another server. It can be read, and nothing changed, until it has.");
+            return refuse(message, "e.p.req.moving", "This Storm is moving to another server. It can be read, and nothing changed, until it has.");
         }
         let Some(member) = self.store.member(sender)? else {
             // Someone who isn't let in may ask to be, take back having asked, and
@@ -1791,7 +1791,7 @@ impl Community {
                     Some(rules) => Ok(rules),
                     // Raid mode: nobody new for now.
                     None if self.raid(now)?.is_some() && self.store.waiting_one(sender)?.is_none() => {
-                        refuse(message, "e.p.req.raid", "This community isn't taking new members for a while. Try again later.")
+                        refuse(message, "e.p.req.raid", "This Storm isn't taking new members for a while. Try again later.")
                     }
                     None => match self.store.banned(sender, now)?.is_some() {
                         // (Not asked anything: refused as anyone is who isn't let in.)
@@ -1812,7 +1812,7 @@ impl Community {
                     }
                     Ok(Outcome::default())
                 }
-                _ => refuse(message, "e.p.trust.not-authorized", "This community is by invitation: you are not on its list."),
+                _ => refuse(message, "e.p.trust.not-authorized", "This Storm is by invitation: you are not on its list."),
             };
         };
 
@@ -1935,7 +1935,7 @@ impl Community {
                     return refuse(message, "e.p.msg.name-taken", "There is a channel called that already.");
                 }
                 if self.store.channels()?.iter().filter(|channel| !channel.closed).count() >= self.config.max_channels {
-                    return refuse(message, "e.p.msg.too-many", "This community has as many channels as it can hold. Close one first.");
+                    return refuse(message, "e.p.msg.too-many", "This Storm has as many channels as it can hold. Close one first.");
                 }
                 let id = uuid::Uuid::new_v4().to_string();
                 self.store.add_channel(&id, &name, &line(&body["topic"], MAX_TOPIC).unwrap_or_default(), sender, now)?;
@@ -2140,7 +2140,7 @@ impl Community {
             }
 
             POST | CREATE_THREAD if self.rules_owed(sender)?.is_some() => {
-                refuse(message, "e.p.msg.rules-not-accepted", "Accept this community's rules before posting.")
+                refuse(message, "e.p.msg.rules-not-accepted", "Accept this Storm's rules before posting.")
             }
 
             POST => self.post(&member, message, now, true),
@@ -2417,7 +2417,7 @@ impl Community {
             SET_RAID => {
                 let powers = self.powers(sender)?;
                 if !(powers.has("ban_members") || powers.has("manage_community")) {
-                    return refuse(message, "e.p.trust.not-authorized", "Raid mode is for whoever may ban members, or manage the community.");
+                    return refuse(message, "e.p.trust.not-authorized", "Raid mode is for whoever may ban members, or manage the Storm.");
                 }
                 let Some(minutes) = body["minutes"].as_i64().filter(|m| (0..=crate::protection::RAID_LONGEST / 60).contains(m)) else {
                     return refuse(message, "e.p.msg.invalid-raid", "Raid mode is on for up to a day (1,440 minutes), or 0 to end it.");
@@ -2508,13 +2508,13 @@ impl Community {
                 let named = message["body"]["member"].as_str().or(message["body"]["did"].as_str()).unwrap_or_default();
                 match self.member_entry_for(&member, named)? {
                     Some(entry) => Ok(Outcome::reply(reply_to(message, MEMBER, json!({ "member": entry })))),
-                    None => refuse(message, "e.p.msg.invalid-member", "They aren't in this community."),
+                    None => refuse(message, "e.p.msg.invalid-member", "They aren't in this Storm."),
                 }
             }
 
             SET_ADMISSION => {
                 if !self.powers(sender)?.has("manage_community") {
-                    return refuse(message, "e.p.trust.not-authorized", "Deciding who is let in takes Manage the community.");
+                    return refuse(message, "e.p.trust.not-authorized", "Deciding who is let in takes Manage the Storm.");
                 }
                 let admission = match body.get("admission").filter(|v| !v.is_null()) {
                     Some(value) => match value.as_str().and_then(Admission::parse) {
@@ -2612,7 +2612,7 @@ impl Community {
                     return refuse(message, "e.p.msg.unknown-invite", "There is no such invite.");
                 };
                 if invite.created_by != sender && !self.powers(sender)?.has("manage_community") {
-                    return refuse(message, "e.p.trust.not-authorized", "Only whoever made an invite, or someone who manages the community, can revoke it.");
+                    return refuse(message, "e.p.trust.not-authorized", "Only whoever made an invite, or someone who manages the Storm, can revoke it.");
                 }
                 self.store.revoke_invite(code)?;
                 self.audit(now, sender, "invite.revoke", Some(code), None);
@@ -2623,7 +2623,7 @@ impl Community {
 
             SET_WELCOME => {
                 if !self.powers(sender)?.has("manage_community") {
-                    return refuse(message, "e.p.trust.not-authorized", "Welcome messages take Manage the community.");
+                    return refuse(message, "e.p.trust.not-authorized", "Welcome messages take Manage the Storm.");
                 }
                 let current = self.welcome_setting()?;
                 let channel = match body.get("channel") {
@@ -2648,7 +2648,7 @@ impl Community {
 
             SET_WEB => {
                 if !self.powers(sender)?.has("manage_community") {
-                    return refuse(message, "e.p.trust.not-authorized", "The community on the web takes Manage the community.");
+                    return refuse(message, "e.p.trust.not-authorized", "The Storm on the web takes Manage the Storm.");
                 }
                 if self.web_url.is_none() {
                     return refuse(message, "e.p.msg.no-web", "This server shows nothing on the web.");
@@ -2688,7 +2688,7 @@ impl Community {
 
             SET_VOICE => {
                 if !self.powers(sender)?.has("manage_community") {
-                    return refuse(message, "e.p.trust.not-authorized", "Setting how voice channels work takes Manage the community.");
+                    return refuse(message, "e.p.trust.not-authorized", "Setting how voice channels work takes Manage the Storm.");
                 }
                 if self.voice.is_none() {
                     return refuse(message, "e.p.msg.unsupported", "This server has no voice channels.");
@@ -2729,7 +2729,7 @@ impl Community {
 
             SET_RULES => {
                 if !self.powers(sender)?.has("manage_community") {
-                    return refuse(message, "e.p.trust.not-authorized", "Setting the rules takes Manage the community.");
+                    return refuse(message, "e.p.trust.not-authorized", "Setting the rules takes Manage the Storm.");
                 }
                 let text = match body.get("rules").filter(|v| !v.is_null()) {
                     Some(value) => match value.as_str() {
@@ -2867,7 +2867,7 @@ impl Community {
 
             SET_PROFILE => {
                 if !self.powers(sender)?.has("manage_community") {
-                    return refuse(message, "e.p.trust.not-authorized", "Changing what the community is called takes Manage the community.");
+                    return refuse(message, "e.p.trust.not-authorized", "Changing what the Storm is called takes Manage the Storm.");
                 }
                 let change = match Change::read(message) {
                     Ok(change) => change,
@@ -2945,7 +2945,7 @@ impl Community {
                             match self.store.role(id)? {
                                 Some(def) if powers.above(def.position) => given.push(def.id),
                                 Some(_) => return not_allowed("You can only give roles ranked below your own."),
-                                None => return refuse(message, "e.p.msg.invalid-role", "This community has no such role now."),
+                                None => return refuse(message, "e.p.msg.invalid-role", "This Storm has no such role now."),
                             }
                         }
                         // `member` takes Admin and Moderator away; the others stay.
@@ -2963,7 +2963,7 @@ impl Community {
                         }
                         if existing.is_none() {
                             if self.full()? {
-                                return refuse(message, "e.p.req.community-full", "This community has as many members as it can.");
+                                return refuse(message, "e.p.req.community-full", "This Storm has as many members as it can.");
                             }
                             self.store.set_member(did, Role::Member, now)?;
                         }

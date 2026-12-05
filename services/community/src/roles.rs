@@ -27,7 +27,7 @@ pub const OWNER_HOLDERS_SETTING: &str = "owner_holders";
 /// The permissions that are the community's alone, each with what an app shows it as.
 pub const COMMUNITY_PERMISSIONS: &[(&str, &str)] = &[
     ("administrator", "Administrator: everything, everywhere"),
-    ("manage_community", "Manage the community: name, rules, admission, voice, onboarding"),
+    ("manage_community", "Manage the Storm: name, rules, admission, voice, onboarding"),
     ("manage_roles", "Manage roles"),
     ("manage_channels", "Manage channels"),
     ("create_channels", "Open text channels"),
@@ -40,7 +40,7 @@ pub const COMMUNITY_PERMISSIONS: &[(&str, &str)] = &[
     ("view_audit_log", "Read the audit log"),
     ("view_insights", "Read insights"),
     ("manage_automod", "Set AutoMod's rules"),
-    ("manage_expressions", "Manage the community's emoji and stickers"),
+    ("manage_expressions", "Manage the Storm's emoji and stickers"),
     ("create_events", "Make events, and change their own"),
     ("manage_events", "Change and cancel anyone's events"),
 ];

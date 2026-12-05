@@ -233,7 +233,7 @@ impl Pages for OwnDomain {
     fn pages(&self) -> Vec<Page> {
         match self.host.upgrade() {
             Some(host) if host.config.domains.enabled => {
-                vec![Page { id: PAGE, title: "Your own domain", summary: "Have this community's pages on the web at a domain of your own.", events: &["save", "check", "remove"] }]
+                vec![Page { id: PAGE, title: "Your own domain", summary: "Have this Storm's pages on the web at a domain of your own.", events: &["save", "check", "remove"] }]
             }
             _ => Vec::new(),
         }
@@ -242,7 +242,7 @@ impl Pages for OwnDomain {
     fn view(&self, _page: &str, _owner: &str, _now: i64) -> anyhow::Result<Vec<Value>> {
         let Some(host) = self.host.upgrade() else { return Ok(vec![]) };
         let held = host.registry.domain_of(&self.community)?;
-        let mut items = vec![json!({ "type": "text", "text": "Your community's pages on the web can be at a domain you own (pages.example.com). Members' apps find it as they do now; nothing changes for them." })];
+        let mut items = vec![json!({ "type": "text", "text": "Your Storm's pages on the web can be at a domain you own (pages.example.com). Members' apps find it as they do now; nothing changes for them." })];
         match held {
             None => {
                 items.push(json!({ "type": "form", "children": [
@@ -287,7 +287,7 @@ impl Pages for OwnDomain {
                 }
                 let token = format!("wyvrn-{}", uuid::Uuid::new_v4().simple());
                 if !host.registry.claim_domain(&self.community, &domain, &token, now).map_err(failed)? {
-                    return Err("Another community here has proved that domain.".into());
+                    return Err("Another Storm here has proved that domain.".into());
                 }
                 format!("Now add the two DNS records shown, then press Check.")
             }
@@ -303,11 +303,11 @@ impl Pages for OwnDomain {
                     return Err(format!("No TXT record _wyvrn.{} holding {} yet. DNS can take a while; press Check again later.", held.domain, held.token));
                 }
                 if !host.registry.domain_proved(&self.community, now).map_err(failed)? {
-                    return Err("Another community here proved that domain first.".into());
+                    return Err("Another Storm here proved that domain first.".into());
                 }
                 // Opened again, it takes up its web view's new address.
                 host.unload(&self.community);
-                format!("It's yours: https://{}/ is this community's, once the CNAME points here.", held.domain)
+                format!("It's yours: https://{}/ is this Storm's, once the CNAME points here.", held.domain)
             }
             "remove" => {
                 host.registry.drop_domain(&self.community).map_err(failed)?;

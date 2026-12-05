@@ -245,10 +245,10 @@ impl Community {
         let source = body["source"]["community"].as_str().unwrap_or_default().trim().to_string();
         let code = body["source"]["code"].as_str().unwrap_or_default().trim().to_string();
         if !source.starts_with("did:") || source.len() > 3000 || code.is_empty() || code.len() > 64 {
-            return refuse(message, "e.p.msg.invalid-follow", "Following needs the community's DID and a follow code from it.");
+            return refuse(message, "e.p.msg.invalid-follow", "Following needs the Storm's DID and a follow code from it.");
         }
         if Some(&source) == self.own.as_ref() || Some(&source) == self.speaks_as.as_ref() {
-            return refuse(message, "e.p.msg.invalid-follow", "A channel follows another community's announcement channel, not one of this community's.");
+            return refuse(message, "e.p.msg.invalid-follow", "A channel follows another Storm's announcement channel, not one of this Storm's.");
         }
         if self.store.follows()?.iter().filter(|f| f.channel == channel.id).count() >= MAX_FOLLOWS {
             return refuse(message, "e.p.msg.too-many", "A channel follows ten announcement channels at most.");
@@ -299,7 +299,7 @@ impl Community {
             let Some(member) = self.store.member(&follow.asked_by)? else { continue };
             let mut report = json!({ "type": PROBLEM_REPORT, "id": uuid::Uuid::new_v4().to_string(), "body": {
                 "code": "e.p.msg.follow-unanswered",
-                "comment": "That community didn't answer in a week, so the channel doesn't follow it. Ask again once it is about."
+                "comment": "That Storm didn't answer in a week, so the channel doesn't follow it. Ask again once it is about."
             } });
             let mut answer = json!({ "type": COMMUNITY, "id": uuid::Uuid::new_v4().to_string(), "body": self.community(&member)? });
             if let Some(thid) = &follow.asked_thid {
@@ -338,7 +338,7 @@ impl Community {
                 if self.store.member(&asked_by)?.is_none() || !self.sees_id(&asked_by, &channel.id)? {
                     return refuse(message, "e.p.msg.invalid-code", "Whoever asked for that code can no longer see the channel.").map(Some);
                 }
-                let name = line(&body["name"], 100).unwrap_or_else(|| "A community".into());
+                let name = line(&body["name"], 100).unwrap_or_else(|| "A Storm".into());
                 let their_channel = line(&body["channel"]["name"], 100).unwrap_or_default();
                 let follower = Follower {
                     id: new_id(),
@@ -361,7 +361,7 @@ impl Community {
                     return Ok(Some(Outcome::default()));
                 };
                 follow.remote = body["follow"].as_str().filter(|id| !id.is_empty() && id.len() <= 64).map(str::to_string);
-                follow.name = line(&body["name"], 100).unwrap_or_else(|| "A community".into());
+                follow.name = line(&body["name"], 100).unwrap_or_else(|| "A Storm".into());
                 follow.channel_name = line(&body["channel"]["name"], 100).unwrap_or_default();
                 follow.pending = false;
                 self.store.save_follow(&follow)?;
@@ -539,7 +539,7 @@ impl Community {
             items.push(json!({ "type": "pass", "text": note }));
         }
         if !channels.is_empty() {
-            items.push(json!({ "type": "text", "text": "Whatever follows an announcement channel is sent each post someone publishes there, and its edits. Other communities follow from the channel itself; Discord and other services are added here." }));
+            items.push(json!({ "type": "text", "text": "Whatever follows an announcement channel is sent each post someone publishes there, and its edits. Other Storms follow from the channel itself; Discord and other services are added here." }));
             for channel in &channels {
                 items.push(json!({ "type": "text", "text": format!("#{}", channel.name) }));
                 let followers = self.store.followers_of(&channel.id)?;
@@ -548,14 +548,14 @@ impl Community {
                 }
                 for follower in followers {
                     let kind = match follower.kind.as_str() {
-                        "community" => "a community",
+                        "community" => "a Storm",
                         "discord" => "Discord",
                         _ => "a service",
                     };
                     let off = if follower.off_at.is_some() {
                         " (turned off: it stopped taking posts)"
                     } else if !self.maker_here(&follower.created_by, crate::gates::now()) {
-                        " (paused: whoever added it is no longer in the community)"
+                        " (paused: whoever added it is no longer in the Storm)"
                     } else {
                         ""
                     };
@@ -586,7 +586,7 @@ impl Community {
                 { "type": "submit-button", "label": "Send posts there", "event": "add", "input": {} }
             ] }));
             if let Some(seed) = &self.signing_seed {
-                items.push(json!({ "type": "text", "text": format!("Another service is sent Standard Webhooks events, signed with the secret it is given (v1) and with this community's own key (v1a): {}", public_key(seed)) }));
+                items.push(json!({ "type": "text", "text": format!("Another service is sent Standard Webhooks events, signed with the secret it is given (v1) and with this Storm's own key (v1a): {}", public_key(seed)) }));
             }
         }
         let follows = self.follows_for(&flow.owner)?;
@@ -658,7 +658,7 @@ impl Community {
             "rename" => {
                 let mut follower = follower_of(&input["follower"])?;
                 if follower.kind == "community" {
-                    return Err(Refusal::new("guard_failed", "A community is called what it calls itself."));
+                    return Err(Refusal::new("guard_failed", "A Storm is called what it calls itself."));
                 }
                 follower.name = follower_name(&input["name"])?.ok_or_else(|| Refusal::new("guard_failed", "Give it a name."))?;
                 self.store.save_follower(&follower).map_err(failed)?;

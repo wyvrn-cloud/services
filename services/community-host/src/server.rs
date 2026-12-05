@@ -36,7 +36,7 @@ pub struct AppState {
 /// The agent for `config`: the host's own DID, which its admins write to.
 pub fn build_agent(config: &Config, identity: Identity) -> anyhow::Result<(Agent, Option<address::Published>)> {
     let (agent, document) = address::build_agent(identity, &config.server.public_url, config.server.did_method)?;
-    let profile = wyvrn_service::address::ProfileConfig::default().or("COMMUNITY_HOST", "Communities", "Keeps communities, each its own server.");
+    let profile = wyvrn_service::address::ProfileConfig::default().or("COMMUNITY_HOST", "Storms", "Keeps Storms, each its own server.");
     let document = document.map(|document| document.with_profile(&profile)).transpose()?;
     Ok((agent.with_features(Features::standard().with_protocol(wyvrn_service::admin::PIURI, &["processor"])), document))
 }
@@ -115,7 +115,7 @@ pub fn router(state: Arc<AppState>) -> Router {
 }
 
 async fn index(State(state): State<Arc<AppState>>) -> String {
-    format!("This keeps Wyvrn communities, each at /c/<name>/ and its own DID.\nThe host's DID: {}\n", state.agent.did())
+    format!("This keeps Wyvrn Storms, each at /c/<name>/ and its own DID.\nThe host's DID: {}\n", state.agent.did())
 }
 
 /// A request for one community: handed to it with `/c/<name>` taken off its path.

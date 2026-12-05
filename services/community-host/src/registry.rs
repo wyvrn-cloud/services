@@ -270,7 +270,7 @@ impl Registry {
     /// Adds a community, to be opened at once (so that it takes up its address).
     pub fn create(&self, name: &str, title: &str, storage: Storage, owner: &str, by: &str, now: i64) -> anyhow::Result<Record> {
         if !valid_name(name) {
-            anyhow::bail!("{name:?} can't be a community's name: 3 to 32 lowercase letters, digits and -, starting with a letter");
+            anyhow::bail!("{name:?} can't be a Storm's name: 3 to 32 lowercase letters, digits and -, starting with a letter");
         }
         let mut db = self.db.lock();
         let added = db.execute(
@@ -278,7 +278,7 @@ impl Registry {
             params![name, title, storage.as_str(), owner, now, by],
         )?;
         if added == 0 {
-            anyhow::bail!("there is a community called {name} already");
+            anyhow::bail!("there is a Storm called {name} already");
         }
         drop(db);
         self.get(name)?.ok_or_else(|| anyhow::anyhow!("{name} was added and then not found"))

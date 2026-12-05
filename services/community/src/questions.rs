@@ -260,7 +260,7 @@ impl Community {
         if let (Some(expressions), Some(own)) = (&self.expressions, &self.own) {
             if kind != "discover" && expressions.concerns(message) {
                 if !self.powers(&member.did).is_ok_and(|powers| powers.has("manage_expressions")) {
-                    return Handled { answer: Some(Err(Refusal::new("not_authorized", "The community's emoji and stickers take Manage expressions."))), ..Handled::default() };
+                    return Handled { answer: Some(Err(Refusal::new("not_authorized", "The Storm's emoji and stickers take Manage expressions."))), ..Handled::default() };
                 }
                 let answer = expressions.processor.handle(own, message, now).map(|answer| answer.map_err(|refusal| Refusal { code: refusal.code, comment: refusal.comment, args: refusal.args }));
                 return Handled { answer, ..Handled::default() };

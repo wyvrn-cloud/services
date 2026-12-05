@@ -200,7 +200,7 @@ async fn live(State(state): State<Arc<AppState>>, Path(id): Path<String>, reques
         keys.push((format!("member:{}", member.did), LIVE_PER_MEMBER));
     }
     let Some(held) = LiveHeld::take(&state.live_open, keys) else {
-        return (StatusCode::TOO_MANY_REQUESTS, "Too many pages of this community are open at once.").into_response();
+        return (StatusCode::TOO_MANY_REQUESTS, "Too many pages of this Storm are open at once.").into_response();
     };
     // Each item waits until the channel or its voice has moved on (or the channel
     // is gone), then says so.

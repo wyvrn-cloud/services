@@ -429,7 +429,7 @@ impl Community {
                 }
                 // Not in a calendar channel its host turned calendars off for.
                 if let Some(channel) = data["channel"].as_str().map(|c| self.store.channel(c)).transpose()?.flatten().filter(|c| c.calendar && self.channel_off(c)) {
-                    return refuse(message, "e.p.msg.kind-off", &format!("#{} is read-only: whoever hosts this community has turned off calendar channels.", channel.name)).map(Some);
+                    return refuse(message, "e.p.msg.kind-off", &format!("#{} is read-only: whoever hosts this Storm has turned off calendar channels.", channel.name)).map(Some);
                 }
                 let event = StoredEvent { id: format!("evt-{}", uuid::Uuid::new_v4()), data, organizer: did.to_string(), sequence: 0, cancelled: false, created_at: now, updated_at: now };
                 self.store.save_event(&event)?;

@@ -241,10 +241,10 @@ async fn response(State(state): State<Arc<AppState>>, Json(answer): Json<Answer>
         return refusal(StatusCode::BAD_REQUEST, why);
     }
     let Some(member) = member_for(&state, &signed_in.did).await else {
-        return refusal(StatusCode::FORBIDDEN, "You signed in, but you aren't a member of this community. Join it in Wyvrn first.");
+        return refusal(StatusCode::FORBIDDEN, "You signed in, but you aren't a member of this Storm. Enter it in Wyvrn first.");
     };
     if state.community.store.banned(&member.did, at).ok().flatten().is_some() {
-        return refusal(StatusCode::FORBIDDEN, "You can't sign in to this community.");
+        return refusal(StatusCode::FORBIDDEN, "You can't sign in to this Storm.");
     }
     let store = &state.community.store;
     let (token, csrf) = (super::store::secret(), super::store::secret());
