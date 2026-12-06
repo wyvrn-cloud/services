@@ -161,7 +161,33 @@ pub fn render_discord(message: &Value, roles: &HashMap<String, String>, emoji: &
         rest = &after[end + 1..];
     }
     out.push_str(rest);
-    out.trim().to_string()
+    let out = out.trim();
+    match gif_of(message, out) {
+        Some(picture) => picture,
+        None => out.to_string(),
+    }
+}
+
+/// Where a Discord message that is only a link to a GIF's page (Discord's GIF
+/// picker sends one, at KLIPY) has the GIF itself: the picture Discord's preview
+/// of the page found (its `thumbnail` or `image`), where it is at KLIPY's own
+/// picture hosts. A message that is only such a picture's address is what Wyvrn's
+/// own GIF picker sends, and shown as the GIF. The preview often comes a moment
+/// after the message, as a change to it.
+pub fn gif_of(message: &Value, text: &str) -> Option<String> {
+    if !text.starts_with("https://") || text.contains(char::is_whitespace) {
+        return None;
+    }
+    let embed = message["embeds"].as_array()?.iter().find(|e| matches!(e["type"].as_str(), Some("gifv" | "image")) && e["url"] == text)?;
+    [&embed["thumbnail"]["url"], &embed["image"]["url"]].into_iter().filter_map(Value::as_str).find(|picture| is_gif_picture(picture)).map(str::to_string)
+}
+
+/// A picture at one of KLIPY's hosts (as wyvrn-chat's GIFs know them).
+fn is_gif_picture(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else { return false };
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    matches!(host, "static.klipy.com" | "static1.klipy.com" | "static2.klipy.com") && (path.ends_with(".gif") || path.ends_with(".webp")) && !url.contains(char::is_whitespace)
 }
 
 /// Where Discord serves a sticker's picture (its `format_type`: PNG and APNG as
@@ -1348,7 +1374,9 @@ impl Bridge {
         let mut content = render_discord(message, &role_names, &emoji);
         // (Its files and stickers stay as they were; links to files that weren't
         // kept, and the names of stickers that weren't, too.)
-        let kept: Vec<&str> = copy.content.as_deref().unwrap_or_default().lines().filter(|l| (l.starts_with("https://") || l.starts_with("[sticker: ")) && !content.contains(*l)).collect();
+        // (Not a link the message itself has, as a GIF's page put by its picture.)
+        let said = message["content"].as_str().unwrap_or_default();
+        let kept: Vec<&str> = copy.content.as_deref().unwrap_or_default().lines().filter(|l| (l.starts_with("https://") || l.starts_with("[sticker: ")) && !content.contains(*l) && !said.contains(*l)).collect();
         for line in kept {
             push_line(&mut content, line);
         }
@@ -1508,6 +1536,21 @@ mod tests {
         ] } });
         assert_eq!(linked_discord(&member), vec!["80351110224678912".to_string()]);
         assert!(linked_discord(&json!({ "profile": {} })).is_empty());
+    }
+
+    #[test]
+    fn a_gif_s_page_is_sent_on_as_its_picture() {
+        let page = "https://klipy.com/gifs/markiplier-smash";
+        let picture = "https://static2.klipy.com/ii/4493/25/63/UYblMQwsHEz24SVnqvoM.webp";
+        let embed = json!({ "type": "gifv", "url": page, "thumbnail": { "url": picture }, "video": { "url": "https://static2.klipy.com/ii/4493/25/63/li9hJlrXfyDbxi.mp4" } });
+        let message = json!({ "content": page, "embeds": [embed] });
+        assert_eq!(render_discord(&message, &HashMap::new(), &HashMap::new()), picture);
+        // Not yet previewed; said with words; a picture elsewhere.
+        assert_eq!(render_discord(&json!({ "content": page }), &HashMap::new(), &HashMap::new()), page);
+        let with_words = json!({ "content": format!("{page} lol"), "embeds": [embed] });
+        assert_eq!(render_discord(&with_words, &HashMap::new(), &HashMap::new()), format!("{page} lol"));
+        let elsewhere = json!({ "content": page, "embeds": [{ "type": "gifv", "url": page, "thumbnail": { "url": "https://evil.example/x.gif" } }] });
+        assert_eq!(render_discord(&elsewhere, &HashMap::new(), &HashMap::new()), page);
     }
 
     #[test]
