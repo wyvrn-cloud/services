@@ -1081,6 +1081,17 @@ async fn an_admin_opens_voice_channels_with_a_text_chat_of_their_own() {
     let changed = admin.community("update-channel", json!({ "channel": id, "voice": { "transport": "webrtc", "limit": null } })).await;
     let listed = changed["body"]["channels"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
     assert_eq!((listed["voice"]["transport"].as_str(), listed["voice"]["screen"].as_str(), listed["voice"].get("limit")), (Some("webrtc"), Some("admins"), None));
+    // Its sound quality: kbit/s within Opus's range, the bitrate no higher than the most.
+    let quality = admin.community("update-channel", json!({ "channel": id, "voice": { "bitrate": 64, "max_bitrate": 96, "stereo": false } })).await;
+    let listed = quality["body"]["channels"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
+    assert_eq!((listed["voice"]["bitrate"].as_i64(), listed["voice"]["max_bitrate"].as_i64(), listed["voice"]["stereo"].as_bool()), (Some(64), Some(96), Some(false)));
+    assert_eq!(admin.community("update-channel", json!({ "channel": id, "voice": { "bitrate": 128 } })).await["body"]["code"], "e.p.msg.invalid-voice");
+    assert_eq!(admin.community("update-channel", json!({ "channel": id, "voice": { "max_bitrate": 600 } })).await["body"]["code"], "e.p.msg.invalid-voice");
+    assert_eq!(admin.community("update-channel", json!({ "channel": id, "voice": { "stereo": "yes" } })).await["body"]["code"], "e.p.msg.invalid-voice");
+    // Taken away, each is its default again (32, and 128 at most): 64 now fits under no most at all.
+    let back = admin.community("update-channel", json!({ "channel": id, "voice": { "max_bitrate": null, "stereo": null } })).await;
+    let listed = back["body"]["channels"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
+    assert_eq!((listed["voice"]["bitrate"].as_i64(), listed["voice"].get("max_bitrate"), listed["voice"].get("stereo")), (Some(64), None, None));
     let text = open_channel(&admin, "general").await;
     let set = admin.community("set-voice", json!({ "transport": "webrtc", "invites_to": text })).await;
     assert_eq!((set["body"]["voice"]["transport"].as_str(), set["body"]["voice"]["invites_to"].as_str()), (Some("webrtc"), Some(text.as_str())));
@@ -3226,7 +3237,7 @@ async fn an_owner_imports_a_discord_template_and_again_once_it_has_changed() {
     advance(&owner, "mr", "save", json!({ format!("role-{mods}"): true })).await;
     let told = member.community("join", json!({})).await["body"].clone();
     assert_eq!(channel(&told, "staff-chat")["topic"].as_str().unwrap().chars().count(), 1024);
-    assert_eq!(channel(&told, "Private Bunker")["voice"]["limit"], 5);
+    assert_eq!((channel(&told, "Private Bunker")["voice"]["limit"].as_i64(), channel(&told, "Private Bunker")["voice"]["bitrate"].as_i64()), (Some(5), Some(64)));
     assert!(channel(&told, "staff-chat")["permissions"].as_array().unwrap().contains(&json!("view_channel")));
 
     // Changed here since: #general's topic. Changed in the template: #general's

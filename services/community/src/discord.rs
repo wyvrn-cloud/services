@@ -434,6 +434,7 @@ impl Community {
         if let Some(voice) = &channel.voice {
             here["limit"] = voice["limit"].clone();
             here["stage"] = json!(voice["stage"] == true);
+            here["bitrate"] = voice["bitrate"].clone();
         }
         if let Some(tags) = &channel.forum {
             here["tags"] = json!(tags.as_array().into_iter().flatten().map(|t| json!({ "name": t["name"], "emoji": t["emoji"] })).collect::<Vec<_>>());
@@ -641,9 +642,8 @@ impl Community {
                 want["limit"] = json!(limit);
                 // A stage on Discord is one here (community-voice/1.0's "Stages").
                 want["stage"] = json!(as_on_discord == Some("stage"));
-                if channel["bitrate"].as_i64().is_some_and(|b| b != 64_000) {
-                    miss("A voice channel's sound quality (bitrate)".into());
-                }
+                // Its bitrate is the one sent at here (community-voice/1.0's "Sound quality"), in kbit/s, at most 128.
+                want["bitrate"] = json!(channel["bitrate"].as_i64().map(|b| (b / 1000).clamp(8, 128)));
             }
             // An announcement channel on Discord is one here.
             if kind == "text" {
@@ -1204,7 +1204,7 @@ impl Community {
                 let name = self.free_channel_name(want["name"].as_str().unwrap_or("channel"), voice, None)?;
                 self.store.add_channel(&id, &name, want["topic"].as_str().unwrap_or_default(), owner, now)?;
                 if voice {
-                    self.store.set_channel_voice(&id, &crate::community::clean_voice(&json!({ "limit": want["limit"], "stage": want["stage"] == true }), None).unwrap_or_else(|_| json!({})))?;
+                    self.store.set_channel_voice(&id, &crate::community::clean_voice(&json!({ "limit": want["limit"], "stage": want["stage"] == true, "bitrate": want["bitrate"] }), None).unwrap_or_else(|_| json!({})))?;
                 }
                 if want["kind"] == "forum" {
                     self.store.set_forum(&id, &crate::posting::read_tags(&tags_given(&want["tags"], None), None).unwrap_or_else(|_| json!([])))?;
@@ -1290,6 +1290,11 @@ impl Community {
                 }
                 if has("limit") && voice {
                     let settings = crate::community::clean_voice(&json!({ "limit": want["limit"] }), channel.voice.as_ref()).unwrap_or_else(|_| channel.voice.clone().unwrap_or_default());
+                    self.store.set_channel_voice(local, &settings)?;
+                }
+                if has("bitrate") && voice {
+                    let held = self.store.channel(local)?.and_then(|c| c.voice);
+                    let settings = crate::community::clean_voice(&json!({ "bitrate": want["bitrate"] }), held.as_ref()).unwrap_or_else(|_| held.clone().unwrap_or_default());
                     self.store.set_channel_voice(local, &settings)?;
                 }
                 // Imported before as a voice channel, and a stage on Discord: one now too.

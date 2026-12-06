@@ -127,6 +127,11 @@ const MAX_INVITE_NOTE: usize = 200;
 const MAX_RULES: usize = 20_000;
 /// The most a voice channel's `limit` may be.
 const MAX_VOICE_LIMIT: i64 = 500;
+/// What a voice channel's `bitrate` and `max_bitrate` may be, in kbit/s (Opus's range).
+const VOICE_BITRATES: std::ops::RangeInclusive<i64> = 8..=510;
+/// A voice channel's `bitrate` and `max_bitrate` where it says none.
+const DEFAULT_VOICE_BITRATE: i64 = 32;
+const DEFAULT_VOICE_MAX_BITRATE: i64 = 128;
 
 /// The kinds of channel a host may turn off (`disabled_channel_kinds`): every
 /// kind but a plain text channel.
@@ -222,6 +227,35 @@ pub fn clean_voice(given: &Value, held: Option<&Value>) -> Result<Value, &'stati
             }
             None => return Err("A voice channel holds between 1 and 500."),
         },
+    }
+    // Sound quality (community-voice/1.0's "Sound quality"): kbit/s, and whether stereo may be sent.
+    for field in ["bitrate", "max_bitrate"] {
+        match given.get(field) {
+            None => {}
+            Some(Value::Null) => {
+                out.remove(field);
+            }
+            Some(value) => match value.as_i64().filter(|n| VOICE_BITRATES.contains(n)) {
+                Some(n) => {
+                    out.insert(field.into(), json!(n));
+                }
+                None => return Err("A voice bitrate is between 8 and 510 kbit/s."),
+            },
+        }
+    }
+    match given.get("stereo") {
+        None => {}
+        Some(Value::Null) => {
+            out.remove("stereo");
+        }
+        Some(Value::Bool(on)) => {
+            out.insert("stereo".into(), json!(on));
+        }
+        Some(_) => return Err("Stereo is true or false."),
+    }
+    let kbps = |field: &str, otherwise: i64| out.get(field).and_then(Value::as_i64).unwrap_or(otherwise);
+    if kbps("bitrate", DEFAULT_VOICE_BITRATE) > kbps("max_bitrate", DEFAULT_VOICE_MAX_BITRATE) {
+        return Err("A voice channel's bitrate is no higher than its most.");
     }
     Ok(Value::Object(out))
 }
