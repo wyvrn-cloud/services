@@ -82,13 +82,45 @@ pub fn bitmap(url: &str) -> Option<String> {
     (!bytes.is_empty() && bytes.len() <= MAX_PICTURE_BYTES).then(|| format!("data:{media_type};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
 }
 
-/// A picture in a card is one that came inside a profile or an invite.
-const MAX_PICTURE_BYTES: usize = 512 * 1024;
+/// The most a picture in a card may be: a Storm's own picture may be up to 1 MB.
+pub const MAX_PICTURE_BYTES: usize = 1024 * 1024;
 
-fn inline(image: &Option<Image>) -> Option<String> {
-    // Only a picture that is right there. One that is elsewhere would have this
-    // service fetching whatever address a profile cares to name.
-    image.as_ref().filter(|image| image.is_inline()).and_then(|image| bitmap(&image.url))
+/// A profile's picture, for a card: one that is right there, or one at an
+/// `https:` address whose bytes are the SHA-256 the profile names (a Storm's
+/// whois names its picture by link since its pictures grew to 1 MB, and its card
+/// showed a pattern instead, 2026-12-05). Fetched as a DID's files are: public
+/// hosts only, no redirects, a few seconds at most.
+async fn picture(image: &Option<Image>, fetch: &dyn Fetch) -> Option<String> {
+    let image = image.as_ref()?;
+    if image.is_inline() {
+        return bitmap(&image.url);
+    }
+    let wanted = image.sha256.as_deref()?;
+    if !image.url.starts_with("https://") {
+        return None;
+    }
+    let bytes = fetch.picture(&image.url).await.ok()??;
+    if !matches_sha256(&bytes, wanted) {
+        return None;
+    }
+    bitmap(&format!("data:{};base64,{}", sniffed(&bytes)?, base64::engine::general_purpose::STANDARD.encode(&bytes)))
+}
+
+fn matches_sha256(bytes: &[u8], wanted: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    let got: String = Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect();
+    got.eq_ignore_ascii_case(wanted)
+}
+
+/// What kind of bitmap `bytes` are, by their first bytes rather than by anyone's word.
+fn sniffed(bytes: &[u8]) -> Option<&'static str> {
+    match bytes {
+        [0x89, b'P', b'N', b'G', ..] => Some("image/png"),
+        [0xFF, 0xD8, 0xFF, ..] => Some("image/jpeg"),
+        [b'G', b'I', b'F', b'8', ..] => Some("image/gif"),
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("image/webp"),
+        _ => None,
+    }
 }
 
 /// Whether `did` is a `did:web` or `did:webvh` as an app would take one: nothing in
@@ -107,10 +139,20 @@ pub fn written(did: &str) -> String {
     }
 }
 
+/// What a [`Fetch`] gives in time: what is there, `None` if nothing is (404).
+pub type Fetching<'a, T> = Pin<Box<dyn Future<Output = Result<Option<T>, String>> + Send + 'a>>;
+
 /// Getting a DID's files: the only part that touches a network.
 pub trait Fetch: Send + Sync {
     /// The text at `url`, or `None` if there is nothing there (404).
     fn get<'a>(&'a self, url: &'a str) -> Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + 'a>>;
+
+    /// The bytes of the picture at `url`, at most [`MAX_PICTURE_BYTES`], or `None`
+    /// if there is nothing there. Fetches nothing unless the fetcher says how.
+    fn picture<'a>(&'a self, url: &'a str) -> Fetching<'a, Vec<u8>> {
+        let _ = url;
+        Box::pin(async { Ok(None) })
+    }
 }
 
 /// A DID's document, its log and its whois, and room to spare. More asks than
@@ -161,9 +203,18 @@ pub async fn of_address(did: &str, fetch: &dyn Fetch, config: &Config) -> Result
         label: written(&resolved.did),
         name: profile.and_then(|profile| profile.name.clone()),
         description: profile.and_then(|profile| profile.description.clone()),
-        picture: profile.and_then(|profile| inline(&profile.image)),
-        banner: profile.and_then(|profile| inline(&profile.banner)),
-        background: profile.and_then(|profile| inline(&profile.background)),
+        picture: match profile {
+            Some(profile) => picture(&profile.image, fetch).await,
+            None => None,
+        },
+        banner: match profile {
+            Some(profile) => picture(&profile.banner, fetch).await,
+            None => None,
+        },
+        background: match profile {
+            Some(profile) => picture(&profile.background, fetch).await,
+            None => None,
+        },
         marks,
     })
 }
@@ -248,33 +299,45 @@ impl Https {
                 .build()?,
         ))
     }
+
+    /// What is at `url`, at most `most` bytes; `None` for a 404.
+    async fn bytes(&self, url: &str, most: usize) -> Result<Option<Vec<u8>>, String> {
+        let parsed = reqwest::Url::parse(url).map_err(|e| e.to_string())?;
+        // A host written as an address never goes through the lookup above.
+        let host = parsed.host_str().unwrap_or_default().trim_matches(['[', ']']);
+        if host.parse::<IpAddr>().is_ok() || host.eq_ignore_ascii_case("localhost") {
+            return Err(format!("{host} is not a public host"));
+        }
+        let mut response = self.0.get(parsed.clone()).send().await.map_err(|e| format!("couldn't reach {host}: {e}"))?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return Err(format!("couldn't reach {host} ({})", response.status()));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+            bytes.extend_from_slice(&chunk);
+            if bytes.len() > most {
+                return Err(format!("{host} answered with more than was asked for"));
+            }
+        }
+        Ok(Some(bytes))
+    }
 }
 
 impl Fetch for Https {
     fn get<'a>(&'a self, url: &'a str) -> Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + 'a>> {
         Box::pin(async move {
-            let parsed = reqwest::Url::parse(url).map_err(|e| e.to_string())?;
-            // A host written as an address never goes through the lookup above.
-            let host = parsed.host_str().unwrap_or_default().trim_matches(['[', ']']);
-            if host.parse::<IpAddr>().is_ok() || host.eq_ignore_ascii_case("localhost") {
-                return Err(format!("{host} is not a public host"));
+            match self.bytes(url, MAX_FILE_BYTES).await? {
+                Some(bytes) => String::from_utf8(bytes).map(Some).map_err(|_| format!("{url} is not text")),
+                None => Ok(None),
             }
-            let mut response = self.0.get(parsed.clone()).send().await.map_err(|e| format!("couldn't reach {host}: {e}"))?;
-            if response.status() == reqwest::StatusCode::NOT_FOUND {
-                return Ok(None);
-            }
-            if !response.status().is_success() {
-                return Err(format!("couldn't reach {host} ({})", response.status()));
-            }
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
-                bytes.extend_from_slice(&chunk);
-                if bytes.len() > MAX_FILE_BYTES {
-                    return Err(format!("{host} answered with more than a DID's file would be"));
-                }
-            }
-            String::from_utf8(bytes).map(Some).map_err(|_| format!("{url} is not text"))
         })
+    }
+
+    fn picture<'a>(&'a self, url: &'a str) -> Fetching<'a, Vec<u8>> {
+        Box::pin(self.bytes(url, MAX_PICTURE_BYTES))
     }
 }
 
@@ -294,6 +357,54 @@ mod tests {
     }
     use super::*;
     use serde_json::json;
+
+    /// Pictures by address, and how many were asked for.
+    struct Pictures(std::collections::HashMap<String, Vec<u8>>, std::sync::atomic::AtomicUsize);
+
+    impl Fetch for Pictures {
+        fn get<'a>(&'a self, _url: &'a str) -> Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + 'a>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn picture<'a>(&'a self, url: &'a str) -> Fetching<'a, Vec<u8>> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move { Ok(self.0.get(url).cloned()) })
+        }
+    }
+
+    fn linked(url: &str, sha256: Option<&str>) -> Option<Image> {
+        Some(Image { url: url.into(), media_type: Some("image/png".into()), width: None, height: None, sha256: sha256.map(str::to_string) })
+    }
+
+    #[tokio::test]
+    async fn a_linked_picture_is_shown_only_as_its_profile_hashed_it() {
+        use sha2::{Digest, Sha256};
+        let gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;".to_vec();
+        let hash: String = Sha256::digest(&gif).iter().map(|b| format!("{b:02x}")).collect();
+        let at = "https://storm.example/profile-picture/x";
+        let fetch = Pictures(std::collections::HashMap::from([(at.to_string(), gif.clone())]), Default::default());
+        let shown = picture(&linked(at, Some(&hash)), &fetch).await.expect("the picture");
+        // Its kind from its bytes, not from the profile's word (it said PNG).
+        assert_eq!(shown, format!("data:image/gif;base64,{}", base64::engine::general_purpose::STANDARD.encode(&gif)));
+        assert_eq!(picture(&linked(at, Some(&"0".repeat(64))), &fetch).await, None, "other bytes than were hashed");
+        assert_eq!(picture(&linked("https://storm.example/gone", Some(&hash)), &fetch).await, None);
+        let asked = fetch.1.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(picture(&linked(at, None), &fetch).await, None, "no hash, nothing to check");
+        assert_eq!(picture(&linked("http://storm.example/profile-picture/x", Some(&hash)), &fetch).await, None);
+        assert_eq!(fetch.1.load(std::sync::atomic::Ordering::SeqCst), asked, "neither was fetched");
+        // An inline one is never fetched.
+        let inline = Some(Image { url: "data:image/png;base64,iVBORw0KGgo=".into(), media_type: None, width: None, height: None, sha256: None });
+        assert!(picture(&inline, &fetch).await.is_some());
+        assert_eq!(fetch.1.load(std::sync::atomic::Ordering::SeqCst), asked);
+    }
+
+    #[test]
+    fn a_picture_s_kind_is_read_from_its_bytes() {
+        assert_eq!(sniffed(b"\x89PNG\r\n"), Some("image/png"));
+        assert_eq!(sniffed(b"\xFF\xD8\xFF\xE0"), Some("image/jpeg"));
+        assert_eq!(sniffed(b"GIF89a"), Some("image/gif"));
+        assert_eq!(sniffed(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
+        assert_eq!(sniffed(b"<svg/>"), None);
+    }
 
     #[test]
     fn an_address_is_only_what_one_is_made_of() {
