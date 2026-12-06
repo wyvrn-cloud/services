@@ -1313,6 +1313,33 @@ async fn the_relay_is_told_what_each_token_may_publish_from_who_is_in_the_room_n
 }
 
 #[tokio::test]
+async fn who_watches_a_share_is_said_in_presence_so_its_sharer_can_count_them() {
+    let server = voice_server().await;
+    let (admin, member) = (Peer::start(&server).await, Peer::start(&server).await);
+    server.admit(&[&admin, &member]);
+    let made = admin.community("create-channel", json!({ "name": "lounge", "kind": "voice", "voice": {} })).await;
+    let lounge = made["body"]["created"].as_str().unwrap().to_string();
+    let sharer = voice(&admin, "join", json!({ "channel": lounge })).await["body"]["participant"].as_str().unwrap().to_string();
+    voice(&member, "join", json!({ "channel": lounge })).await;
+    let mut live = Live::open(&admin, &server).await;
+    live.send(&admin, "watch-presence", json!({})).await;
+    live.next_of(&admin, "presence").await;
+    // The member watches the admin's screen: said, each once, ill-formed entries left out.
+    let watching = json!([format!("{sharer}/screen"), format!("{sharer}/screen"), "nobody", format!("{sharer}/microwave")]);
+    assert!(tell(&member, "state", json!({ "channel": lounge, "muted": false, "deafened": false, "sharing": {}, "watching": watching })).await.is_none());
+    let told = live.next_of(&admin, "presence").await;
+    let entry = told["body"]["channels"][0]["participants"].as_array().unwrap().iter().find(|p| p["participant"] != sharer.as_str()).unwrap().clone();
+    assert_eq!(entry["watching"], json!([format!("{sharer}/screen")]), "{entry}");
+    // A state that doesn't say leaves it as it was; an empty list stops it.
+    assert!(tell(&member, "state", json!({ "channel": lounge, "muted": true, "deafened": false, "sharing": {} })).await.is_none());
+    let still = live.next_of(&admin, "presence").await;
+    assert!(still["body"]["channels"][0]["participants"].as_array().unwrap().iter().any(|p| p["watching"] == json!([format!("{sharer}/screen")])), "{still}");
+    assert!(tell(&member, "state", json!({ "channel": lounge, "muted": true, "deafened": false, "sharing": {}, "watching": [] })).await.is_none());
+    let stopped = live.next_of(&admin, "presence").await;
+    assert!(stopped["body"]["channels"][0]["participants"].as_array().unwrap().iter().all(|p| p.get("watching").is_none()), "{stopped}");
+}
+
+#[tokio::test]
 async fn on_a_stage_the_audience_listens_raises_hands_and_moderators_choose_who_speaks() {
     let server = voice_server().await;
     let (admin, member) = (Peer::start(&server).await, Peer::start(&server).await);

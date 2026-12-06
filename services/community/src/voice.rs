@@ -100,6 +100,26 @@ pub struct Participant {
     pub speaker: bool,
     /// On a stage, in the audience: when they raised their hand to speak.
     pub hand: Option<i64>,
+    /// What they are watching (`<participant>/<kind>`), as their `state` last said:
+    /// so a sharer can be told how many watch (community-voice/1.0's `watching`).
+    pub watching: Vec<String>,
+}
+
+/// The most a `state`'s `watching` may name.
+const MOST_WATCHED: usize = 32;
+
+/// `state`'s `watching`, kept only where well formed: `<participant>/<kind>`, a
+/// kind that can be shared, each once, at most [`MOST_WATCHED`].
+fn watching_from(value: &Value) -> Option<Vec<String>> {
+    let list = value.as_array()?;
+    let mut out: Vec<String> = Vec::new();
+    for item in list.iter().filter_map(Value::as_str) {
+        let well_formed = item.len() <= 200 && item.split_once('/').is_some_and(|(id, kind)| !id.is_empty() && ["camera", "screen", "avatar"].contains(&kind));
+        if well_formed && !out.iter().any(|held| held == item) && out.len() < MOST_WATCHED {
+            out.push(item.to_string());
+        }
+    }
+    Some(out)
 }
 
 /// Whether a voice channel is a stage (community-voice/1.0's "Stages"): its
@@ -462,6 +482,9 @@ impl Rooms {
                         entry["hand"] = json!(at);
                     }
                 }
+                if !p.watching.is_empty() {
+                    entry["watching"] = json!(p.watching);
+                }
                 entry
             })
             .collect()
@@ -734,6 +757,7 @@ impl Rooms {
                                 // On a stage everyone comes in listening.
                                 speaker: false,
                                 hand: None,
+                                watching: Vec::new(),
                             };
                             room.participants.insert(p.id.clone(), p.clone());
                             p
@@ -825,11 +849,14 @@ impl Rooms {
                         Some(_) => None,
                         None => p.hand,
                     };
-                    let changed = p.muted != muted || p.deafened != deafened || p.sharing != sharing || p.hand != hand;
+                    // What they watch, where they say (an app from before says nothing: as it was).
+                    let watching = body.get("watching").and_then(watching_from).unwrap_or_else(|| p.watching.clone());
+                    let changed = p.muted != muted || p.deafened != deafened || p.sharing != sharing || p.hand != hand || p.watching != watching;
                     p.muted = muted;
                     p.deafened = deafened;
                     p.sharing = sharing;
                     p.hand = hand;
+                    p.watching = watching;
                     changed
                 };
                 let mut outcome = VoiceOutcome::default();
