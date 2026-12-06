@@ -17,6 +17,9 @@ wyvrn-community [--config <path>] move-files-to-bucket move every attached file 
 wyvrn-community [--config <path>] discord-survey <folder> [<channel>...] [--out <file>]
                                                        what a DiscordChatExporter backup (JSON, --media) holds and what
                                                        importing it would take: messages, attachments, disk space. Counts only.
+wyvrn-community [--config <path>] keep-discord-expressions <imported.json>
+                                                       keeps what import-expressions made of a Discord server's own
+                                                       emoji and stickers here, for a bridge to write them as these
 wyvrn-community [--config <path>] import-discord <folder> <channel>...|--all [--map <discord-id>=<channel>]
                      [--text-only] [--no-threads] [--expressions <folder>] [--refresh-embeds] [--refresh-files]
                      [--refresh-mentions] [--dry-run]
@@ -93,6 +96,12 @@ async fn main() -> anyhow::Result<()> {
         ["tell-members"] => {
             wyvrn_community::serve::open_store(&config)?.ask_to_tell_members()?;
             println!("members are told the community as it now stands within a minute (while the server is running)");
+            Ok(())
+        }
+        ["keep-discord-expressions", file] => {
+            let text = std::fs::read_to_string(file).map_err(|e| anyhow::anyhow!("{file}: {e}"))?;
+            let kept = wyvrn_community::community::Community::keep_discord_expressions(&wyvrn_community::serve::open_store(&config)?, &serde_json::from_str(&text)?)?;
+            println!("kept what {kept} of the Discord server's emoji and stickers became here, for a bridge");
             Ok(())
         }
         ["recount"] => {

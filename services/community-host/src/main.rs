@@ -376,7 +376,9 @@ async fn main() -> anyhow::Result<()> {
                 all.extend(new.clone());
             }
             std::fs::write(&out, serde_json::to_string_pretty(&all)?)?;
-            println!("done; what each Discord id became: {}", out.display());
+            // Kept by the community too, for a bridge to write them as these.
+            let kept = wyvrn_community::community::Community::keep_discord_expressions(&wyvrn_community::store::Store::open(&stores.community)?, &all)?;
+            println!("done; what each Discord id became: {} ({kept} kept by the community)", out.display());
             println!("members see the new packs the next time their app asks the community for its details");
             Ok(())
         }

@@ -152,7 +152,12 @@ pub fn run(store: &Store, files: Option<&Files>, public_url: &str, name: &str, a
         Some(folder) => {
             let path = folder.join("imported.json");
             let text = std::fs::read_to_string(&path).with_context(|| format!("{}: run import-expressions first", path.display()))?;
-            history::expressions_from(&serde_json::from_str(&text)?, &format!("{public_url}s/"))
+            let imported: serde_json::Value = serde_json::from_str(&text)?;
+            // Kept, for a bridge to write the server's own emoji and stickers as these.
+            if !asked.dry_run {
+                crate::community::Community::keep_discord_expressions(store, &imported)?;
+            }
+            history::expressions_from(&imported, &format!("{public_url}s/"))
         }
         None => HashMap::new(),
     };

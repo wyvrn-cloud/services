@@ -232,6 +232,11 @@ impl Store {
         self.db.lock().query_row("SELECT discord_id, did, state, at, decided_by FROM discord_claims WHERE discord_id = ?1", params![discord_id], claim_from)
     }
 
+    /// Every Discord account claimed: `(Discord id, the member's DID)`.
+    pub fn claimed_discord(&self) -> wyvrn_service::db::Result<Vec<(String, String)>> {
+        self.db.lock().query("SELECT discord_id, did FROM discord_claims WHERE state = 'claimed' ORDER BY discord_id", params![], |row| Ok((row.get(0)?, row.get(1)?)))
+    }
+
     pub fn claim_of(&self, did: &str) -> wyvrn_service::db::Result<Option<Claim>> {
         Ok(self.db.lock().query("SELECT discord_id, did, state, at, decided_by FROM discord_claims WHERE did = ?1 ORDER BY at DESC", params![did], claim_from)?.into_iter().next())
     }

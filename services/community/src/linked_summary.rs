@@ -122,6 +122,12 @@ impl Store {
             .unwrap_or_default())
     }
 
+    /// Every member's linked accounts' summaries: `(DID, summaries)`.
+    pub fn all_member_linked(&self) -> wyvrn_service::db::Result<Vec<(String, Value)>> {
+        let rows: Vec<(String, Option<String>)> = self.db.lock().query("SELECT did, summaries FROM member_linked WHERE summaries IS NOT NULL ORDER BY did", params![], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.into_iter().filter_map(|(did, text)| Some((did, serde_json::from_str(&text?).ok()?))).collect())
+    }
+
     pub fn set_member_linked(&self, did: &str, kept: &Kept, now: i64) -> wyvrn_service::db::Result<()> {
         let mut db = self.db.lock();
         db.execute("DELETE FROM member_linked WHERE did = ?1", params![did])?;

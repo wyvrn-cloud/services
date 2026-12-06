@@ -68,7 +68,55 @@ impl Community {
         mark(&mut body["channels"], &channels, "");
         mark(&mut body["categories"], &channels, "category:");
         mark(&mut body["roles"], &roles, "");
+        // Who is who there, and what the server's own emoji and stickers became.
+        let mut accounts: Vec<(String, String)> = self.store.claimed_discord()?;
+        for (did, summaries) in self.store.all_member_linked()? {
+            for account in discord_accounts_in(&summaries) {
+                if !accounts.iter().any(|(known, _)| *known == account) {
+                    accounts.push((account, did.clone()));
+                }
+            }
+        }
+        let mut members = Vec::new();
+        for (account, did) in accounts {
+            if self.store.member(&did)?.is_some() {
+                members.push(json!({ "account": account, "member": self.store.member_id(&did, wyvrn_service::now())? }));
+            }
+        }
+        let mut expressions = Vec::new();
+        if let Some(kept) = &self.expressions {
+            for kind in ["emoji", "sticker"] {
+                for mapped in self.store.discord_mapped(kind)? {
+                    let Some((pack, file)) = mapped.local.as_deref().and_then(|local| local.split_once('/')) else { continue };
+                    expressions.push(json!({ "id": mapped.discord_id, "kind": kind, "pack": kept.processor.link(pack), "file": file }));
+                }
+            }
+        }
+        body["discord"] = json!({ "members": members, "expressions": expressions });
         Ok(())
+    }
+
+    /// Keeps what an `import-expressions` run says each of a Discord server's own
+    /// emoji and stickers became here (its `imported.json`: Discord id ->
+    /// `{ kind, discord_name, pack, file }`), for a bridge to write them as these.
+    /// How many it kept.
+    pub fn keep_discord_expressions(store: &crate::store::Store, imported: &Value) -> anyhow::Result<usize> {
+        let mut kept = 0;
+        for (id, item) in imported.as_object().into_iter().flatten() {
+            let kind = match item["kind"].as_str() {
+                Some("sticker") => "sticker",
+                Some(_) => "emoji",
+                None => continue,
+            };
+            let (Some(pack), Some(file)) = (item["pack"].as_str(), item["file"].as_str()) else { continue };
+            if !id.chars().all(|c| c.is_ascii_digit()) || pack.contains('/') || file.contains('/') {
+                continue;
+            }
+            let name = item["discord_name"].as_str().unwrap_or_default().to_string();
+            store.set_discord_mapped(kind, &crate::discord_roles::Mapped { discord_id: id.clone(), local: Some(format!("{pack}/{file}")), name, bot: None })?;
+            kept += 1;
+        }
+        Ok(kept)
     }
 
     pub fn bridges(&self, did: &str) -> anyhow::Result<bool> {
@@ -123,5 +171,45 @@ impl Community {
             return Ok(Err(("e.p.msg.invalid-reaction", "as needs their id there.".into())));
         };
         Ok(Ok(self.outside_author(id)?.0))
+    }
+}
+
+/// The Discord accounts (user ids) a member's linked accounts' summaries name.
+fn discord_accounts_in(summaries: &Value) -> Vec<String> {
+    summaries
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["platform"] == "discord")
+        .filter_map(|s| outside_id(&s["account"]).map(str::to_string))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_the_server_s_own_emoji_and_stickers_became_is_kept() {
+        let store = crate::store::Store::in_memory().unwrap();
+        let imported = json!({
+            "500775750010535967": { "kind": "emoji", "discord_name": "Frosty67Smile", "pack": "fort-emoji", "shortcode": "frosty67smile", "file": "edc1.png" },
+            "600": { "kind": "sticker", "discord_name": "Coke Shakey", "pack": "fort-stickers", "file": "aa.gif" },
+            "../x": { "kind": "emoji", "pack": "p", "file": "f.png" },
+            "601": { "kind": "emoji", "pack": "../p", "file": "f.png" }
+        });
+        assert_eq!(Community::keep_discord_expressions(&store, &imported).unwrap(), 2);
+        let emoji = store.discord_mapped("emoji").unwrap();
+        assert_eq!((emoji.len(), emoji[0].local.as_deref(), emoji[0].name.as_str()), (1, Some("fort-emoji/edc1.png"), "Frosty67Smile"));
+        assert_eq!(store.discord_mapped("sticker").unwrap()[0].local.as_deref(), Some("fort-stickers/aa.gif"));
+        // Kept again, the same.
+        assert_eq!(Community::keep_discord_expressions(&store, &imported).unwrap(), 2);
+        assert_eq!(store.discord_mapped("emoji").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_member_s_discord_accounts_are_the_checked_ones() {
+        let summaries = json!([{ "platform": "discord", "account": "80351110224678912" }, { "platform": "twitch", "account": "1" }, { "platform": "discord", "account": "name" }]);
+        assert_eq!(discord_accounts_in(&summaries), vec!["80351110224678912".to_string()]);
     }
 }
