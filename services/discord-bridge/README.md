@@ -14,14 +14,21 @@ channel, whatever is said on either side is said on the other:
   user's as their own. Replies are answers here, threads are threads, and a forum
   post is a forum post, with its title and tags. `@everyone`, `@here` and role
   pings cross where Discord pinged them: `@everyone`/`@here` when Discord says it
-  did, a role when it may be mentioned or the author may ping any.
+  did, a role when it may be mentioned or the author may ping any. A Discord
+  user who is a member here (an account they claimed, or linked and verified) is
+  pinged as that member. The Discord server's own emoji are the Storm's where it
+  has them (by the id they were brought from, else by name), else `:name:`. A
+  sticker the Storm brought in is sent as its own sticker; another is Discord's
+  picture of it, linked from Discord, never copied.
 - **Wyvrn to Discord.** Each post is sent through a webhook the bridge makes in
   the Discord channel, as the member who wrote it, with their name and picture
   (the Storm's address for it, where that is https). Its files are attached,
   as many as Discord takes (10 MiB a message, 25 MiB on a server boosted to level
   2); the rest are a line under the post. An answer carries an embed naming who it
   answers, with a line of it and a link to it on Discord. Pings cross where the
-  Storm let the member make them. A poll is a Discord poll (votes on each side
+  Storm let the member make them, a member with a Discord account in the server
+  as that account. The Storm's emoji are the Discord server's of the same name,
+  else a `:name:` link to the picture. A poll is a Discord poll (votes on each side
   are counted apart). Edits and deletions follow. Reactions show as the bot's own,
   one of each emoji the Wyvrn side has. A thread here grows a thread from the
   Discord copy of its first post; a forum post is a Discord forum post.
@@ -29,7 +36,8 @@ channel, whatever is said on either side is said on the other:
 A text channel pairs with a Discord text or announcement channel, and a forum
 with a Discord forum or media channel. Roles and channels are matched as a
 Discord import matched them (the Storm tells the bridge, and nobody else,
-which Discord id each came from), else by name.
+which Discord id each came from), else by name; so are emoji and stickers, and
+the Storm tells the bridge which members are which Discord accounts.
 
 Neither side's copies are sent back. The bridge never stores what was said, only
 which post is which message.
@@ -76,4 +84,3 @@ every Storm it is in its profile each time it starts.
 
 - Polls are asked on both sides, but their votes are counted apart.
 - When Discord deletes the copy of a Wyvrn post, the post stays.
-- Pinging a person (not a role) crosses as their name, not as a ping.

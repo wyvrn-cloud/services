@@ -92,8 +92,20 @@ pub struct Bridge {
     /// accounts name that is in the linked Discord server, if any, and when asked.
     discord_accounts: Mutex<HashMap<MemberKey, Asked<Option<String>>>>,
     /// Each community's custom emoji (from its packs), by shortcode, and when read.
-    storm_emoji: Mutex<HashMap<String, Asked<HashMap<String, String>>>>,
+    storm_expressions: Mutex<HashMap<String, Asked<Expressions>>>,
     pub busy: tokio::sync::Mutex<()>,
+}
+
+/// A community's own emoji and stickers, as the bridge writes from them.
+#[derive(Clone, Default)]
+pub struct Expressions {
+    /// Custom emoji as written in a post (`![code](picture)`), by `id:<Discord
+    /// id>` (what the import made of the server's own) and `name:<shortcode>`.
+    pub emoji: HashMap<String, String>,
+    /// Its stickers' entries (with their `pack`), by picture.
+    pub stickers: HashMap<String, Value>,
+    /// What the server's own stickers became here, by Discord id.
+    pub from_discord: HashMap<String, Value>,
 }
 
 /// Something asked, and when (seconds).
@@ -113,9 +125,10 @@ pub fn shown_name(author: &Value, member: &Value) -> String {
 
 /// What a Discord message says, as Wyvrn shows it: people, roles (by `roles`,
 /// their names by id), channels and the server's own emoji called by name (`@Ann`,
-/// `:wave:`). An emoji the Storm has one of the same name (`emoji`, by shortcode)
-/// is written as that one (stickers/1.0's custom emoji in text). Its files and
-/// stickers are the caller's.
+/// `:wave:`). An emoji the Storm has as one of its own is written as that one
+/// (stickers/1.0's custom emoji in text): `emoji` by `id:<Discord id>`, what the
+/// import made of the server's own, else by `name:<lower case name>`. Its files
+/// and stickers are the caller's.
 pub fn render_discord(message: &Value, roles: &HashMap<String, String>, emoji: &HashMap<String, String>) -> String {
     let mentioned: HashMap<&str, String> = message["mentions"]
         .as_array()
@@ -145,9 +158,8 @@ pub fn render_discord(message: &Value, roles: &HashMap<String, String>, emoji: &
         } else if inner.starts_with(':') || inner.starts_with("a:") {
             let parts: Vec<&str> = inner.trim_start_matches("a:").trim_start_matches(':').splitn(2, ':').collect();
             (parts.len() == 2 && parts[1].chars().all(|c| c.is_ascii_digit())).then(|| {
-                let code = parts[0].to_ascii_lowercase();
-                match emoji.get(&code) {
-                    Some(picture) => format!("![{code}]({picture})"),
+                match emoji.get(&format!("id:{}", parts[1])).or_else(|| emoji.get(&format!("name:{}", parts[0].to_ascii_lowercase()))) {
+                    Some(written) => written.clone(),
                     None => format!(":{}:", parts[0]),
                 }
             })
@@ -289,25 +301,59 @@ pub fn name_on_discord(attachment: &Value, item: &Value) -> String {
     name
 }
 
-/// A Storm's emoji pack (stickers/1.0's `pack.json`, from `pack`): its custom
-/// emoji, by shortcode, at their pictures. Nothing for a pack of stickers.
-pub fn pack_emoji(pack: &str, said: &Value) -> Vec<(String, String)> {
-    if said["kind"] != "emoji" {
-        return Vec::new();
+/// What [`read_pack`] finds: `(shortcode, picture)` per emoji, and
+/// `(picture, entry)` per picture.
+pub type PackRead = (Vec<(String, String)>, Vec<(String, Value)>);
+
+/// A Storm's pack (stickers/1.0's `pack.json`, from `pack`), as the bridge
+/// writes from it: its custom emoji (`(shortcode, picture)`), and each picture's
+/// entry as a sticker is sent (with its `pack`).
+pub fn read_pack(pack: &str, said: &Value) -> PackRead {
+    let (mut emoji, mut entries) = (Vec::new(), Vec::new());
+    for entry in said["stickers"].as_array().into_iter().flatten().take(500) {
+        let Some(file) = entry["file"].as_str() else { continue };
+        let picture = format!("{pack}/{file}");
+        // A picture named as a pack's are, at this pack (the same check as an emoji's).
+        let written = format!("![ok]({picture})");
+        if written_emoji(&written).is_none_or(|(length, _, _)| length != written.len()) {
+            continue;
+        }
+        if said["kind"] == "emoji" {
+            if let Some(code) = entry["shortcode"].as_str() {
+                let written = format!("![{code}]({picture})");
+                if written_emoji(&written).is_some_and(|(length, _, _)| length == written.len()) {
+                    emoji.push((code.to_string(), picture.clone()));
+                }
+            }
+        } else {
+            let mut sticker = entry.clone();
+            sticker["pack"] = json!(pack);
+            entries.push((picture, sticker));
+        }
     }
-    said["stickers"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .take(500)
-        .filter_map(|entry| {
-            let code = entry["shortcode"].as_str()?;
-            let file = entry["file"].as_str()?;
-            let written = format!("![{code}]({pack}/{file})");
-            written_emoji(&written).filter(|(length, _, _)| *length == written.len())?;
-            Some((code.to_string(), format!("{pack}/{file}")))
-        })
-        .collect()
+    (emoji, entries)
+}
+
+/// A Storm's sticker (a pack's entry, with its `pack`) as a post carries one
+/// (community/1.0, as wyvrn-chat sends one): a media item of kind `sticker`, and
+/// its attachment, the picture by reference at its pack.
+pub fn wyvrn_sticker(entry: &Value) -> Option<(Value, Value)> {
+    let (pack, file, media_type) = (entry["pack"].as_str()?, entry["file"].as_str()?, entry["media_type"].as_str()?);
+    let sha256 = entry["sha256"].as_str().filter(|h| h.len() == 64)?;
+    let digest: Vec<u8> = (0..32).map(|i| u8::from_str_radix(&sha256[i * 2..i * 2 + 2], 16).ok()).collect::<Option<_>>()?;
+    let mut multihash = vec![0x12, 0x20];
+    multihash.extend(digest);
+    let id = file.split('.').next()?;
+    let mut sticker = json!({ "pack": pack, "id": id, "file": file, "media_type": media_type, "width": entry["width"], "height": entry["height"], "sha256": sha256 });
+    if entry["animated"] == true {
+        sticker["animated"] = json!(true);
+    }
+    if let Some(emoji) = entry["emoji"].as_str().filter(|e| !e.is_empty()) {
+        sticker["emoji"] = json!(emoji);
+    }
+    let item = json!({ "attachment": "s", "kind": "sticker", "sticker": sticker });
+    let attachment = json!({ "id": "s", "media_type": media_type, "data": { "links": [format!("{pack}/{file}")], "hash": bs58::encode(multihash).into_string() } });
+    Some((item, attachment))
 }
 
 fn push_line(text: &mut String, line: &str) {
@@ -437,7 +483,7 @@ impl Bridge {
             file_limits: Mutex::new(HashMap::new()),
             discord_channels: Mutex::new(HashMap::new()),
             guild_emoji: Mutex::new(HashMap::new()),
-            storm_emoji: Mutex::new(HashMap::new()),
+            storm_expressions: Mutex::new(HashMap::new()),
             discord_accounts: Mutex::new(HashMap::new()),
             busy: tokio::sync::Mutex::new(()),
         }
@@ -553,7 +599,7 @@ impl Bridge {
     pub fn took_community(&self, community: &str, body: &Value) {
         if body["channels"].is_array() {
             let mut kept = json!({});
-            for key in ["channels", "categories", "roles", "files", "expressions"] {
+            for key in ["channels", "categories", "roles", "files", "expressions", "discord"] {
                 kept[key] = body[key].clone();
             }
             lock(&self.communities).insert(community.to_string(), kept);
@@ -626,22 +672,28 @@ impl Bridge {
         said
     }
 
-    /// A member's Discord account, to ping: the one their linked accounts name
-    /// (linked-accounts/1.0, as the community checked them: its member list's
-    /// `linkedAccountSummaries`), where that account is in `guild`. Asked again
-    /// after a while, as a member's name is.
+    /// A member's Discord account, to ping: the one the community says is theirs
+    /// (claimed, or a linked account it checked: its `discord.members`), where
+    /// that account is in `guild`. Asked of Discord again after a while.
     async fn discord_account(&self, community: &str, guild: &str, member: &str) -> Option<String> {
+        self.knows(community).await;
+        let accounts: Vec<String> = lock(&self.communities)
+            .get(community)
+            .and_then(|c| c["discord"]["members"].as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter(|m| m["member"] == member)
+            .filter_map(|m| m["account"].as_str().map(str::to_string))
+            .collect();
         let key = (community.to_string(), member.to_string());
         let at = now();
         if let Some((asked, known)) = lock(&self.discord_accounts).get(&key) {
-            if still_fresh(*asked, at) {
+            if still_fresh(*asked, at) && known.as_ref().is_none_or(|known| accounts.contains(known)) {
                 return known.clone();
             }
         }
-        let listed = self.ask(community, &format!("{C}members-request"), json!({ "ids": [member] })).await.ok();
-        let found = listed.as_ref().and_then(|l| l["members"].as_array()?.iter().find(|m| m["member"] == member).cloned()).unwrap_or(Value::Null);
         let mut account = None;
-        for id in linked_discord(&found) {
+        for id in accounts.into_iter().take(3) {
             match &self.discord {
                 Some(discord) if discord.guild_member(guild, &id).await.is_ok() => {
                     account = Some(id);
@@ -652,6 +704,18 @@ impl Bridge {
         }
         lock(&self.discord_accounts).insert(key, (at, account.clone()));
         account
+    }
+
+    /// The members the community says Discord accounts are: account -> member.
+    async fn discord_members(&self, community: &str) -> HashMap<String, String> {
+        self.knows(community).await;
+        lock(&self.communities)
+            .get(community)
+            .and_then(|c| c["discord"]["members"].as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|m| Some((m["account"].as_str()?.to_string(), m["member"].as_str()?.to_string())))
+            .collect()
     }
 
     // Discord servers.
@@ -682,73 +746,87 @@ impl Bridge {
         emoji
     }
 
-    /// A community's custom emoji, by shortcode: read from its packs (its
-    /// `expressions`), again after a while. The first pack to have a shortcode is
-    /// the one it means, as in the app.
-    async fn storm_emoji(&self, community: &str) -> HashMap<String, String> {
+    /// A community's own emoji and stickers: read from its packs (its
+    /// `expressions`), again after a while, with what the Discord server's own
+    /// became here (its `discord.expressions`). The first pack to have a shortcode
+    /// is the one it means, as in the app.
+    async fn storm_expressions(&self, community: &str) -> Expressions {
+        // After a restart the bridge knows nothing of it until it asks.
+        self.knows(community).await;
         let at = now();
-        if let Some((read, emoji)) = lock(&self.storm_emoji).get(community) {
+        if let Some((read, known)) = lock(&self.storm_expressions).get(community) {
             if (*read..*read + EMOJI_FRESH).contains(&at) {
-                return emoji.clone();
+                return known.clone();
             }
         }
-        let packs: Vec<String> = lock(&self.communities)
-            .get(community)
-            .and_then(|c| c["expressions"]["packs"].as_array().cloned())
+        let told = lock(&self.communities).get(community).cloned().unwrap_or_default();
+        let packs: Vec<String> = told["expressions"]["packs"]
+            .as_array()
+            .cloned()
             .unwrap_or_default()
             .iter()
             .filter_map(|p| p.as_str().map(|p| p.trim_end_matches('/').to_string()))
             .filter(|p| p.starts_with("https://") && !p.contains(['?', '#']))
             .take(10)
             .collect();
-        let mut emoji = HashMap::new();
+        let mut known = Expressions::default();
+        let mut shortcodes: HashMap<String, String> = HashMap::new();
         for pack in packs {
             let said = match crate::files::fetch(&self.http, &format!("{pack}/pack.json"), MAX_PACK).await {
                 Ok(Some((bytes, _))) => serde_json::from_slice::<Value>(&bytes).unwrap_or_default(),
                 other => {
-                    tracing::debug!(%pack, error = ?other.err(), "couldn't read a pack");
+                    tracing::info!(%pack, error = ?other.err(), "couldn't read a pack");
                     continue;
                 }
             };
-            for (code, picture) in pack_emoji(&pack, &said) {
-                emoji.entry(code).or_insert(picture);
+            let (emoji, stickers) = read_pack(&pack, &said);
+            for (code, picture) in emoji {
+                shortcodes.entry(picture.clone()).or_insert(code.clone());
+                known.emoji.entry(format!("name:{code}")).or_insert(format!("![{code}]({picture})"));
+            }
+            known.stickers.extend(stickers);
+        }
+        for made in told["discord"]["expressions"].as_array().into_iter().flatten() {
+            let (Some(id), Some(pack), Some(file)) = (made["id"].as_str(), made["pack"].as_str(), made["file"].as_str()) else { continue };
+            let picture = format!("{}/{file}", pack.trim_end_matches('/'));
+            match made["kind"].as_str() {
+                Some("sticker") => {
+                    if let Some(entry) = known.stickers.get(&picture).cloned() {
+                        known.from_discord.insert(id.to_string(), entry);
+                    }
+                }
+                _ => {
+                    if let Some(code) = shortcodes.get(&picture) {
+                        known.emoji.insert(format!("id:{id}"), format!("![{code}]({picture})"));
+                    }
+                }
             }
         }
-        lock(&self.storm_emoji).insert(community.to_string(), (at, emoji.clone()));
-        emoji
+        lock(&self.storm_expressions).insert(community.to_string(), (at, known.clone()));
+        known
     }
 
-    /// A Discord message's stickers, put at the community's files host as
-    /// pictures: their attachments and media items, and the names of those that
-    /// couldn't be (a Lottie one, or one too big), to be said in words.
-    async fn stickers_from_discord(&self, community: &str, message: &Value, room: usize) -> (Vec<Value>, Vec<Value>, Vec<String>) {
-        let (mut attachments, mut media, mut unkept) = (Vec::new(), Vec::new(), Vec::new());
-        let most = self.max_file(community).map(|most| most.min(MAX_STICKER));
+    /// A Discord message's stickers as Wyvrn shows them: one the import made a
+    /// sticker of here sent as that sticker (`(item, attachment)`, where the post
+    /// carries no other media), else lines of its text: Discord's picture, linked
+    /// (nothing is put at the community), or a Lottie one's name.
+    fn stickers_from_discord(&self, message: &Value, known: &Expressions, alone: bool) -> (Option<(Value, Value)>, Vec<String>) {
+        let (mut sent, mut lines) = (None, Vec::new());
         for sticker in message["sticker_items"].as_array().into_iter().flatten() {
             let name = sticker["name"].as_str().unwrap_or("sticker");
-            let kept = match (sticker_picture(sticker, &self.cdn, &self.media), most) {
-                (Some((url, media_type, ending)), Some(most)) if media.len() < room => match crate::files::fetch(&self.http, &url, most).await {
-                    Ok(Some((plain, _))) => {
-                        let file: String = name.chars().filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_')).collect();
-                        let file = if file.trim().is_empty() { "sticker".to_string() } else { file.trim().to_string() };
-                        self.keep_file(community, &format!("{file}.{ending}"), media_type, &plain, None).await.map_err(|error| tracing::warn!(%error, "keeping a sticker from Discord")).ok()
-                    }
-                    other => {
-                        tracing::debug!(error = ?other.err(), "fetching a sticker");
-                        None
-                    }
-                },
-                _ => None,
-            };
-            match kept {
-                Some(kept) => {
-                    attachments.push(kept.attachment);
-                    media.push(kept.item);
+            if alone && sent.is_none() {
+                if let Some(ours) = sticker["id"].as_str().and_then(|id| known.from_discord.get(id)).and_then(wyvrn_sticker) {
+                    sent = Some(ours);
+                    continue;
                 }
-                None => unkept.push(name.to_string()),
             }
+            let shown: String = name.chars().filter(|c| !matches!(c, '[' | ']' | '(' | ')' | '\n')).collect();
+            lines.push(match sticker_picture(sticker, &self.cdn, &self.media) {
+                Some((url, _, _)) => format!("![{shown}]({url})"),
+                None => format!("[sticker: {shown}]"),
+            });
         }
-        (attachments, media, unkept)
+        (sent, lines)
     }
 
     /// The most a message's files may come to on a server.
@@ -1272,6 +1350,16 @@ impl Bridge {
                 called.push(json!({ "who": format!("role:{here}"), "name": name }));
             }
         }
+        // Someone pinged who is a member here (by a claim, or a linked account).
+        if message["mentions"].as_array().is_some_and(|m| !m.is_empty()) {
+            let members = self.discord_members(community).await;
+            for user in message["mentions"].as_array().into_iter().flatten() {
+                let Some(member) = user["id"].as_str().and_then(|id| members.get(id)) else { continue };
+                if !called.iter().any(|c| c["who"] == member.as_str()) {
+                    called.push(json!({ "who": member, "name": shown_name(user, &user["member"]) }));
+                }
+            }
+        }
         called
     }
 
@@ -1289,6 +1377,9 @@ impl Bridge {
         let (Some(id), Some(channel)) = (message["id"].as_str(), message["channel_id"].as_str()) else { return Ok(()) };
         let Some(Place { pair, root, forum_post }) = self.wyvrn_place(channel, id).await? else { return Ok(()) };
         let community = pair.community.clone();
+        // What the Storm takes (its file size, its emoji, its members) is asked
+        // before anything is read from it, as after a restart nothing is known yet.
+        self.knows(&community).await;
         let roles_there = match message["guild_id"].as_str() {
             Some(guild) => self.guild_roles(guild).await,
             None => Vec::new(),
@@ -1301,17 +1392,19 @@ impl Bridge {
                 Some((id, name))
             })
             .collect();
-        let emoji = self.storm_emoji(&community).await;
-        let mut content = render_discord(message, &role_names, &emoji);
+        let known = self.storm_expressions(&community).await;
+        let mut content = render_discord(message, &role_names, &known.emoji);
         let (mut attachments, mut media, links) = self.files_from_discord(&community, message).await;
         for link in &links {
             push_line(&mut content, link);
         }
-        let (sticker_attachments, sticker_media, unkept) = self.stickers_from_discord(&community, message, MAX_FILES.saturating_sub(media.len())).await;
-        attachments.extend(sticker_attachments);
-        media.extend(sticker_media);
-        for name in &unkept {
-            push_line(&mut content, &format!("[sticker: {name}]"));
+        let (sticker, lines) = self.stickers_from_discord(message, &known, media.is_empty());
+        if let Some((item, attachment)) = sticker {
+            media.push(item);
+            attachments.push(attachment);
+        }
+        for line in &lines {
+            push_line(&mut content, line);
         }
         if content.is_empty() && media.is_empty() {
             return Ok(());
@@ -1370,13 +1463,13 @@ impl Bridge {
             None => Vec::new(),
         };
         let role_names: HashMap<String, String> = roles_there.iter().filter_map(|r| Some((r["id"].as_str()?.to_string(), self.role_here(&copy.community, r).map(|(_, n)| n).or_else(|| r["name"].as_str().map(str::to_string))?))).collect();
-        let emoji = self.storm_emoji(&copy.community).await;
-        let mut content = render_discord(message, &role_names, &emoji);
+        let known = self.storm_expressions(&copy.community).await;
+        let mut content = render_discord(message, &role_names, &known.emoji);
         // (Its files and stickers stay as they were; links to files that weren't
         // kept, and the names of stickers that weren't, too.)
         // (Not a link the message itself has, as a GIF's page put by its picture.)
         let said = message["content"].as_str().unwrap_or_default();
-        let kept: Vec<&str> = copy.content.as_deref().unwrap_or_default().lines().filter(|l| (l.starts_with("https://") || l.starts_with("[sticker: ")) && !content.contains(*l) && !said.contains(*l)).collect();
+        let kept: Vec<&str> = copy.content.as_deref().unwrap_or_default().lines().filter(|l| (l.starts_with("https://") || l.starts_with("[sticker: ") || l.starts_with("![")) && !content.contains(*l) && !said.contains(*l)).collect();
         for line in kept {
             push_line(&mut content, line);
         }
@@ -1451,25 +1544,8 @@ const MEMBER_FRESH: i64 = 5 * 60;
 
 /// How long a community's custom emoji are taken as read.
 const EMOJI_FRESH: i64 = 10 * 60;
-/// The most a pack's list may be (as the app reads one), and a sticker's picture
-/// (Discord takes them up to 512 KiB).
+/// The most a pack's list may be (as the app reads one).
 const MAX_PACK: u64 = 512 * 1024;
-const MAX_STICKER: u64 = 1024 * 1024;
-
-/// The Discord accounts a member list's entry says are theirs (its
-/// `linkedAccountSummaries`, each an account the community checked): user ids.
-fn linked_discord(member: &Value) -> Vec<String> {
-    member["profile"]["linkedAccountSummaries"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|s| s["platform"] == "discord")
-        .filter_map(|s| s["account"].as_str())
-        .filter(|id| !id.is_empty() && id.len() <= 24 && id.chars().all(|c| c.is_ascii_digit()))
-        .map(str::to_string)
-        .take(3)
-        .collect()
-}
 
 /// Whether `text` has a custom emoji written in it at all.
 fn written_emoji_in(text: &str) -> bool {
@@ -1504,8 +1580,8 @@ mod tests {
         });
         let roles = HashMap::from([("5".to_string(), "Mods".to_string())]);
         let picture = format!("https://stickers.example/storm/{}.png", "a".repeat(32));
-        let emoji = HashMap::from([("dance".to_string(), picture.clone())]);
-        assert_eq!(render_discord(&message, &roles, &emoji), format!("hi @Ann and @Bobby, see #channel @Mods @role :wave: ![dance]({picture}) <t:1700000000:R>"));
+        let emoji = HashMap::from([("name:dance".to_string(), format!("![dance]({picture})")), ("id:77".to_string(), format!("![hello]({picture})"))]);
+        assert_eq!(render_discord(&message, &roles, &emoji), format!("hi @Ann and @Bobby, see #channel @Mods @role ![hello]({picture}) ![dance]({picture}) <t:1700000000:R>"));
         assert_eq!(render_discord(&json!({ "content": "a < b > c" }), &HashMap::new(), &HashMap::new()), "a < b > c");
     }
 
@@ -1528,17 +1604,6 @@ mod tests {
     }
 
     #[test]
-    fn a_member_s_discord_accounts_are_those_the_community_checked() {
-        let member = json!({ "profile": { "linkedAccountSummaries": [
-            { "platform": "discord", "account": "80351110224678912", "handle": "nelly" },
-            { "platform": "twitch", "account": "12345" },
-            { "platform": "discord", "account": "nelly" }
-        ] } });
-        assert_eq!(linked_discord(&member), vec!["80351110224678912".to_string()]);
-        assert!(linked_discord(&json!({ "profile": {} })).is_empty());
-    }
-
-    #[test]
     fn a_gif_s_page_is_sent_on_as_its_picture() {
         let page = "https://klipy.com/gifs/markiplier-smash";
         let picture = "https://static2.klipy.com/ii/4493/25/63/UYblMQwsHEz24SVnqvoM.webp";
@@ -1554,11 +1619,23 @@ mod tests {
     }
 
     #[test]
-    fn a_storm_s_emoji_are_read_from_its_packs() {
+    fn a_storm_s_emoji_and_stickers_are_read_from_its_packs() {
         let file = format!("{}.webp", "c".repeat(32));
         let pack = json!({ "kind": "emoji", "stickers": [{ "shortcode": "wave", "file": file }, { "shortcode": "Bad Code", "file": file }, { "shortcode": "nofile" }, { "shortcode": "odd", "file": "../x.png" }] });
-        assert_eq!(pack_emoji("https://stickers.example/storm", &pack), vec![("wave".to_string(), format!("https://stickers.example/storm/{file}"))]);
-        assert!(pack_emoji("https://stickers.example/storm", &json!({ "kind": "sticker", "stickers": pack["stickers"] })).is_empty());
+        let (emoji, stickers) = read_pack("https://stickers.example/storm", &pack);
+        assert_eq!(emoji, vec![("wave".to_string(), format!("https://stickers.example/storm/{file}"))]);
+        assert!(stickers.is_empty());
+        let sha256 = format!("{}{}", "c".repeat(32), "d".repeat(32));
+        let pack = json!({ "kind": "sticker", "stickers": [{ "id": "c".repeat(32), "file": file, "media_type": "image/webp", "width": 320, "height": 320, "sha256": sha256, "animated": true, "emoji": "🙂" }] });
+        let (emoji, stickers) = read_pack("https://stickers.example/s", &pack);
+        assert!(emoji.is_empty());
+        let (item, attachment) = wyvrn_sticker(&stickers[0].1).unwrap();
+        assert_eq!(item, json!({ "attachment": "s", "kind": "sticker", "sticker": { "pack": "https://stickers.example/s", "id": "c".repeat(32), "file": file, "media_type": "image/webp", "width": 320, "height": 320, "sha256": sha256, "animated": true, "emoji": "🙂" } }));
+        assert_eq!(attachment["data"]["links"][0], format!("https://stickers.example/s/{file}"));
+        // The picture's multihash (sha2-256), as the app writes a sticker's.
+        let hash = bs58::decode(attachment["data"]["hash"].as_str().unwrap()).into_vec().unwrap();
+        assert_eq!(&hash[..2], &[0x12, 0x20]);
+        assert_eq!(hash[2], 0xcc);
     }
 
     #[test]

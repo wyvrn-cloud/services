@@ -445,6 +445,22 @@ async fn files_pictures_replies_pings_polls_and_forums_cross_and_matching_channe
     assert_eq!(quiet["content"], "hey @Mods and @everyone");
     assert!(quiet["mentions"].as_array().is_none_or(Vec::is_empty), "{quiet}");
 
+    // Someone here who claimed a Discord account: pinged there, they are called
+    // on here; called on here, they are pinged there.
+    let admin_did = admin.agent.did();
+    world.state.community.store.set_claim(&wyvrn_community::claims::Claim { discord_id: "47".into(), did: admin_did, state: "claimed".into(), at: 1, decided_by: None }).unwrap();
+    world.tell_bridge().await;
+    let told = bridge.ask(&did, &format!("{C}join"), json!({})).await.unwrap();
+    let member = told["discord"]["members"].as_array().unwrap().iter().find(|m| m["account"] == "47").unwrap_or_else(|| panic!("{told}"))["member"].as_str().unwrap().to_string();
+    world.event("MESSAGE_CREATE", json!({ "id": "1003", "channel_id": "900", "guild_id": "g1", "type": 0, "content": "hi <@47>", "mentions": [{ "id": "47", "username": "frosty" }], "author": { "id": "43", "username": "bo" }, "member": { "roles": [] } })).await;
+    let pinged = admin.next_of(&format!("{C}message")).await["body"].clone();
+    assert_eq!(pinged["content"], "hi @frosty", "{pinged}");
+    assert_eq!(pinged["mentions"], json!([{ "who": member, "name": "frosty" }]), "{pinged}");
+    admin.ask(&format!("{C}post"), json!({ "channel": lobby, "id": "w-ping", "content": "@frosty look", "mentions": [{ "who": member, "name": "frosty" }] })).await;
+    let (_, _, body) = world.call_where(|(m, uri, body)| m == "POST" && uri.starts_with("/api/webhooks/wh-900/") && body["content"].as_str().is_some_and(|c| c.ends_with(" look"))).await;
+    assert_eq!(body["content"], "<@47> look", "{body}");
+    assert_eq!(body["allowed_mentions"]["users"], json!(["47"]), "{body}");
+
     // Posted here: an answer to it, with its picture, calling on everyone and the
     // moderators. On Discord: the picture attached, opened; the answer an embed
     // linking to the message; the pings Discord's.
