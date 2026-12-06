@@ -329,7 +329,7 @@ async fn posts_cross_both_ways_once_a_server_is_linked_and_a_channel_paired() {
     let (_, uri, body) = sent.expect("posted to Discord");
     assert!(uri.contains("wait=true"), "{uri}");
     assert_eq!((body["content"].as_str(), body["username"].as_str()), (Some("hi Discord"), Some("Frosty")), "{body}");
-    assert_eq!(body["allowed_mentions"], json!({ "parse": [], "roles": [] }));
+    assert_eq!(body["allowed_mentions"], json!({ "parse": [], "roles": [], "users": [] }));
     let copy = bridge.store.copy_of_post(&community_did, "w1").unwrap().expect("its copy kept");
     // Its copy coming back from Discord's gateway isn't bridged again.
     event("MESSAGE_CREATE", json!({ "id": copy.discord_message, "channel_id": "900", "type": 0, "webhook_id": "wh-900", "content": "hi Discord", "author": { "id": "wh-900", "username": "Frosty", "bot": true } })).await;
@@ -457,7 +457,7 @@ async fn files_pictures_replies_pings_polls_and_forums_cross_and_matching_channe
     assert_eq!(posted["body"]["id"], "w1", "{posted}");
     let (_, _, body) = world.call_where(|(m, uri, body)| m == "POST" && uri.starts_with("/api/webhooks/wh-900/") && body["content"].as_str().is_some_and(|c| c.contains("nice"))).await;
     assert_eq!(body["content"], "@everyone <@&501> nice", "{body}");
-    assert_eq!(body["allowed_mentions"], json!({ "parse": ["everyone"], "roles": ["501"] }));
+    assert_eq!(body["allowed_mentions"], json!({ "parse": ["everyone"], "roles": ["501"], "users": [] }));
     assert_eq!(body["_files"], json!(["photo.png"]), "{body}");
     let embed = body["embeds"][0]["description"].as_str().unwrap();
     assert!(embed.contains("↪ Replying") && embed.contains("https://discord.com/channels/g1/900/1001"), "{embed}");

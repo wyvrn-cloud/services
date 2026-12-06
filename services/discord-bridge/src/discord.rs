@@ -20,10 +20,10 @@ pub const ADMINISTRATOR: u64 = 1 << 3;
 pub const MENTION_EVERYONE: u64 = 1 << 17;
 /// Manage Server: who may link a Discord server to a community (`/wyvrn link`).
 pub const MANAGE_GUILD: u64 = 1 << 5;
-/// What the gateway sends the bot: servers and their channels, messages and
-/// reactions in them, and what messages say (a privileged intent, turned on for
+/// What the gateway sends the bot: servers and their channels, their own emoji,
+/// messages and reactions in them, and what messages say (a privileged intent, turned on for
 /// the bot in Discord's developer portal).
-pub const INTENTS: u64 = (1 << 0) | (1 << 9) | (1 << 10) | (1 << 15);
+pub const INTENTS: u64 = (1 << 0) | (1 << 3) | (1 << 9) | (1 << 10) | (1 << 15);
 /// Channels a pair may be made with: text and announcement channels, which pair
 /// with a Wyvrn text channel, and forum and media channels, which pair with a
 /// Wyvrn forum.
@@ -193,6 +193,16 @@ impl Discord {
             return Ok(serde_json::from_str(&text).unwrap_or(Value::Null));
         }
         Err(Failed { status: Some(StatusCode::TOO_MANY_REQUESTS), said: "still limited after waiting".into() })
+    }
+
+    /// Someone's membership of a server: an error where they aren't in it.
+    pub async fn guild_member(&self, guild: &str, user: &str) -> Result<Value, Failed> {
+        self.bot(Method::GET, &format!("/guilds/{guild}/members/{user}"), None).await
+    }
+
+    /// A server's own emoji.
+    pub async fn guild_emoji(&self, guild: &str) -> Result<Vec<Value>, Failed> {
+        Ok(self.bot(Method::GET, &format!("/guilds/{guild}/emojis"), None).await?.as_array().cloned().unwrap_or_default())
     }
 
     /// A server's roles.
