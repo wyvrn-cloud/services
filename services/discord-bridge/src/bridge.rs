@@ -220,7 +220,7 @@ fn written_emoji(text: &str) -> Option<(usize, &str, &str)> {
     let inner = text.strip_prefix("![")?;
     let close = inner.find("](")?;
     let code = inner[..close].trim_start_matches(':').trim_end_matches(':');
-    if !(2..=32).contains(&code.len()) || !code.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+    if !(2..=32).contains(&code.len()) || !code.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return None;
     }
     let after = &inner[close + 2..];
@@ -1595,6 +1595,8 @@ mod tests {
         assert_eq!(emoji_for_discord(&format!("hi ![wave]({wave}) and ![cat]({cat})"), &theirs), format!("hi <:Wave:77> and [:cat:](<{cat}>)"));
         assert_eq!(emoji_for_discord(&format!(" ![cat]({cat}) "), &theirs), format!(" [:cat:]({cat}) "));
         assert_eq!(emoji_for_discord(&format!("![party]({wave})"), &theirs), "<a:party:78>");
+        // A shortcode with capitals (stickers/1.0 allows them) is one too.
+        assert_eq!(emoji_for_discord(&format!("![WAVE]({wave})"), &theirs), "<:Wave:77>");
         // Code, and pictures that aren't custom emoji, are left alone.
         let code = format!("`![wave]({wave})` and ```\n![wave]({wave})\n```");
         assert_eq!(emoji_for_discord(&code, &theirs), code);
