@@ -71,11 +71,18 @@ impl AppState {
         self.host.registry.set_setting(MODE, mode.as_str())
     }
 
-    /// The DID a community called `name` is known by: its public address, else its
-    /// own (opened to learn it).
+    /// The DID a community called `name` is known by: its public address once it
+    /// holds it (its own store keeps the address's log), else its own (opened to
+    /// learn it). The address is named after the community, but someone else may
+    /// have taken that name at the DID host first: handing it out unheld sent the
+    /// community's owner to whoever had (security review 2026-12, HOST-1).
     fn did_of(&self, name: &str) -> anyhow::Result<String> {
         if let Some(address) = self.host.address(name)? {
-            return Ok(address.did_web.clone());
+            let record = self.host.registry.get(name)?.ok_or_else(|| anyhow::anyhow!("there is no community called {name}"))?;
+            let stores = self.host.stores(&record, record.storage)?;
+            if wyvrn_service::hosted_address::Kept::open(&stores.community, "community")?.load(&address)?.is_some() {
+                return Ok(address.did_web.clone());
+            }
         }
         let tenant = tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(self.host.tenant(name)))?;
         tenant.map(|tenant| tenant.state.agent.did()).ok_or_else(|| anyhow::anyhow!("{name} was made and then couldn't be opened"))
