@@ -34,17 +34,29 @@ pub fn is_hosted(did: &str) -> bool {
 /// The key a message was authenticated with, if `kid` names a key-agreement key of
 /// the sender's own document. That one key: what else the document lists says
 /// nothing of who wrote.
+///
+/// The method is found by its exact absolute id, as the DIDComm library finds the
+/// key it authenticated with (a `#fragment` is read against the document's own id),
+/// and it must be listed under `keyAgreement` by that id. Matching a fragment
+/// alone would let a document name, under the sender's fragment, a method of
+/// another DID that carries someone else's key (security review 2026-12, SVC-1).
 pub fn key_written_with(sender_document: &Value, kid: &str) -> Option<String> {
-    let listed = keys_for(sender_document, "keyAgreement");
-    let fragment = kid.rsplit('#').next().unwrap_or_default();
-    sender_document["verificationMethod"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|method| method["id"].as_str().is_some_and(|id| id == kid || id.rsplit('#').next() == Some(fragment)))
-        .and_then(|method| method["publicKeyMultibase"].as_str())
-        .filter(|key| listed.iter().any(|k| k == key))
-        .map(str::to_string)
+    let own = sender_document["id"].as_str()?;
+    let absolute = |id: &str| if id.starts_with('#') { format!("{own}{id}") } else { id.to_string() };
+    let kid = absolute(kid);
+    let agreement = sender_document["keyAgreement"].as_array()?;
+    let mut embedded = agreement.iter().filter(|entry| entry.is_object());
+    let referenced = agreement.iter().any(|entry| entry.as_str().is_some_and(|id| absolute(id) == kid));
+    let method = if referenced {
+        sender_document["verificationMethod"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|method| method["id"].as_str().is_some_and(|id| absolute(id) == kid))?
+    } else {
+        embedded.find(|method| method["id"].as_str().is_some_and(|id| absolute(id) == kid))?
+    };
+    method["publicKeyMultibase"].as_str().map(str::to_string)
 }
 
 /// How long a named DID's keys are remembered: a message from anyone not yet
@@ -149,6 +161,32 @@ mod tests {
         // A key the document has, but not for this; and one it doesn't have.
         assert_eq!(key_written_with(&sender, "did:peer:4zSender#key-1"), None);
         assert_eq!(key_written_with(&sender, "did:peer:4zSender#key-9"), None);
+    }
+
+    #[test]
+    fn a_method_of_another_did_with_the_same_fragment_is_not_the_one_written_with() {
+        // SVC-1: the attacker's document names, under its own fragment, a method of
+        // another DID that carries the victim's key, and lists that one for agreement.
+        let attacker = json!({
+            "id": "did:web:evil.example",
+            "verificationMethod": [
+                { "id": "did:web:decoy#key-1", "type": "Multikey", "publicKeyMultibase": "z6LSvictim" },
+                { "id": "did:web:evil.example#key-1", "type": "Multikey", "publicKeyMultibase": "z6LSattacker" },
+            ],
+            "keyAgreement": ["did:web:decoy#key-1"],
+        });
+        assert_eq!(key_written_with(&attacker, "did:web:evil.example#key-1"), None);
+        assert_eq!(key_written_with(&attacker, "#key-1"), None);
+        // Listed for agreement by its own id, the method written with is the attacker's.
+        let mut listed = attacker.clone();
+        listed["keyAgreement"] = json!(["did:web:evil.example#key-1"]);
+        assert_eq!(key_written_with(&listed, "did:web:evil.example#key-1").as_deref(), Some("z6LSattacker"));
+        // An embedded agreement key counts by its id too.
+        let embedded = json!({
+            "id": "did:web:ok.example",
+            "keyAgreement": [{ "id": "#key-1", "type": "Multikey", "publicKeyMultibase": "z6LSown" }],
+        });
+        assert_eq!(key_written_with(&embedded, "did:web:ok.example#key-1").as_deref(), Some("z6LSown"));
     }
 
     #[test]
