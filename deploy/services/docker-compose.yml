@@ -228,6 +228,9 @@ services:
     <<: *service
     profiles: ["cards"]
     image: wyvrn-cards
+    # Drawing decodes pictures; however it is asked, it can't take the server's
+    # memory with it (security review 2026-12, SVC-2).
+    mem_limit: 768m
     build:
       context: ../../..
       dockerfile: wyvrn-services/services/cards/Dockerfile

@@ -54,12 +54,18 @@ pub struct AppState {
     pub renderer: Arc<Renderer>,
     pub fetch: Arc<dyn Fetch>,
     remembered: Mutex<HashMap<String, Remembered>>,
+    /// Cards drawn at once: each holds its pictures decoded, so however many are
+    /// asked for together, only a few are in memory (security review 2026-12, SVC-2).
+    drawing: tokio::sync::Semaphore,
 }
+
+/// How many cards are drawn at once.
+const DRAWN_AT_ONCE: usize = 4;
 
 impl AppState {
     pub fn new(config: Config, fetch: Arc<dyn Fetch>) -> Arc<Self> {
         let renderer = crate::render::shared(&config.site_name);
-        Arc::new(Self { config, renderer, fetch, remembered: Mutex::new(HashMap::new()) })
+        Arc::new(Self { config, renderer, fetch, remembered: Mutex::new(HashMap::new()), drawing: tokio::sync::Semaphore::new(DRAWN_AT_ONCE) })
     }
 
     fn remembered(&self) -> std::sync::MutexGuard<'_, HashMap<String, Remembered>> {
@@ -108,6 +114,7 @@ impl AppState {
         }
         let who = who.ok()?;
         let renderer = self.renderer.clone();
+        let _turn = self.drawing.acquire().await.ok()?;
         // Drawing is work, not waiting: off the threads that answer requests.
         let png = match tokio::task::spawn_blocking(move || renderer.png(&who)).await {
             Ok(Ok(png)) => Arc::new(png),

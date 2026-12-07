@@ -79,11 +79,70 @@ pub fn bitmap(url: &str) -> Option<String> {
         .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(data.trim_end_matches('=')))
         .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(data.trim_end_matches('=')))
         .ok()?;
-    (!bytes.is_empty() && bytes.len() <= MAX_PICTURE_BYTES).then(|| format!("data:{media_type};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
+    (!bytes.is_empty() && bytes.len() <= MAX_PICTURE_BYTES && small_enough(&bytes))
+        .then(|| format!("data:{media_type};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
 }
 
 /// The most a picture in a card may be: a Storm's own picture may be up to 1 MB.
 pub const MAX_PICTURE_BYTES: usize = 1024 * 1024;
+
+/// The widest or tallest picture put in a card. A few kilobytes can declare a
+/// picture of 16384 x 16384, which the renderer would decode into a gigabyte or
+/// more (security review 2026-12, SVC-2); a card draws none bigger than 1200 px.
+pub const MAX_PICTURE_SIDE: u32 = 2048;
+
+/// Whether a picture's header gives a size, and it is no more than
+/// [`MAX_PICTURE_SIDE`] either way. Read from the bytes, whatever the sender said
+/// they were: PNG, JPEG, WebP or GIF. A picture whose size can't be read isn't used.
+pub fn small_enough(bytes: &[u8]) -> bool {
+    dimensions(bytes).is_some_and(|(width, height)| width > 0 && height > 0 && width <= MAX_PICTURE_SIDE && height <= MAX_PICTURE_SIDE)
+}
+
+/// A picture's width and height, from its header.
+fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let be16 = |at: usize| Some(u16::from_be_bytes(bytes.get(at..at + 2)?.try_into().ok()?) as u32);
+    let le16 = |at: usize| Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?) as u32);
+    let le24 = |at: usize| Some(u32::from_le_bytes([*bytes.get(at)?, *bytes.get(at + 1)?, *bytes.get(at + 2)?, 0]));
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.get(12..16) == Some(b"IHDR") {
+        let be32 = |at: usize| Some(u32::from_be_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
+        return Some((be32(16)?, be32(20)?));
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some((le16(6)?, le16(8)?));
+    }
+    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        return match bytes.get(12..16)? {
+            b"VP8 " => Some((le16(26)? & 0x3fff, le16(28)? & 0x3fff)),
+            b"VP8L" => {
+                let bits = u32::from_le_bytes(bytes.get(21..25)?.try_into().ok()?);
+                Some(((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1))
+            }
+            b"VP8X" => Some((le24(24)? + 1, le24(27)? + 1)),
+            _ => None,
+        };
+    }
+    if bytes.starts_with(&[0xff, 0xd8]) {
+        // The first start-of-frame marker gives the size; every marker before it says
+        // how long it is.
+        let mut at = 2;
+        while at + 4 <= bytes.len() {
+            if bytes[at] != 0xff {
+                return None;
+            }
+            let marker = bytes[at + 1];
+            if marker == 0xff {
+                at += 1;
+                continue;
+            }
+            let length = be16(at + 2)? as usize;
+            if (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
+                return Some((be16(at + 7)?, be16(at + 5)?));
+            }
+            at += 2 + length;
+        }
+    }
+    None
+}
 
 /// A profile's picture, for a card: one that is right there, or one at an
 /// `https:` address whose bytes are the SHA-256 the profile names (a Storm's
@@ -344,6 +403,43 @@ impl Fetch for Https {
 #[cfg(test)]
 mod tests {
 
+    /// A PNG of this size, as far as its header says.
+    fn png_of(width: u32, height: u32) -> String {
+        let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        bytes.extend(width.to_be_bytes());
+        bytes.extend(height.to_be_bytes());
+        bytes.extend([8, 6, 0, 0, 0]);
+        format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))
+    }
+
+    #[test]
+    fn a_picture_bigger_than_a_card_could_use_is_left_out_unread() {
+        use base64::Engine;
+        let data = |bytes: &[u8], kind: &str| format!("data:image/{kind};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
+        assert!(bitmap(&png_of(2048, 2048)).is_some());
+        assert_eq!(bitmap(&png_of(2049, 100)), None);
+        assert_eq!(bitmap(&png_of(16383, 16383)), None);
+        assert_eq!(bitmap(&png_of(64, 40000)), None);
+        // A lossless WebP declaring 16383 x 16383 in a few bytes.
+        let mut webp = b"RIFF\0\0\0\0WEBPVP8L\0\0\0\0\x2f".to_vec();
+        webp.extend((16382u32 | (16382u32 << 14)).to_le_bytes());
+        assert_eq!(bitmap(&data(&webp, "webp")), None);
+        let mut small = b"RIFF\0\0\0\0WEBPVP8L\0\0\0\0\x2f".to_vec();
+        small.extend((99u32 | (99u32 << 14)).to_le_bytes());
+        assert!(bitmap(&data(&small, "webp")).is_some());
+        // A JPEG's size is in its start-of-frame, after whatever comes first.
+        let jpeg = |height: u16, width: u16| {
+            let mut bytes = vec![0xff, 0xd8, 0xff, 0xe0, 0, 4, 0, 0, 0xff, 0xc0, 0, 11, 8];
+            bytes.extend(height.to_be_bytes());
+            bytes.extend(width.to_be_bytes());
+            bytes
+        };
+        assert!(bitmap(&data(&jpeg(600, 800), "jpeg")).is_some());
+        assert_eq!(bitmap(&data(&jpeg(16384, 16384), "jpeg")), None);
+        // Bytes with no size to read aren't put in a card.
+        assert_eq!(bitmap("data:image/png;base64,iVBORw0KGgo="), None);
+    }
+
     #[test]
     fn a_card_s_version_follows_what_it_shows() {
         let who = Who { did: "did:web:id.example:alice".into(), label: "alice via id.example".into(), name: Some("Alice".into()), description: None, picture: None, banner: None, background: None, marks: vec![] };
@@ -392,7 +488,7 @@ mod tests {
         assert_eq!(picture(&linked("http://storm.example/profile-picture/x", Some(&hash)), &fetch).await, None);
         assert_eq!(fetch.1.load(std::sync::atomic::Ordering::SeqCst), asked, "neither was fetched");
         // An inline one is never fetched.
-        let inline = Some(Image { url: "data:image/png;base64,iVBORw0KGgo=".into(), media_type: None, width: None, height: None, sha256: None });
+        let inline = Some(Image { url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==".into(), media_type: None, width: None, height: None, sha256: None });
         assert!(picture(&inline, &fetch).await.is_some());
         assert_eq!(fetch.1.load(std::sync::atomic::Ordering::SeqCst), asked);
     }
@@ -425,7 +521,7 @@ mod tests {
 
     #[test]
     fn only_a_bitmap_goes_into_a_card() {
-        assert!(bitmap("data:image/png;base64,iVBORw0KGgo=").is_some());
+        assert!(bitmap(&png_of(64, 64)).is_some());
         assert_eq!(bitmap("data:image/svg+xml;base64,PHN2Zy8+"), None);
         assert_eq!(bitmap("https://example.com/a.png"), None);
         assert_eq!(bitmap("data:image/png;base64,\"/><script>"), None);
@@ -439,7 +535,7 @@ mod tests {
             "attachments": [{ "id": "profile", "data": { "json": {
                 "type": PROFILE,
                 "body": { "profile": { "displayName": " Alice ", "description": "Hello", "displayPicture": "#pfp" } },
-                "attachments": [{ "id": "pfp", "media_type": "image/png", "data": { "base64": "iVBORw0KGgo" } }],
+                "attachments": [{ "id": "pfp", "media_type": "image/png", "data": { "base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==" } }],
             }}}],
         });
         let oob = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(invitation.to_string());
