@@ -1116,7 +1116,12 @@ fn compose_for(state: &AppState, viewer: &Viewer, channel: &Channel, root: &str,
     if channel.forum.is_some() || !state.community.may_in(&member.did, channel, "post").unwrap_or(false) {
         return None;
     }
-    let answering = reply.and_then(|seq| state.community.store.post_at(&channel.id, seq).ok().flatten()).filter(|p| !p.deleted).map(|p| (p.seq, author_shown(&state, &p), render::excerpt(&p.content, 100)));
+    // Only a post they may read: one in a private thread they aren't in is not
+    // there for them (security review 2026-12, STORM-3).
+    let answering = reply
+        .and_then(|seq| state.community.store.post_at(&channel.id, seq).ok().flatten())
+        .filter(|p| !p.deleted && state.community.reads_post_id(&member.did, p).unwrap_or(false))
+        .map(|p| (p.seq, author_shown(&state, &p), render::excerpt(&p.content, 100)));
     Some(Compose { action: format!("{root}ch/{}/post", url::form_urlencoded::byte_serialize(channel.id.as_bytes()).collect::<String>()), reply: answering, placeholder: format!("Post in #{}", channel.name) })
 }
 

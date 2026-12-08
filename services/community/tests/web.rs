@@ -1033,6 +1033,30 @@ async fn a_private_threads_posts_are_never_on_the_web() {
 }
 
 #[tokio::test]
+async fn replying_on_the_web_never_quotes_a_private_thread_post_to_someone_not_in_it() {
+    // Security review 2026-12, STORM-3: `?reply=<seq>` showed any post's author and
+    // start, private thread or not.
+    let server = start(Options::default()).await;
+    let (_admin, member) = with_channels(&server).await;
+    let other = Peer::start(&server).await;
+    server.state.community.store.set_member(&other.did(), Role::Member, 1).unwrap();
+    let general = server.channel_id("general");
+    member.community("post", json!({ "channel": general, "id": "root", "content": "root post" })).await;
+    member.community("create-thread", json!({ "to": { "id": "root" }, "name": "hush", "private": true })).await;
+    let inside = member.community("post", json!({ "channel": general, "id": "in", "content": "whispered words", "thread": "root" })).await;
+    let seq = inside["body"]["seq"].as_i64().unwrap();
+    let page = |did: String| {
+        let (cookie, _) = server.session(&did);
+        let request = server.http.get(format!("{}ch/{general}/general?reply={seq}", server.url)).header(header::COOKIE, cookie);
+        async move { request.send().await.unwrap().text().await.unwrap() }
+    };
+    let theirs = page(member.did()).await;
+    assert!(theirs.contains("Replying to") && theirs.contains("whispered words"), "{theirs}");
+    let not_theirs = page(other.did()).await;
+    assert!(!not_theirs.contains("Replying to") && !not_theirs.contains("whispered words"), "{not_theirs}");
+}
+
+#[tokio::test]
 async fn a_member_taken_out_is_signed_out_of_the_web_view() {
     let server = start(Options::default()).await;
     let (_admin, member) = with_channels(&server).await;
