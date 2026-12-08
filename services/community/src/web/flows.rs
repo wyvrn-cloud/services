@@ -248,7 +248,7 @@ impl Community {
         items.push(json!({ "type": "form", "children": children }));
         // The widget, for a website to show the community (`widget`, framable by any site).
         items.push(json!({ "type": "title", "text": "The widget" }));
-        items.push(json!({ "type": "text", "text": "A website can show the Storm's name, who is here and its public channels, with a way to enter it, by putting this in its page. Add ?channel=<a public channel's id> after widget to show that channel's newest posts." }));
+        items.push(json!({ "type": "text", "text": "A website can show the Storm's name, who is here and its public channels, with a way to enter it, by putting this in its page. Add ?channel=<a public channel's id> after widget to show that channel's newest posts, or ?feed=1 to show the newest posts of all its public channels together, newest first, each with its channel's name." }));
         items.push(json!({ "type": "text", "copyable": true, "label": "To put in a page", "text": widget_snippet(&url, &self.changed().name.clone().unwrap_or_else(|| self.config.name.clone())) }));
         items.push(json!({ "type": "title", "text": "Websites" }));
         let clients = self.store.clients()?;

@@ -1354,3 +1354,37 @@ async fn the_storms_own_emoji_named_in_a_post_are_drawn() {
     // One the Storm doesn't have is its name; in code, as written.
     assert!(page.contains(" and :other:, <code>:hug:</code>"), "{page}");
 }
+
+#[tokio::test]
+async fn the_widget_shows_every_public_channels_newest_posts_together_when_asked() {
+    let server = start(Options { public: "everyone", ..Options::default() }).await;
+    let (admin, member) = with_channels(&server).await;
+    admin.community("create-channel", json!({ "name": "art", "kind": "text" })).await;
+    let secret = server.channel_id("secret");
+    server.state.community.store.set_override(&secret, wyvrn_community::roles::EVERYONE_ROLE, &[], &["view_channel".to_string()]).unwrap();
+    say(&member, &server, "general", "first in general").await;
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    say(&admin, &server, "secret", "never shown").await;
+    say(&member, &server, "art", "then in art").await;
+    let general = server.channel_id("general");
+
+    // Off unless asked: one channel, as before.
+    let one: Value = server.get(&format!("widget.json?channel={general}")).await.json().await.unwrap();
+    assert_eq!(one["recent"]["channel"], "general");
+    assert_eq!(one["recent"]["feed"], false);
+    assert_eq!(one["recent"]["posts"].as_array().unwrap().len(), 1);
+    // Every public channel's, newest first, each with its channel.
+    for asked in ["feed=1", "feed=on"] {
+        let all: Value = server.get(&format!("widget.json?{asked}")).await.json().await.unwrap();
+        assert_eq!(all["recent"]["feed"], true, "{all}");
+        assert!(all["recent"]["channel"].is_null());
+        let posts = all["recent"]["posts"].as_array().unwrap();
+        let said: Vec<(&str, &str)> = posts.iter().map(|p| (p["channel"].as_str().unwrap(), p["text"].as_str().unwrap())).collect();
+        assert_eq!(said, [("art", "then in art"), ("general", "first in general")], "{all}");
+    }
+    let (_, html) = server.text("widget?feed=1").await;
+    assert!(html.contains("Lately here") && html.contains("<span class=\"s\">#art</span> <b>"), "{html}");
+    assert!(!html.contains("never shown"));
+    let (_, html) = server.text(&format!("widget?channel={general}")).await;
+    assert!(html.contains("Lately in #general") && !html.contains("#art</span>"), "{html}");
+}

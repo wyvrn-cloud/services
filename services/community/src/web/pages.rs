@@ -1867,7 +1867,15 @@ async fn search(State(state): State<Arc<AppState>>, Query(asked): Query<Searched
 #[derive(Deserialize, Default)]
 pub struct WidgetAsked {
     channel: Option<String>,
+    /// `1` (or `on`): the newest posts of every public channel together, each
+    /// with its channel's name, rather than one channel's.
+    feed: Option<String>,
 }
+
+/// How many posts the widget shows.
+const WIDGET_POSTS: usize = 5;
+/// How many the widget's feed of every public channel shows.
+const WIDGET_FEED_POSTS: usize = 8;
 
 /// What the widget shows: the community, how many are here, its public channels,
 /// how to join, and a public channel's newest posts.
@@ -1883,19 +1891,31 @@ fn widget_body(state: &AppState, web: &Web, asked: &WidgetAsked) -> anyhow::Resu
     // put on the web isn't told of.
     let public_voice = crate::web::public_voice(&state.community)?;
     let in_voice: usize = state.rooms.in_rooms().into_iter().filter(|(channel, _)| public_voice.contains(channel)).map(|(_, dids)| dids.len()).sum();
-    let chosen = asked.channel.as_deref().and_then(|id| channels.iter().find(|c| c.id == id)).or_else(|| channels.first());
-    let mut recent = Vec::new();
-    if let Some(channel) = chosen {
+    let feed = asked.feed.as_deref().is_some_and(|f| matches!(f.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+    let chosen = if feed { None } else { asked.channel.as_deref().and_then(|id| channels.iter().find(|c| c.id == id)).or_else(|| channels.first()) };
+    // One channel's newest posts; or, as a feed, every public channel's, newest first.
+    let mut found: Vec<(&Channel, Post)> = Vec::new();
+    for channel in channels.iter().filter(|c| feed || chosen.is_some_and(|chosen| chosen.id == c.id)) {
         let since = readable.get(&channel.id).copied().flatten();
-        for post in state.community.store.channel_posts_by_time(&channel.id, None, None, 10)?.into_iter().filter(|p| !p.deleted && shows(p, since)).take(5) {
-            recent.push(json!({
-                "author": author_shown(&state, &post),
+        let most = if feed { WIDGET_FEED_POSTS } else { WIDGET_POSTS };
+        for post in state.community.store.channel_posts_by_time(&channel.id, None, None, most * 2)?.into_iter().filter(|p| !p.deleted && shows(p, since)).take(most) {
+            found.push((channel, post));
+        }
+    }
+    found.sort_by(|(_, a), (_, b)| (b.posted_at, b.seq).cmp(&(a.posted_at, a.seq)));
+    found.truncate(if feed { WIDGET_FEED_POSTS } else { WIDGET_POSTS });
+    let recent: Vec<Value> = found
+        .iter()
+        .map(|(channel, post)| {
+            json!({
+                "author": author_shown(state, post),
                 "text": render::excerpt(&post.content, 140),
                 "at": post.posted_at,
                 "url": web.absolute(&format!("ch/{}/m/{}", url::form_urlencoded::byte_serialize(channel.id.as_bytes()).collect::<String>(), post.seq)),
-            }));
-        }
-    }
+                "channel": channel.name,
+            })
+        })
+        .collect();
     Ok(json!({
         "name": site.name,
         "description": site.description,
@@ -1905,7 +1925,7 @@ fn widget_body(state: &AppState, web: &Web, asked: &WidgetAsked) -> anyhow::Resu
         "online": online,
         "in_voice": in_voice,
         "channels": channels.iter().map(|c| json!({ "id": c.id, "name": c.name, "url": web.absolute(&channel_path(&c.id, &c.name)) })).collect::<Vec<_>>(),
-        "recent": { "channel": chosen.map(|c| c.name.clone()), "posts": recent },
+        "recent": { "channel": chosen.map(|c| c.name.clone()), "feed": feed, "posts": recent },
     }))
 }
 
@@ -1951,9 +1971,17 @@ async fn widget(State(state): State<Arc<AppState>>, Query(asked): Query<WidgetAs
         .as_array()
         .into_iter()
         .flatten()
-        .map(|p| format!("<li class=\"p\"><b>{}</b> <a href=\"{}\" target=\"_blank\" rel=\"noopener\">{}</a></li>", text(&p["author"]), text(&p["url"]), text(&p["text"])))
+        .map(|p| {
+            // In the feed, each says its channel.
+            let channel = if body["recent"]["feed"] == true { format!("<span class=\"s\">#{}</span> ", text(&p["channel"])) } else { String::new() };
+            format!("<li class=\"p\">{channel}<b>{}</b> <a href=\"{}\" target=\"_blank\" rel=\"noopener\">{}</a></li>", text(&p["author"]), text(&p["url"]), text(&p["text"]))
+        })
         .collect();
-    let recent_heading = body["recent"]["channel"].as_str().map(|c| format!("<div class=\"s\">Lately in #{}</div>", escape(c))).unwrap_or_default();
+    let recent_heading = match body["recent"]["channel"].as_str() {
+        Some(c) => format!("<div class=\"s\">Lately in #{}</div>", escape(c)),
+        None if body["recent"]["feed"] == true => "<div class=\"s\">Lately here</div>".to_string(),
+        None => String::new(),
+    };
     let html = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{name}</title><style>{style}</style></head><body><div class=\"w\"><div class=\"h\">{icon}<div><div class=\"n\">{name}</div><div class=\"s\">{online} online · {voice} in voice</div></div></div><a class=\"j\" href=\"{join}\" target=\"_blank\" rel=\"noopener\">Enter the Storm in Wyvrn</a><ul>{channels}</ul>{recent_heading}<ul>{posts}</ul><div class=\"s\"><a href=\"{url}\" target=\"_blank\" rel=\"noopener\">Open on the web</a></div></div></body></html>",
         name = text(&body["name"]),
