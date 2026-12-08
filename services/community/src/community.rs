@@ -1785,6 +1785,18 @@ impl Community {
         if self.store.is_superseded(sender)? {
             return refuse(message, "e.p.trust.superseded", "This DID has been replaced by another.");
         }
+        // Its DID host saying its address is about to lapse, has, or is back
+        // (did-hosting/1.0's `lapse`): said in the log for whoever runs it. Its owners
+        // are told too, as its contacts. Nothing is answered.
+        if message_type == "https://wyvrn.app/did-hosting/1.0/lapse" {
+            let state = body["state"].as_str().unwrap_or_default();
+            let (name, lapse, free) = (body["name"].as_str().unwrap_or_default(), &body["lapse_time"], &body["free_time"]);
+            match state {
+                "restored" => tracing::info!(from = %sender, %name, "this Storm's DID host has its public address as it was again"),
+                _ => tracing::warn!(from = %sender, %name, %state, %lapse, %free, "this Storm's DID host hasn't heard it answer: its public address lapses at lapse_time and is freed at free_time (seconds since the epoch) unless it answers"),
+            }
+            return Ok(Outcome::default());
+        }
         // Another community's server: following, and what announcement channels send.
         if crate::announcements::between_servers(message_type) || message_type == PROBLEM_REPORT {
             if let Some(outcome) = self.from_server(sender, message, now)? {

@@ -41,6 +41,15 @@ pub type Ask = Box<dyn Fn(String, Value) -> Pin<Box<dyn Future<Output = anyhow::
 /// `did:web`. For [`crate::Voice::take_up`].
 pub type Held = Box<dyn Fn(String, String) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> + Send + Sync>;
 
+/// Whom the service names as its contacts at its DID host: those told when its
+/// address is about to lapse, since a service that is down hears nothing
+/// (did-hosting/1.0, "Contacts"). A community's owners.
+pub type Contacts = Box<dyn Fn() -> anyhow::Result<Vec<String>> + Send + Sync>;
+
+/// How many contacts a DID host takes, and the longest DID it takes as one.
+const MAX_CONTACTS: usize = 8;
+const MAX_CONTACT_LEN: usize = 64 * 1024;
+
 /// The address a service is set to hold, taken apart.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Address {
@@ -156,6 +165,11 @@ static PUBLISHED_WHOIS: std::sync::Mutex<Option<HashMap<String, (String, i64)>>>
 /// How long a whois published unchanged is left before it is published again
 /// anyway: a host that lost it gets it back within a day.
 const WHOIS_AGAIN_AFTER: i64 = 24 * 60 * 60;
+/// The contacts this process last named for each address, and when.
+static NAMED_CONTACTS: std::sync::Mutex<Option<HashMap<String, (String, i64)>>> = std::sync::Mutex::new(None);
+/// How often a held address's contacts are looked at again, to name them anew if
+/// they changed (a community's owners).
+const CONTACTS_LOOKED_AT_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// The key a service's address is updated with: its signing key, as a multikey.
 pub fn update_key(published: &Published) -> anyhow::Result<String> {
@@ -190,6 +204,7 @@ pub struct Holding {
     published: Published,
     ask: Ask,
     held: Option<Held>,
+    contacts: Option<Contacts>,
 }
 
 impl Holding {
@@ -199,7 +214,7 @@ impl Holding {
         if let Some(log) = kept.load(&address)? {
             published.known_also_as(Some(log.did));
         }
-        Ok(Self { address, kept, published, ask, held: None })
+        Ok(Self { address, kept, published, ask, held: None, contacts: None })
     }
 
     /// What to do once the address is held: at start, for an address held before
@@ -208,6 +223,42 @@ impl Holding {
     pub fn when_held(mut self, held: Held) -> Self {
         self.held = Some(held);
         self
+    }
+
+    /// Whom to name as the address's contacts at its host ([`Contacts`]), named
+    /// whenever the address is taken up or brought up to date, and when they change.
+    pub fn with_contacts(mut self, contacts: Contacts) -> Self {
+        self.contacts = Some(contacts);
+        self
+    }
+
+    /// Names the contacts at the host unless this process last named the very same
+    /// ones for this address within `WHOIS_AGAIN_AFTER`. A host that doesn't take
+    /// them (one from before did-hosting/1.0 had `contacts`) is only noted: the
+    /// address is held all the same.
+    async fn name_contacts_if_changed(&self, now: i64) {
+        let Some(contacts) = &self.contacts else { return };
+        let mut named = match contacts() {
+            Ok(named) => named,
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "couldn't read whom to name as this service's contacts");
+                return;
+            }
+        };
+        named.retain(|did| did.starts_with("did:") && did.len() <= MAX_CONTACT_LEN);
+        named.dedup();
+        named.truncate(MAX_CONTACTS);
+        let said = named.join("\n");
+        let same = |sent: &HashMap<String, (String, i64)>| sent.get(&self.address.did_web).is_some_and(|(before, at)| before == &said && now - at < WHOIS_AGAIN_AFTER);
+        if same(NAMED_CONTACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_or_insert_with(HashMap::new)) {
+            return;
+        }
+        match self.ask_host("contacts", json!({ "name": self.address.name, "contacts": named }), None).await {
+            Ok(_) => {
+                NAMED_CONTACTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_or_insert_with(HashMap::new).insert(self.address.did_web.clone(), (said, now));
+            }
+            Err(error) => tracing::warn!(address = %self.address.did_web, error = %format!("{error:#}"), "couldn't name this service's contacts at its DID host"),
+        }
     }
 
     async fn tell_held(&self, did: &str) {
@@ -285,6 +336,7 @@ impl Holding {
         self.published.known_also_as(Some(did.clone()));
         self.tell_held(&did).await;
         self.publish_whois_if_changed(&did, now).await?;
+        self.name_contacts_if_changed(now).await;
         Ok(did)
     }
 
@@ -397,8 +449,9 @@ impl Holding {
 
     /// Holds the address for as long as the service runs: tried until it is had (the
     /// host has to be able to fetch the service's own `did:web` document first, so
-    /// not before the service is serving), and its whois published again whenever
-    /// an admin changes who the service says it is.
+    /// not before the service is serving), its whois published again whenever an
+    /// admin changes who the service says it is, and its contacts named again
+    /// whenever they have changed.
     pub async fn run(self) {
         if let Ok(Some(log)) = self.kept.load(&self.address) {
             self.tell_held(&log.did).await;
@@ -415,10 +468,15 @@ impl Holding {
             }
         };
         loop {
-            self.published.profile_changed().await;
-            if let Err(error) = self.publish_whois_if_changed(&did, crate::now()).await {
-                tracing::warn!(%did, error = %format!("{error:#}"), "couldn't publish this service's changed profile at its public address");
+            tokio::select! {
+                _ = self.published.profile_changed() => {
+                    if let Err(error) = self.publish_whois_if_changed(&did, crate::now()).await {
+                        tracing::warn!(%did, error = %format!("{error:#}"), "couldn't publish this service's changed profile at its public address");
+                    }
+                }
+                _ = tokio::time::sleep(CONTACTS_LOOKED_AT_EVERY) => {}
             }
+            self.name_contacts_if_changed(crate::now()).await;
         }
     }
 }

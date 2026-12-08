@@ -1151,7 +1151,13 @@ async fn a_service_holds_an_address_and_is_found_by_it_from_its_own_domain() {
             Box::pin(async { Ok(()) }) as std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send>>
         })
     };
-    let holding = Holding::new(address, Kept::scratch().unwrap(), published.clone(), ask).unwrap().when_held(held);
+    // Its owners, named as its contacts (did-hosting/1.0, "Contacts").
+    let owners = Arc::new(std::sync::Mutex::new(vec!["did:web:owner.example".to_string()]));
+    let contacts = {
+        let owners = owners.clone();
+        Box::new(move || Ok(owners.lock().unwrap().clone())) as wyvrn_service::hosted_address::Contacts
+    };
+    let holding = Holding::new(address, Kept::scratch().unwrap(), published.clone(), ask).unwrap().when_held(held).with_contacts(contacts);
 
     // The namespace is reserved: not the service's until an admin says so.
     let refused = holding.hold(1_800_000_000).await.unwrap_err();
@@ -1164,6 +1170,8 @@ async fn a_service_holds_an_address_and_is_found_by_it_from_its_own_domain() {
     let did = holding.hold(1_800_000_000).await.unwrap();
     assert!(did.starts_with("did:webvh:") && did.ends_with(&format!(":{DOMAIN}:official:news")), "{did}");
     assert_eq!(told.lock().unwrap().as_slice(), [(did.clone(), format!("did:web:{DOMAIN}:official:news"))]);
+    let contacts_at_host = || host.state.host.store.get("official:news").unwrap().unwrap().contacts;
+    assert_eq!(contacts_at_host(), ["did:web:owner.example"]);
     // Its own document names the address from then on, and its website's link covers both.
     assert_eq!(published.document_now()["alsoKnownAs"], json!([did]));
     let linked = published.did_configuration(1_800_000_000).await.unwrap();
@@ -1197,7 +1205,13 @@ async fn a_service_holds_an_address_and_is_found_by_it_from_its_own_domain() {
     assert_eq!(asked.lock().unwrap().as_slice(), [] as [String; 0]);
     // A day on, published again all the same.
     assert_eq!(holding.hold(1_800_000_000 + 24 * 60 * 60).await.unwrap(), did);
-    assert_eq!(asked.lock().unwrap().as_slice(), ["publish-whois"]);
+    assert_eq!(asked.lock().unwrap().as_slice(), ["publish-whois", "contacts"]);
+    // Its owners change: named anew at the next hold.
+    owners.lock().unwrap().push("did:web:second-owner.example".into());
+    asked.lock().unwrap().clear();
+    holding.hold(1_800_000_000 + 24 * 60 * 60 + 10).await.unwrap();
+    assert_eq!(asked.lock().unwrap().as_slice(), ["contacts"]);
+    assert_eq!(contacts_at_host(), ["did:web:owner.example", "did:web:second-owner.example"]);
 
     // An admin changes what the service is called: the address says so too.
     published.changed(&wyvrn_service::profile::Changed { name: Some("Wyvrn Updates".into()), ..Default::default() });
