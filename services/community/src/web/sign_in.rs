@@ -227,7 +227,7 @@ async fn response(State(state): State<Arc<AppState>>, Json(answer): Json<Answer>
     let Some(presentation) = openid4vp::presentation(&vp_token, openid4vp::QUERY_ID) else {
         return refusal(StatusCode::BAD_REQUEST, "No sign-in credential in the answer.");
     };
-    let lookups = Resolver::new();
+    let lookups = Resolver::new(state.community.config.outgoing_private);
     let trusted = trusted_issuers(web, presentation, &lookups).await;
     let expect = verify::Expect { audience: &asked.audience, nonce: &asked.asking.nonce, now: at, trusted_issuers: &trusted };
     let signed_in = match verify::check(presentation, &expect, &lookups).await {
@@ -336,33 +336,48 @@ async fn sign_out(State(state): State<Arc<AppState>>, headers: HeaderMap, Form(f
 // --- Resolving, for the checks ---------------------------------------------------------------
 
 /// DIDs resolved and status lists fetched over HTTPS, for wyvrn-sign-in's checks.
-pub struct Resolver(reqwest::Client);
-
-impl Resolver {
-    pub fn new() -> Self {
-        Self(reqwest::Client::builder().timeout(Duration::from_secs(15)).build().unwrap_or_default())
-    }
+///
+/// What is fetched is named by the presentation (its issuer, before any signature
+/// is checked), so by whoever signs in, or tries to: only addresses out on the
+/// internet (unless the server's config allows private ones), each looked up once
+/// and pinned, no redirect followed, and no more than `MOST` read (security review
+/// 2026-12, STORM-2).
+pub struct Resolver {
+    private: bool,
 }
 
-impl Default for Resolver {
-    fn default() -> Self {
-        Self::new()
+impl Resolver {
+    /// The most read of any one answer: a did:webvh log, a status list.
+    const MOST: usize = 4 * 1024 * 1024;
+
+    pub fn new(private: bool) -> Self {
+        Self { private }
+    }
+
+    /// `url`'s body, `None` for a 404.
+    async fn fetch(&self, url: &str) -> Result<Option<Vec<u8>>, String> {
+        let (client, url) = crate::outgoing::client_for(url, self.private, "wyvrn-community (sign-in)").await.map_err(|why| format!("{url}: {why}"))?;
+        let mut response = client.get(url.clone()).send().await.map_err(|e| e.to_string())?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !response.status().is_success() {
+            return Err(format!("HTTP {} for {url}", response.status()));
+        }
+        let mut body = Vec::new();
+        while let Some(piece) = response.chunk().await.map_err(|e| e.to_string())? {
+            if body.len() + piece.len() > Self::MOST {
+                return Err(format!("{url} answered with too much"));
+            }
+            body.extend_from_slice(&piece);
+        }
+        Ok(Some(body))
     }
 }
 
 impl wyvrn_hosted_did::resolve::Fetch for Resolver {
     fn get(&self, url: &str) -> impl std::future::Future<Output = Result<Option<Vec<u8>>, String>> + Send {
-        let request = self.0.get(url);
-        async move {
-            let response = request.send().await.map_err(|e| e.to_string())?;
-            if response.status() == reqwest::StatusCode::NOT_FOUND {
-                return Ok(None);
-            }
-            if !response.status().is_success() {
-                return Err(format!("HTTP {}", response.status()));
-            }
-            Ok(Some(response.bytes().await.map_err(|e| e.to_string())?.to_vec()))
-        }
+        self.fetch(url)
     }
 }
 
@@ -384,17 +399,28 @@ impl Lookups for Resolver {
     }
 
     async fn status_list(&self, uri: &str) -> wyvrn_sign_in::Result<String> {
-        let response = self.0.get(uri).send().await.map_err(|e| wyvrn_sign_in::Error::Lookup(e.to_string()))?;
-        if !response.status().is_success() {
-            return Err(wyvrn_sign_in::Error::Lookup(format!("HTTP {} for {uri}", response.status())));
-        }
-        response.text().await.map_err(|e| wyvrn_sign_in::Error::Lookup(e.to_string()))
+        let lookup = |why: String| wyvrn_sign_in::Error::Lookup(why);
+        let body = self.fetch(uri).await.map_err(lookup)?.ok_or_else(|| lookup(format!("HTTP 404 for {uri}")))?;
+        String::from_utf8(body).map_err(|_| lookup(format!("{uri} isn't text")))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_issuer_named_by_whoever_signs_in_is_never_looked_up_on_a_private_network() {
+        // Security review 2026-12, STORM-2: an unverified presentation's `iss` made
+        // the server fetch any address, its own network's included.
+        let lookups = Resolver::new(false);
+        for did in ["did:webvh:QmX:10.0.0.5%3A8443:a", "did:webvh:QmX:127.0.0.1:a", "did:webvh:QmX:169.254.169.254:latest"] {
+            let refused = lookups.document(did).await.unwrap_err().to_string();
+            assert!(refused.contains("network"), "{did}: {refused}");
+        }
+        let refused = lookups.status_list("http://192.168.1.1/list").await.unwrap_err().to_string();
+        assert!(refused.contains("https://"), "{refused}");
+    }
 
     #[test]
     fn return_to_stays_inside_the_web_view() {
