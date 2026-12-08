@@ -98,6 +98,9 @@ pub struct InForce {
     /// `Null` when nothing is witnessed.
     pub witness: Value,
     pub deactivated: bool,
+    /// did:webvh pre-rotation: the hashes of the update keys the next entry must
+    /// give. Empty when it is off.
+    pub next_key_hashes: Vec<String>,
 }
 
 impl InForce {
@@ -113,6 +116,9 @@ impl InForce {
         }
         if parameters["deactivated"] == true {
             next.deactivated = true;
+        }
+        if let Some(hashes) = parameters.get("nextKeyHashes") {
+            next.next_key_hashes = hashes.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
         }
         next
     }
@@ -172,6 +178,13 @@ fn taken_away(before: (&InForce, &Value), after: (&InForce, &Value), first_recov
     }
     if now.deactivated && !was.deactivated {
         return Some("it ends the DID");
+    }
+    // Pre-rotation, once on, lets only the keys hashed in it write the next entry:
+    // turned on by a stolen device, it would lock every other device, and the
+    // recovery key, out of the address for good (security review 2026-12, HOST-2).
+    // The app doesn't use it, so turning it on, or changing or ending it, waits.
+    if now.next_key_hashes != was.next_key_hashes {
+        return Some("it turns on or changes pre-rotation");
     }
     None
 }
@@ -319,6 +332,25 @@ mod tests {
         assert_eq!(held_back_because(&before, &entry(None, Some(witness.clone()), document(&["z6LSa"], &[], "did:peer:2.mediator"))), None);
         assert_eq!(in_force(&format!("{before}\n{}", entry(None, Some(witness.clone()), document(&[], &[], "x")))).witness, witness);
     }
+    #[test]
+    fn pre_rotation_turned_on_or_changed_is_held_back() {
+        // Security review 2026-12, HOST-2: an entry that only adds nextKeyHashes
+        // took nothing away, so a stolen device turned pre-rotation on at once.
+        let witness = json!({ "threshold": 1, "witnesses": [{ "id": "did:key:z6Mkhost" }] });
+        let state = || document(&["z6LSa", "z6LSb"], &["z6Mkr"], "did:peer:2.mediator");
+        let log = entry(Some(&["z6Mka", "z6Mkb"]), Some(witness), state());
+        let hashing = |hashes: Value| json!({ "versionId": "2-Qm", "parameters": { "nextKeyHashes": hashes }, "state": state() }).to_string();
+        assert_eq!(held_back_because(&log, &hashing(json!(["QmThief"]))), Some("it turns on or changes pre-rotation"));
+        // Already on: changed, or ended, waits too; said again the same, at once.
+        let on = format!("{log}\n{}", hashing(json!(["QmOwner"])));
+        assert_eq!(in_force(&on).next_key_hashes, ["QmOwner"]);
+        assert!(held_back_because(&on, &hashing(json!(["QmThief"]))).is_some());
+        assert!(held_back_because(&on, &hashing(json!([]))).is_some());
+        assert_eq!(held_back_because(&on, &hashing(json!(["QmOwner"]))), None);
+        // Not saying it at all changes nothing.
+        assert_eq!(held_back_because(&log, &entry(None, None, state())), None);
+    }
+
     #[test]
     fn a_first_recovery_key_is_held_back_and_only_that_a_device_may_co_sign() {
         let witness = json!({ "threshold": 1, "witnesses": [{ "id": "did:key:z6Mkhost" }] });
