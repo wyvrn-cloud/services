@@ -93,9 +93,8 @@ pub struct Bridge {
     discord_accounts: Mutex<HashMap<MemberKey, Asked<Option<String>>>>,
     /// Each community's custom emoji (from its packs), by shortcode, and when read.
     storm_expressions: Mutex<HashMap<String, Asked<Expressions>>>,
-    /// Where each community keeps its files, as its `complete` said (the address
-    /// before a file's id): a post's file there is fetched as the community's own.
-    pub(crate) own_files: Mutex<HashMap<String, String>>,
+    /// What reaches an address a community or a post names (HOST-4, HOST-R1).
+    pub(crate) guarded: crate::files::Guarded,
     pub busy: tokio::sync::Mutex<()>,
 }
 
@@ -488,12 +487,19 @@ impl Bridge {
             guild_emoji: Mutex::new(HashMap::new()),
             storm_expressions: Mutex::new(HashMap::new()),
             discord_accounts: Mutex::new(HashMap::new()),
-            own_files: Mutex::new(HashMap::new()),
+            guarded: crate::files::Guarded::default(),
             busy: tokio::sync::Mutex::new(()),
         }
     }
 
     /// Where Discord serves pictures, where it isn't Discord's own (a test's).
+    /// Lets the bridge reach `hosts` although they are private, and over plain
+    /// http: where a community's files are on the same LAN, or in a test.
+    pub fn with_private_hosts(mut self, hosts: &[String]) -> Self {
+        self.guarded = crate::files::Guarded::new(hosts);
+        self
+    }
+
     pub fn with_cdn(mut self, cdn: &str) -> Self {
         self.cdn = cdn.trim_end_matches('/').to_string();
         self.media = self.cdn.clone();
@@ -776,7 +782,7 @@ impl Bridge {
         let mut known = Expressions::default();
         let mut shortcodes: HashMap<String, String> = HashMap::new();
         for pack in packs {
-            let said = match crate::files::fetch(&self.http, &format!("{pack}/pack.json"), MAX_PACK).await {
+            let said = match crate::files::fetch_public(&self.guarded, &format!("{pack}/pack.json"), MAX_PACK).await {
                 Ok(Some((bytes, _))) => serde_json::from_slice::<Value>(&bytes).unwrap_or_default(),
                 other => {
                     tracing::info!(%pack, error = ?other.err(), "couldn't read a pack");
@@ -899,8 +905,7 @@ impl Bridge {
 
     /// A post's files to attach on Discord, up to `most` bytes in all; and how many
     /// of its files weren't.
-    async fn files_for_discord(&self, community: &str, post: &Value, most: u64) -> (Vec<Outgoing>, usize) {
-        let own = lock(&self.own_files).get(community).cloned();
+    async fn files_for_discord(&self, _community: &str, post: &Value, most: u64) -> (Vec<Outgoing>, usize) {
         let items = post["media"].as_array().cloned().unwrap_or_default();
         let attachments = post["attachments"].as_array().cloned().unwrap_or_default();
         let (mut sent, mut left, mut total) = (Vec::new(), 0, 0u64);
@@ -911,14 +916,15 @@ impl Bridge {
             };
             let room = most.saturating_sub(total);
             let link = attachment["data"]["links"][0].as_str().unwrap_or_default();
-            // The community's own file as any; a link elsewhere, out on the
-            // internet only (security review 2026-12, HOST-4).
-            let fetched = match &own {
-                Some(own) if link.strip_prefix(own.as_str()).is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')) => crate::files::fetch(&self.http, link, room + 16).await,
-                _ => crate::files::fetch_public(link, room + 16).await,
-            };
+            // Out on the internet only, the community's own files too: anyone can
+            // be a community to the bridge, and say where its files are (security
+            // review 2026-12, HOST-4; re-review, HOST-R1). And only the bytes the
+            // post names by their hash: whatever else an address answers with is
+            // not the post's to show on Discord.
+            let hash = attachment["data"]["hash"].as_str().unwrap_or_default();
+            let fetched = crate::files::fetch_public(&self.guarded, link, room + 16).await;
             let opened = match fetched {
-                Ok(Some((sealed, _))) => crate::files::open(sealed, &item["ciphering"]),
+                Ok(Some((sealed, _))) if !hash.is_empty() && wyvrn_files::hash::of_bytes(&sealed) == hash => crate::files::open(sealed, &item["ciphering"]),
                 _ => None,
             };
             match opened.filter(|plain| total + plain.len() as u64 <= most) {

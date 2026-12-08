@@ -52,24 +52,56 @@ pub fn client() -> reqwest::Client {
     reqwest::Client::builder().timeout(Duration::from_secs(120)).user_agent("wyvrn-discord-bridge").build().unwrap_or_default()
 }
 
-/// The bytes at `url`, named by someone else (a member's post), if there are at
-/// most `most` of them: https only, at public addresses only (`wyvrn_service::
-/// guard`), following no redirect. Whoever posts the link could otherwise have
-/// the bridge fetch from its own network and post the answer on Discord for them
-/// to read (security review 2026-12, HOST-4).
-pub async fn fetch_public(url: &str, most: u64) -> anyhow::Result<Option<(Vec<u8>, Option<String>)>> {
-    static GUARDED: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
-        reqwest::Client::builder()
+/// What the bridge reaches at an address someone else names (a member's post, a
+/// community's upload, its packs): https only, public addresses only
+/// (`wyvrn_service::guard`), following no redirect. Whoever names the address
+/// could otherwise have the bridge fetch from its own network and post the answer
+/// on Discord for them to read (security review 2026-12, HOST-4). That includes a
+/// community's own files: anyone can be a community to the bridge, and say where
+/// its files are (security review 2026-12 (re-review), HOST-R1).
+pub struct Guarded {
+    guard: wyvrn_service::guard::Guard,
+    client: reqwest::Client,
+}
+
+impl Guarded {
+    /// Allowing `private` hosts although they are private, and plain http to any
+    /// host, if there are any: for a test, or a LAN.
+    pub fn new(private: &[String]) -> Self {
+        let guard = wyvrn_service::guard::Guard::new(private);
+        let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(120))
             .user_agent("wyvrn-discord-bridge")
-            .dns_resolver(std::sync::Arc::new(wyvrn_service::guard::Guard::new(&[])))
+            .dns_resolver(std::sync::Arc::new(guard.clone()))
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_default()
-    });
-    // (The guard's check looks up a name, and an address written as itself.)
-    let checked = wyvrn_service::guard::Guard::new(&[]).check(url, &["https"]).await.map_err(|why| anyhow::anyhow!("{why}"))?;
-    fetch(&GUARDED, checked.as_str(), most).await
+            .unwrap_or_default();
+        Self { guard, client }
+    }
+
+    /// `url`, if it may be reached. (The guard's check looks up a name, and an
+    /// address written as itself, which the client's resolver never sees.)
+    pub async fn checked(&self, url: &str) -> anyhow::Result<reqwest::Url> {
+        let schemes: &[&str] = if self.guard.allows_any() { &["https", "http"] } else { &["https"] };
+        self.guard.check(url, schemes).await.map_err(|why| anyhow::anyhow!("{why}"))
+    }
+
+    pub fn client(&self) -> &reqwest::Client {
+        &self.client
+    }
+}
+
+impl Default for Guarded {
+    fn default() -> Self {
+        Self::new(&[])
+    }
+}
+
+/// The bytes at `url`, named by someone else, if there are at most `most` of
+/// them, reached only as [`Guarded`] allows.
+pub async fn fetch_public(guarded: &Guarded, url: &str, most: u64) -> anyhow::Result<Option<(Vec<u8>, Option<String>)>> {
+    let checked = guarded.checked(url).await?;
+    fetch(&guarded.client, checked.as_str(), most).await
 }
 
 /// The bytes at `url` (http or https), if there are at most `most` of them.
@@ -117,7 +149,10 @@ impl Bridge {
         let mut offset = granted["offset"].as_u64().unwrap_or(0) as usize;
         while offset < sealed.len() {
             let end = (offset + chunk).min(sealed.len());
-            let answer = self.http.put(upload_url).header("Upload-Offset", offset.to_string()).body(sealed[offset..end].to_vec()).send().await.map_err(|e| anyhow::anyhow!("{}", e.without_url()))?;
+            // The upload address is the community's word: put only where a
+            // stranger's link may be fetched from (HOST-R1).
+            let upload_url = self.guarded.checked(upload_url).await?;
+            let answer = self.guarded.client().put(upload_url).header("Upload-Offset", offset.to_string()).body(sealed[offset..end].to_vec()).send().await.map_err(|e| anyhow::anyhow!("{}", e.without_url()))?;
             let held = answer.headers().get("Upload-Offset").and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
             // (Refused at that offset, it says where to go on from.)
             match (answer.status().as_u16(), held) {
@@ -128,10 +163,6 @@ impl Bridge {
         }
         let done = self.ask(community, &format!("{FILES}complete"), json!({ "file": file })).await?;
         let url = done["url"].as_str().ok_or_else(|| anyhow::anyhow!("the community kept no file"))?;
-        // Where the community keeps its files: what of a post is fetched as its own.
-        if let Some((place, _)) = url.rsplit_once('/') {
-            self.own_files.lock().unwrap_or_else(|p| p.into_inner()).insert(community.to_string(), format!("{place}/"));
-        }
         let id = uuid::Uuid::new_v4().to_string();
         let attachment = json!({ "id": id, "media_type": media_type, "filename": name, "byte_count": sealed.len(), "data": { "links": [url], "hash": done["hash"].as_str().unwrap_or(&hash) } });
         let mut item = json!({ "attachment": id, "ciphering": ciphering });
@@ -161,11 +192,38 @@ mod tests {
                 let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret").await;
             }
         });
-        // Reached as any file is (the community's own): there.
+        // There, unguarded.
         assert!(fetch(&client(), &format!("http://127.0.0.1:{port}/f/x"), 100).await.unwrap().is_some());
+        let guarded = Guarded::default();
         for link in [format!("http://127.0.0.1:{port}/f/x"), format!("https://127.0.0.1:{port}/f/x"), format!("https://localhost:{port}/f/x"), "https://169.254.169.254/latest".to_string(), "https://[::1]/x".to_string()] {
-            assert!(fetch_public(&link, 100).await.is_err(), "{link}");
+            assert!(fetch_public(&guarded, &link, 100).await.is_err(), "{link}");
         }
+        // Only where the operator allows a private host (a test's, a LAN's).
+        let allowing = Guarded::new(&["127.0.0.1".to_string()]);
+        assert!(fetch_public(&allowing, &format!("http://127.0.0.1:{port}/f/x"), 100).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_not_followed_even_from_an_allowed_host() {
+        // Security review 2026-12 (re-review), HOST-R1: the community's "own files"
+        // were fetched with a client that followed a redirect anywhere.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut asked = [0u8; 4096];
+                let n = socket.read(&mut asked).await.unwrap_or(0);
+                let answer: &[u8] = if asked[..n].starts_with(b"GET /secret") {
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret"
+                } else {
+                    b"HTTP/1.1 302 Found\r\nLocation: /secret\r\nContent-Length: 0\r\n\r\n"
+                };
+                let _ = socket.write_all(answer).await;
+            }
+        });
+        let allowing = Guarded::new(&["127.0.0.1".to_string()]);
+        assert!(fetch_public(&allowing, &format!("http://127.0.0.1:{port}/f/x"), 100).await.is_err());
     }
 
     #[test]

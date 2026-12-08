@@ -188,7 +188,7 @@ impl World {
         let bridge_url = format!("http://{}/", bridge_listener.local_addr().unwrap());
         let bridge_agent = Agent::with_endpoint(Identity::generate().unwrap(), &bridge_url).unwrap();
         let cdn = format!("{base}/cdn");
-        let bridge = Arc::new(Bridge::new(bridge_agent, BridgeStore::scratch().unwrap(), Some(Discord::new(&format!("{base}/api"), "a-token")), "Discord bridge", "Bridges channels").with_cdn(&cdn));
+        let bridge = Arc::new(Bridge::new(bridge_agent, BridgeStore::scratch().unwrap(), Some(Discord::new(&format!("{base}/api"), "a-token")), "Discord bridge", "Bridges channels").with_cdn(&cdn).with_private_hosts(&["127.0.0.1".to_string()]));
         let bridge_state = Arc::new(bridge_server::AppState { bridge: bridge.clone(), pages: Pages::default(), did_document: None });
         let bridge_app = bridge_server::router(bridge_state);
         tokio::spawn(async move { axum::serve(bridge_listener, bridge_app).await.unwrap() });
@@ -477,6 +477,13 @@ async fn files_pictures_replies_pings_polls_and_forums_cross_and_matching_channe
     assert_eq!(body["_files"], json!(["photo.png"]), "{body}");
     let embed = body["embeds"][0]["description"].as_str().unwrap();
     assert!(embed.contains("↪ Replying") && embed.contains("https://discord.com/channels/g1/900/1001"), "{embed}");
+    // A file whose bytes aren't the ones its hash names isn't attached (security
+    // review 2026-12 (re-review), HOST-R1): the address could answer with anything.
+    let mut misnamed = message["attachments"].clone();
+    misnamed[0]["data"]["hash"] = json!(wyvrn_files::hash::of_bytes(b"something else"));
+    admin.ask(&format!("{C}post"), json!({ "channel": lobby, "id": "w-misnamed", "content": "misnamed", "media": [item], "attachments": misnamed })).await;
+    let (_, _, body) = world.call_where(|(m, uri, body)| m == "POST" && uri.starts_with("/api/webhooks/wh-900/") && body["content"].as_str().is_some_and(|c| c.contains("misnamed"))).await;
+    assert!(body["_files"].as_array().is_none_or(Vec::is_empty), "{body}");
 
     // A poll asked here is asked there.
     let ends = wyvrn_service::now() + 2 * 3600;
