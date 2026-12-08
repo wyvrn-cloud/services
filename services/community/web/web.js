@@ -164,7 +164,15 @@
     var nearBottom = function () { return bottom() - window.scrollY < 48 }
     var seqOf = function (node) { var m = /^m(\d+)$/.exec(node.id || ''); return m ? +m[1] : null }
     var textOf = function (node) { var body = node.querySelector('.body') || node; return (body.textContent || '').replace(/\s+/g, ' ').trim() }
-    var entry = function (node) { var text = textOf(node); return { id: node.id, seq: seqOf(node), node: node, text: text, lower: text.toLowerCase() } }
+    // Where a post is in its channel: its time, then its number (pages.rs pages a
+    // channel so: posts brought in from elsewhere have numbers newer than their times).
+    var atOf = function (node) { var at = node.getAttribute && node.getAttribute('data-at'); return at === null || at === undefined || at === '' ? null : +at }
+    var entry = function (node) { var text = textOf(node); return { id: node.id, seq: seqOf(node), at: atOf(node), node: node, text: text, lower: text.toLowerCase() } }
+    // Whether `a` comes before `b` in the channel (a page without times: by number).
+    var earlier = function (a, b) {
+      if (a.at !== null && a.at !== undefined && b.at !== null && b.at !== undefined && a.at !== b.at) return a.at < b.at
+      return a.seq < b.seq
+    }
 
     var entries = Array.prototype.map.call(posts.querySelectorAll(':scope > li.post'), entry)
     var lo = 0
@@ -426,7 +434,7 @@
       var place = { bottom: true }
       if (!(atNewest() && nearBottom())) {
         noteAnchor()
-        if (anchor) place = { post: anchor.node.id, seq: seqOf(anchor.node), into: topBar() - anchor.top }
+        if (anchor) place = { post: anchor.node.id, seq: seqOf(anchor.node), at: atOf(anchor.node), into: topBar() - anchor.top }
       }
       try { sessionStorage.setItem(key, JSON.stringify(place)) } catch (e) { /* not kept: fine */ }
     }
@@ -450,13 +458,14 @@
       if (hashed) { windowTo(entries.length - 1, 'bottom'); hashed.scrollIntoView(); return Promise.resolve() }
       var saved = read()
       if (saved && saved.post && held(saved.post) >= 0) { windowTo(held(saved.post), { into: saved.into || 0 }); return Promise.resolve() }
-      // Further back than this page: the posts around it fetched in its place.
-      if (saved && saved.seq && newestHref && !newerHref && entries[0] && saved.seq < entries[0].seq) {
-        var address = new URL(newestHref)
-        address.searchParams.set('after', String(Math.max(0, saved.seq - 12)))
+      // Further back than this page: the posts around it (its own page's) fetched
+      // in its place.
+      if (saved && saved.seq && typeof saved.at === 'number' && newestHref && !newerHref && entries[0] && earlier(saved, entries[0])) {
+        var address = new URL('m/' + saved.seq, newestHref)
         return fetchPage(address.href, null).then(function (got) {
           var at = got ? got.items.map(function (e) { return e.id }).indexOf(saved.post) : -1
           if (at < 0) return windowTo(entries.length - 1, 'bottom')
+          got.items.forEach(function (e) { e.node.classList.remove('focus') })
           for (var i = lo; i < hi; i++) entries[i].node.remove()
           entries = got.items
           lo = hi = 0
@@ -508,7 +517,7 @@
       if (newerHref || !newestHref) return
       fetchPage(newestHref, null, 'no-store').then(function (got) {
         if (!got || !got.items.length) return
-        var first = got.items[0].seq
+        var first = got.items[0]
         var wasPinned = pinned
         changing = true
         anchored(function () {
@@ -520,7 +529,7 @@
               if (at >= lo && at < hi) entries[at].node.replaceWith(fresh.node)
               else fresh.height = entries[at].height
               entries[at] = fresh
-            } else if (!entries.length || fresh.seq > entries[entries.length - 1].seq) {
+            } else if (!entries.length || earlier(entries[entries.length - 1], fresh)) {
               var showing = hi === entries.length
               entries.push(fresh)
               if (showing) { posts.appendChild(fresh.node); hi++ }
@@ -528,7 +537,7 @@
           })
           for (var i = entries.length - 1; i >= 0; i--) {
             var e = entries[i]
-            if (e.seq === null || e.seq < first || ids[e.id]) continue
+            if (e.seq === null || earlier(e, first) || ids[e.id]) continue
             if (i >= lo && i < hi) { e.node.remove(); hi-- }
             else if (i < lo) { lo--; hi-- }
             entries.splice(i, 1)

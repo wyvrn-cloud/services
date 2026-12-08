@@ -4452,6 +4452,33 @@ impl Store {
         self.all_filled(posts)
     }
 
+    /// A channel's posts (in no thread) after `after`, `(posted_at, seq)`, by time,
+    /// oldest first: [`Store::channel_posts_by_time`] the other way, as the web
+    /// view pages a channel.
+    pub fn channel_posts_after_by_time(&self, channel: &str, after: (i64, i64), limit: usize) -> Result<Vec<Post>> {
+        const IN_THREAD: &str = "(SELECT thread FROM post_state WHERE post_state.post = posts.id)";
+        let posts = self.db.lock().query(
+            &format!(
+                "SELECT {POST_COLUMNS} FROM posts WHERE channel = ?1 AND (posted_at > ?2 OR (posted_at = ?2 AND seq > ?3)) AND {IN_THREAD} IS NULL \
+                 ORDER BY posted_at, seq LIMIT ?4"
+            ),
+            params![channel, after.0, after.1, limit as i64],
+            post_from,
+        )?;
+        self.all_filled(posts)
+    }
+
+    /// Where the post `back` posts before a channel's newest (in no thread), by
+    /// time, is: `(posted_at, seq)`, if it has so many.
+    pub fn channel_time_back(&self, channel: &str, back: i64) -> Result<Option<(i64, i64)>> {
+        const IN_THREAD: &str = "(SELECT thread FROM post_state WHERE post_state.post = posts.id)";
+        self.db.lock().query_row(
+            &format!("SELECT posted_at, seq FROM posts WHERE channel = ?1 AND {IN_THREAD} IS NULL ORDER BY posted_at DESC, seq DESC LIMIT 1 OFFSET ?2"),
+            params![channel, back],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+    }
+
     /// The posts brought in from elsewhere, by channel: each run's first and last `seq`.
     pub fn imported_ranges(&self) -> Result<std::collections::HashMap<String, Vec<(i64, i64)>>> {
         let rows: Vec<(String, i64, i64)> =

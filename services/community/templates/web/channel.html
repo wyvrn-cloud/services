@@ -22,7 +22,7 @@
 {% else %}
 <ol class="posts"{% if let Some(newest) = newest %} data-newest="{{ newest }}"{% endif %}{% if let Some(search) = search_in %} data-search="{{ search }}"{% endif %}>
 {% for post in posts %}
-  <li class="post{% if post.focus %} focus{% endif %}{% if post.continued %} continued{% endif %}" id="{{ post.anchor }}">
+  <li class="post{% if post.focus %} focus{% endif %}{% if post.continued %} continued{% endif %}" id="{{ post.anchor }}" data-at="{{ post.at }}">
     {% if post.continued %}<a class="run-time" href="{{ post.href }}"><time datetime="{{ post.iso }}" title="{{ post.when }}">{{ post.clock }}</time></a>
     {% else %}<div class="avatar">{% if let Some(picture) = post.picture %}<img src="{{ picture }}" alt="" width="40" height="40" loading="lazy">{% else %}<span aria-hidden="true">{{ post.initial }}</span>{% endif %}</div>{% endif %}
     <article class="body">

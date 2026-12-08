@@ -239,6 +239,8 @@ pub struct PostView {
     pub initial: String,
     pub when: String,
     pub iso: String,
+    /// When it was posted (seconds): where it is in its channel, with `seq`.
+    pub at: i64,
     pub html: String,
     pub title: Option<String>,
     pub edited: bool,
@@ -601,6 +603,7 @@ fn post_view(state: &AppState, post: &Post, channel: &Channel, root: &str, focus
         author,
         when: render::when(post.posted_at),
         iso: render::iso(post.posted_at),
+        at: post.posted_at,
         html: if super::outside::is_gif(&post.content) {
             super::outside::gif_html(&post.content)
         } else {
@@ -1053,39 +1056,48 @@ async fn channel(State(state): State<Arc<AppState>>, Path((id, name)): Path<(Str
     }
     let root = "../../";
     let store = &state.community.store;
+    // Paged by time, as the app reads a channel: posts brought in from elsewhere
+    // have numbers newer than their times, so by number a channel's newest posts
+    // could be at its very start. A page is still named by a post's number
+    // (`?before=` and `?after=`), the place of that post in time.
     let before = paging.before.filter(|b| *b > 0);
     let after = paging.after.filter(|a| *a >= 0 && before.is_none());
-    let floor = channel.latest_seq - PAGE_POSTS as i64 * MAX_BEFORE_PAGES;
-    if before.is_some_and(|b| b < floor) || after.is_some_and(|a| a < floor) {
+    let place = |seq: i64| store.post_at(&channel.id, seq).ok().flatten().map(|p| (p.posted_at, p.seq));
+    let (before_at, after_at) = (before.map(|b| place(b).unwrap_or((i64::MAX, b))), after.map(|a| place(a).unwrap_or((i64::MIN, a))));
+    let floor = store.channel_time_back(&channel.id, PAGE_POSTS as i64 * MAX_BEFORE_PAGES).ok().flatten();
+    if floor.is_some_and(|floor| before_at.is_some_and(|b| b < floor) || after_at.is_some_and(|a| a < floor)) {
         return page_error(StatusCode::NOT_FOUND, "Too far back", "The web shows a channel's more recent posts. Open it in Wyvrn to read further back.");
     }
-    let (posts, older, newer) = match after {
+    let (posts, older, newer) = match after_at {
         // Newer than a post, oldest first.
-        Some(after) => {
-            let mut posts = match store.channel_posts_after(&channel.id, None, after, PAGE_POSTS + 1) {
+        Some(after_at) => {
+            let mut posts = match store.channel_posts_after_by_time(&channel.id, after_at, PAGE_POSTS + 1) {
                 Ok(posts) => posts,
                 Err(error) => return internal(error.into()),
             };
             let more = posts.len() > PAGE_POSTS;
             posts.truncate(PAGE_POSTS);
-            let last = posts.last().map_or(after, |p| p.seq);
-            let first = posts.first().map_or(after + 1, |p| p.seq);
+            let last = posts.last().map(|p| p.seq);
+            let first = posts.first().map_or(after_at, |p| (p.posted_at, p.seq));
             posts.retain(|p| shows(p, since));
-            let older = shows_any_before(&state, &channel, first, since).then(|| format!("?before={first}"));
-            (posts, older, more.then(|| format!("?after={last}")))
+            let older = shows_any_before(&state, &channel, first, since).then(|| format!("?before={}", first.1));
+            (posts, older, last.filter(|_| more).map(|last| format!("?after={last}")))
         }
         None => {
-            let mut posts = match store.channel_posts_before(&channel.id, None, before, PAGE_POSTS + 1) {
+            let mut posts = match store.channel_posts_by_time(&channel.id, None, before_at, PAGE_POSTS + 1) {
                 Ok(posts) => posts,
                 Err(error) => return internal(error.into()),
             };
             let more = posts.len() > PAGE_POSTS;
             posts.truncate(PAGE_POSTS);
-            let newest = posts.first().map(|p| p.seq);
-            let oldest = posts.last().map(|p| p.seq);
+            let newest = posts.first().map(|p| (p.posted_at, p.seq));
+            let oldest = posts.last().map(|p| (p.posted_at, p.seq));
             posts.retain(|p| shows(p, since));
-            let older = oldest.filter(|seq| more && shows_any_before(&state, &channel, *seq, since)).map(|seq| format!("?before={seq}"));
-            let newer = before.filter(|b| *b <= channel.latest_seq).map(|b| format!("?after={}", newest.unwrap_or(b - 1)));
+            let older = oldest.filter(|at| more && shows_any_before(&state, &channel, *at, since)).map(|(_, seq)| format!("?before={seq}"));
+            // Newer ones, where this page isn't the newest.
+            let newer = newest
+                .filter(|at| before.is_some() && store.channel_posts_after_by_time(&channel.id, *at, 1).is_ok_and(|after| !after.is_empty()))
+                .map(|(_, seq)| format!("?after={seq}"));
             posts.reverse();
             (posts, older, newer)
         }
@@ -1166,8 +1178,9 @@ fn is_public(state: &AppState, channel: &str) -> bool {
     crate::web::public_channels(&state.community).map(|c| c.contains_key(channel)).unwrap_or(false)
 }
 
-fn shows_any_before(state: &AppState, channel: &Channel, seq: i64, since: Option<i64>) -> bool {
-    state.community.store.channel_posts_before(&channel.id, None, Some(seq), 1).ok().and_then(|p| p.into_iter().next()).is_some_and(|p| shows(&p, since))
+/// Whether a post before `at` (`(posted_at, seq)`, by time) is shown.
+fn shows_any_before(state: &AppState, channel: &Channel, at: (i64, i64), since: Option<i64>) -> bool {
+    state.community.store.channel_posts_by_time(&channel.id, None, Some(at), 1).ok().and_then(|p| p.into_iter().next()).is_some_and(|p| shows(&p, since))
 }
 
 /// The channel, if the viewer may read it, and from when.
@@ -1195,11 +1208,11 @@ async fn post_page(State(state): State<Arc<AppState>>, Path((id, seq)): Path<(St
         return page_error(StatusCode::GONE, "Taken back", "This post was taken back, or removed.");
     }
     let root = "../../../";
-    // A channel's own post: those around it by number, as its pages go (by time,
-    // posts made in the same second could leave it out); a thread's, by time.
+    // A channel's own post: those around it by time and then number, as its pages
+    // go; a thread's, by time.
     let found = match post.thread.as_deref() {
-        None => store.channel_posts_before(&channel.id, None, Some(seq + 1), AROUND + 1).and_then(|mut before| {
-            let mut after = store.channel_posts_after(&channel.id, None, seq, AROUND + 1)?;
+        None => store.channel_posts_by_time(&channel.id, None, Some((post.posted_at, seq + 1)), AROUND + 1).and_then(|mut before| {
+            let mut after = store.channel_posts_after_by_time(&channel.id, (post.posted_at, seq), AROUND + 1)?;
             let (older, newer) = (before.len() > AROUND, after.len() > AROUND);
             before.truncate(AROUND);
             after.truncate(AROUND);
@@ -1216,8 +1229,8 @@ async fn post_page(State(state): State<Arc<AppState>>, Path((id, seq)): Path<(St
     // A channel's own post goes on into the channel's pages, both ways (a thread's
     // whole is its thread's page).
     let at = format!("{root}{}", channel_path(&channel.id, &channel.name));
-    let (first, last) = (around.iter().map(|p| p.seq).min().unwrap_or(seq), around.iter().map(|p| p.seq).max().unwrap_or(seq));
-    let older = (post.thread.is_none() && any_older && shows_any_before(&state, &channel, first, since)).then(|| format!("{at}?before={first}"));
+    let (first, last) = (around.first().map_or((post.posted_at, seq), |p| (p.posted_at, p.seq)), around.last().map_or(seq, |p| p.seq));
+    let older = (post.thread.is_none() && any_older && shows_any_before(&state, &channel, first, since)).then(|| format!("{at}?before={}", first.1));
     let newer = (post.thread.is_none() && any_newer).then(|| format!("{at}?after={last}"));
     let listed: Vec<&Post> = around.iter().filter(|p| !p.deleted && shows(p, since)).collect();
     let previews = super::preview::prepare(&state, &listed).await;
@@ -1360,7 +1373,7 @@ async fn sitemap(State(state): State<Arc<AppState>>) -> Response {
     let public = crate::web::public_channels(&state.community).unwrap_or_default();
     let mut urls = vec![(web.absolute(""), None::<i64>)];
     for channel in store.channels().unwrap_or_default().into_iter().filter(|c| !c.closed && public.contains_key(&c.id)) {
-        let latest = store.channel_posts_before(&channel.id, None, None, 1).ok().and_then(|p| p.into_iter().next()).map(|p| p.posted_at);
+        let latest = store.channel_posts_by_time(&channel.id, None, None, 1).ok().and_then(|p| p.into_iter().next()).map(|p| p.posted_at);
         urls.push((web.absolute(&channel_path(&channel.id, &channel.name)), latest));
     }
     let body: String = urls

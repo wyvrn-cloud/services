@@ -1259,3 +1259,37 @@ async fn a_post_brought_in_from_elsewhere_shows_its_authors_picture_from_here() 
     store.set_post_extra(&hidden.id, &json!({ "imported": { "author": { "avatar": avatar } } })).unwrap();
     assert_eq!(server.text("a/discord-2").await.0, 404);
 }
+
+#[tokio::test]
+async fn a_channel_is_read_by_time_so_history_brought_in_after_its_posts_comes_before_them() {
+    let server = start(Options { public: "everyone", ..Options::default() }).await;
+    let (admin, _) = with_channels(&server).await;
+    let general = server.channel_id("general");
+    // A post made here (a followed one, say: number 1, today), then a Discord
+    // channel's history brought in after it: numbers 2 to 31, years before.
+    say(&admin, &server, "general", "the newest post").await;
+    let store = &server.state.community.store;
+    store.admit("did:wyvrn:tmp:discord:9", Role::Member, 1).unwrap();
+    let author = store.member("did:wyvrn:tmp:discord:9").unwrap().unwrap();
+    for n in 0..30 {
+        store.add_post(&general, &format!("discord-{n}"), &format!("from before {n}"), &author, None, None, 1_500_000_000 + n).unwrap();
+    }
+    // The newest page ends with the newest post, after the history's newest 24.
+    let (_, newest) = server.text(&format!("ch/{general}/general")).await;
+    let mut expected: Vec<i64> = (8..=31).collect();
+    expected.push(1);
+    assert_eq!(seqs_on(&newest), expected);
+    assert!(newest.contains("href=\"?before=8\" rel=\"prev\""), "{newest}");
+    assert!(newest.contains("data-at=\""), "{newest}");
+    let (_, older) = server.text(&format!("ch/{general}/general?before=8")).await;
+    assert_eq!(seqs_on(&older), (2..=7).collect::<Vec<_>>());
+    assert!(older.contains("href=\"?after=7\" rel=\"next\"") && !older.contains("rel=\"prev\""), "{older}");
+    let (_, after) = server.text(&format!("ch/{general}/general?after=20")).await;
+    let mut expected: Vec<i64> = (21..=31).collect();
+    expected.push(1);
+    assert_eq!(seqs_on(&after), expected);
+    // A post's page has those around it in time.
+    let (_, post) = server.text(&format!("ch/{general}/m/1")).await;
+    assert_eq!(seqs_on(&post).last(), Some(&1), "{post}");
+    assert!(seqs_on(&post).contains(&31));
+}
