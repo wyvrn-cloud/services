@@ -650,6 +650,13 @@ impl Community {
             Ok(given) => tracing::info!(given, "bots approved before are given roles of their own"),
             Err(error) => tracing::warn!(%error, "couldn't give bots roles of their own"),
         }
+        // Wiki pages' versions from before they were kept (STORM-R8), kept as it
+        // opens: each such page's history replayed this once.
+        match crate::wiki::keep_versions_from_before(&community.store) {
+            Ok(0) => {}
+            Ok(pages) => tracing::info!(pages, "wiki pages' versions kept from their history"),
+            Err(error) => tracing::warn!(%error, "couldn't keep wiki pages' versions from their history"),
+        }
         // Tokens from before they were hashed (WYV-63), hashed as it opens.
         match community.store.hash_plain_webhook_tokens() {
             Ok(0) => {}

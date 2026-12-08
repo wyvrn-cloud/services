@@ -915,7 +915,7 @@ impl CommunityService {
         .filter(|did| matches!(state.community.store.waiting_one(did), Ok(Some(_))));
         // Someone joining who wasn't a member: asked for their profile once let in.
         let newcomer = message["type"] == community::JOIN && matches!(state.community.store.member(&sender), Ok(None));
-        // Blame replays a wiki page's whole history: off the runtime's threads, and
+        // Blame diffs a wiki page's newest version: off the runtime's threads, and
         // only a few at once, the rest asked to wait (security review 2026-12
         // (re-review), STORM-R8). Anything else is quick, and answered here.
         let outcome = if message["type"] == crate::wiki::BLAME_REQUEST {
@@ -924,6 +924,12 @@ impl CommunityService {
                 busy["body"]["args"] = json!({ "retry_after": 5 });
                 return Ok(Some(busy));
             };
+            let (working, asker, asked) = (Arc::clone(state), sender.clone(), message.clone());
+            tokio::task::spawn_blocking(move || working.community.handle(&asker, &asked, now())).await??
+        } else if message["type"].as_str().is_some_and(|kind| crate::wiki::OFF_RUNTIME.contains(&kind)) {
+            // A wiki change (which may close a version and diff it) and an old
+            // version (worked out from a kept document and the changes after):
+            // bounded, but not quick, so off the runtime's threads too.
             let (working, asker, asked) = (Arc::clone(state), sender.clone(), message.clone());
             tokio::task::spawn_blocking(move || working.community.handle(&asker, &asked, now())).await??
         } else {

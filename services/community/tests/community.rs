@@ -4538,6 +4538,14 @@ async fn a_wiki_page_is_edited_together_each_change_kept_with_who_made_it_restor
     let history = reader.community("wiki-history-request", json!({ "page": page })).await;
     let seqs: Vec<i64> = history["body"]["versions"].as_array().unwrap().iter().map(|v| v["seq"].as_i64().unwrap()).collect();
     assert_eq!(seqs, vec![5, 4, 3, 2], "{history}");
+    // A page of it at a time (STORM-R8): asked for two, the two newest, and more
+    // to come; then the rest from before the second.
+    assert_eq!(history["body"]["more"], false);
+    let newest = reader.community("wiki-history-request", json!({ "page": page, "limit": 2 })).await;
+    assert_eq!((newest["body"]["versions"].as_array().unwrap().len(), newest["body"]["more"].clone()), (2, json!(true)), "{newest}");
+    let older = reader.community("wiki-history-request", json!({ "page": page, "limit": 2, "before": 4 })).await;
+    let older: Vec<i64> = older["body"]["versions"].as_array().unwrap().iter().map(|v| v["seq"].as_i64().unwrap()).collect();
+    assert_eq!(older, vec![3, 2]);
     assert_eq!(reader.community("wiki-version-request", json!({ "page": page, "seq": 4 })).await["body"]["text"], "Be kind\nBe brief");
     assert_eq!(server.state.community.wiki_text(&page).unwrap(), "Be kind\nNo spam");
 

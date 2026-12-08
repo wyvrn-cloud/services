@@ -124,6 +124,25 @@ pub struct WikiPage {
     pub deleted: bool,
 }
 
+/// A version of a wiki page, as kept (wiki.rs): one member's run of changes, or
+/// a restore.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WikiVersion {
+    /// The number of its first change: what it is known by here.
+    pub first_seq: i64,
+    /// The number of its last change: what it is known by in the protocol.
+    pub seq: i64,
+    /// When its last change came.
+    pub at: i64,
+    pub did: String,
+    pub restored: bool,
+    /// What the page said after it.
+    pub text: String,
+    /// Who wrote each of its lines (wiki.rs's `blame_json`), once another version
+    /// has followed it; `None` before.
+    pub blame: Option<String>,
+}
+
 /// A comment on a wiki page's text: its anchors (Yjs relative positions, base64),
 /// or the comment it answers.
 #[derive(Debug, Clone, PartialEq)]
@@ -1195,6 +1214,29 @@ const SQLITE: &str = "CREATE TABLE IF NOT EXISTS members (
         reply_to TEXT,
         resolved INTEGER NOT NULL DEFAULT 0
     );
+    -- A wiki page's versions as kept (wiki.rs, STORM-R8): each run of changes
+    -- from its first to its last, when, whose, whether a restore, what the page
+    -- said after it, and, once another version follows, who wrote each line
+    -- (JSON). Read a page at a time, and blamed one version at a time.
+    CREATE TABLE IF NOT EXISTS wiki_versions (
+        page TEXT NOT NULL,
+        first_seq INTEGER NOT NULL,
+        seq INTEGER NOT NULL,
+        at INTEGER NOT NULL,
+        did TEXT NOT NULL,
+        restored INTEGER NOT NULL DEFAULT 0,
+        text TEXT NOT NULL,
+        blame TEXT,
+        PRIMARY KEY (page, first_seq)
+    );
+    -- A wiki page's document every so many changes (wiki.rs): any change is
+    -- worked out from the one before it and the changes after.
+    CREATE TABLE IF NOT EXISTS wiki_checkpoints (
+        page TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        state TEXT NOT NULL,
+        PRIMARY KEY (page, seq)
+    );
     CREATE TABLE IF NOT EXISTS form_answers (
         id TEXT PRIMARY KEY,
         channel TEXT NOT NULL,
@@ -1668,6 +1710,7 @@ const SQLITE: &str = "CREATE TABLE IF NOT EXISTS members (
     CREATE INDEX IF NOT EXISTS form_answers_by_channel ON form_answers (channel, at);
     CREATE INDEX IF NOT EXISTS wiki_pages_by_channel ON wiki_pages (channel);
     CREATE INDEX IF NOT EXISTS wiki_comments_by_page ON wiki_comments (page, at);
+    CREATE INDEX IF NOT EXISTS wiki_versions_by_seq ON wiki_versions (page, seq);
     CREATE INDEX IF NOT EXISTS announce_followers_by_channel ON announce_followers (channel);
     CREATE INDEX IF NOT EXISTS announce_queue_by_due ON announce_queue (next_at);
     CREATE INDEX IF NOT EXISTS event_queue_by_due ON event_queue (next_at)";
@@ -2001,6 +2044,23 @@ fn schema() -> Schema {
                 at BIGINT NOT NULL,
                 reply_to VARCHAR(64),
                 resolved BIGINT NOT NULL DEFAULT 0
+            ) {MYSQL_TABLE};
+            CREATE TABLE IF NOT EXISTS wiki_versions (
+                page VARCHAR(64) NOT NULL,
+                first_seq BIGINT NOT NULL,
+                seq BIGINT NOT NULL,
+                at BIGINT NOT NULL,
+                did VARCHAR(3000) NOT NULL,
+                restored BIGINT NOT NULL DEFAULT 0,
+                text LONGTEXT NOT NULL,
+                blame LONGTEXT,
+                PRIMARY KEY (page, first_seq)
+            ) {MYSQL_TABLE};
+            CREATE TABLE IF NOT EXISTS wiki_checkpoints (
+                page VARCHAR(64) NOT NULL,
+                seq BIGINT NOT NULL,
+                state LONGTEXT NOT NULL,
+                PRIMARY KEY (page, seq)
             ) {MYSQL_TABLE};
             CREATE TABLE IF NOT EXISTS form_answers (
                 id VARCHAR(64) NOT NULL PRIMARY KEY,
@@ -2446,6 +2506,7 @@ fn schema() -> Schema {
             CREATE INDEX IF NOT EXISTS form_answers_by_channel ON form_answers (channel, at);
             CREATE INDEX IF NOT EXISTS wiki_pages_by_channel ON wiki_pages (channel);
             CREATE INDEX IF NOT EXISTS wiki_comments_by_page ON wiki_comments (page, at);
+            CREATE INDEX IF NOT EXISTS wiki_versions_by_seq ON wiki_versions (page, seq);
             CREATE INDEX IF NOT EXISTS announce_followers_by_channel ON announce_followers (channel);
             CREATE INDEX IF NOT EXISTS announce_queue_by_due ON announce_queue (next_at);
             CREATE INDEX IF NOT EXISTS event_queue_by_due ON event_queue (next_at);
@@ -4799,11 +4860,6 @@ impl Store {
         Ok(())
     }
 
-    /// Each change to a page: its number, who sent it, and when, in order.
-    pub fn wiki_update_heads(&self, page: &str) -> Result<Vec<(i64, String, i64)>> {
-        self.db.lock().query("SELECT seq, did, at FROM wiki_updates WHERE page = ?1 ORDER BY seq", params![page], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-    }
-
     /// That the change numbered `seq` on `page` was a restore.
     pub fn add_wiki_restore(&self, page: &str, seq: i64) -> Result<()> {
         self.db.lock().execute("INSERT INTO wiki_restores (page, seq) VALUES (?1, ?2)", params![page, seq])?;
@@ -4815,22 +4871,93 @@ impl Store {
         self.db.lock().query("SELECT seq FROM wiki_restores WHERE page = ?1 ORDER BY seq", params![page], |row| row.get(0))
     }
 
-    /// A page's changes up to and with `seq`, in order.
-    pub fn wiki_updates_to(&self, page: &str, seq: i64) -> Result<Vec<Vec<u8>>> {
+    /// A page's changes after `after` and up to and with `upto`, in order, each
+    /// with its number, who sent it and when, `limit` at most.
+    pub fn wiki_updates_between(&self, page: &str, after: i64, upto: i64, limit: i64) -> Result<Vec<(i64, Vec<u8>, String, i64)>> {
         use base64::Engine;
-        self.db.lock().query("SELECT data FROM wiki_updates WHERE page = ?1 AND seq <= ?2 ORDER BY seq", params![page, seq], |row| {
-            let data: String = row.get(0)?;
-            Ok(base64::engine::general_purpose::STANDARD.decode(data).unwrap_or_default())
+        self.db.lock().query("SELECT seq, data, did, at FROM wiki_updates WHERE page = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq LIMIT ?4", params![page, after, upto, limit], |row| {
+            let data: String = row.get(1)?;
+            Ok((row.get(0)?, base64::engine::general_purpose::STANDARD.decode(data).unwrap_or_default(), row.get(2)?, row.get(3)?))
         })
     }
 
-    /// Every change to a page, in order, with its number.
-    pub fn wiki_updates_numbered(&self, page: &str) -> Result<Vec<(i64, Vec<u8>)>> {
+    /// A page's newest version.
+    pub fn wiki_last_version(&self, page: &str) -> Result<Option<WikiVersion>> {
+        self.db.lock().query_row(&format!("SELECT {WIKI_VERSION_COLUMNS} FROM wiki_versions WHERE page = ?1 ORDER BY seq DESC LIMIT 1"), params![page], wiki_version_from)
+    }
+
+    /// The version of a page before the one whose first change is `first_seq`.
+    pub fn wiki_version_before(&self, page: &str, first_seq: i64) -> Result<Option<WikiVersion>> {
+        self.db.lock().query_row(&format!("SELECT {WIKI_VERSION_COLUMNS} FROM wiki_versions WHERE page = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT 1"), params![page, first_seq], wiki_version_from)
+    }
+
+    /// The version of a page that ends with change `seq`, if one does.
+    pub fn wiki_version_at(&self, page: &str, seq: i64) -> Result<Option<WikiVersion>> {
+        self.db.lock().query_row(&format!("SELECT {WIKI_VERSION_COLUMNS} FROM wiki_versions WHERE page = ?1 AND seq = ?2"), params![page, seq], wiki_version_from)
+    }
+
+    /// A page of a wiki page's history: its versions older than `before` (all,
+    /// with none), newest first, `limit` at most; each its number, time and
+    /// sender, without its text.
+    pub fn wiki_versions_before(&self, page: &str, before: Option<i64>, limit: i64) -> Result<Vec<(i64, i64, String)>> {
+        self.db.lock().query(
+            "SELECT seq, at, did FROM wiki_versions WHERE page = ?1 AND seq < ?2 ORDER BY seq DESC LIMIT ?3",
+            params![page, before.unwrap_or(i64::MAX), limit],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+    }
+
+    pub fn add_wiki_version(&self, page: &str, v: &WikiVersion) -> Result<()> {
+        self.db.lock().execute(
+            "INSERT INTO wiki_versions (page, first_seq, seq, at, did, restored, text, blame) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![page, v.first_seq, v.seq, v.at, v.did, i64::from(v.restored), v.text, v.blame],
+        )?;
+        Ok(())
+    }
+
+    /// Another change joins a page's newest version: its last change, time and text.
+    pub fn grow_wiki_version(&self, page: &str, first_seq: i64, seq: i64, at: i64, text: &str) -> Result<()> {
+        self.db.lock().execute("UPDATE wiki_versions SET seq = ?3, at = ?4, text = ?5 WHERE page = ?1 AND first_seq = ?2", params![page, first_seq, seq, at, text])?;
+        Ok(())
+    }
+
+    pub fn set_wiki_version_blame(&self, page: &str, first_seq: i64, blame: &str) -> Result<()> {
+        self.db.lock().execute("UPDATE wiki_versions SET blame = ?3 WHERE page = ?1 AND first_seq = ?2", params![page, first_seq, blame])?;
+        Ok(())
+    }
+
+    /// The document a page's changes up to and with `seq` made, kept.
+    pub fn add_wiki_checkpoint(&self, page: &str, seq: i64, state: &[u8]) -> Result<()> {
         use base64::Engine;
-        self.db.lock().query("SELECT seq, data FROM wiki_updates WHERE page = ?1 ORDER BY seq", params![page], |row| {
-            let data: String = row.get(1)?;
-            Ok((row.get(0)?, base64::engine::general_purpose::STANDARD.decode(data).unwrap_or_default()))
+        self.db.lock().execute("INSERT OR REPLACE INTO wiki_checkpoints (page, seq, state) VALUES (?1, ?2, ?3)", params![page, seq, base64::engine::general_purpose::STANDARD.encode(state)])?;
+        Ok(())
+    }
+
+    /// The newest of a page's kept documents at or before change `seq`.
+    pub fn wiki_checkpoint_at_or_before(&self, page: &str, seq: i64) -> Result<Option<(i64, Vec<u8>)>> {
+        use base64::Engine;
+        self.db.lock().query_row("SELECT seq, state FROM wiki_checkpoints WHERE page = ?1 AND seq <= ?2 ORDER BY seq DESC LIMIT 1", params![page, seq], |row| {
+            let state: String = row.get(1)?;
+            Ok((row.get(0)?, base64::engine::general_purpose::STANDARD.decode(state).unwrap_or_default()))
         })
+    }
+
+    /// Pages whose versions aren't all kept: a store from before they were, or
+    /// one stopped between keeping a change and keeping its version.
+    pub fn wiki_pages_unversioned(&self) -> Result<Vec<String>> {
+        self.db.lock().query(
+            "SELECT page FROM wiki_state WHERE seq > 0 AND NOT EXISTS (SELECT 1 FROM wiki_versions WHERE wiki_versions.page = wiki_state.page AND wiki_versions.seq = wiki_state.seq)",
+            params![],
+            |row| row.get(0),
+        )
+    }
+
+    /// Forgets a page's kept versions and documents, to keep them again.
+    pub fn forget_wiki_versions(&self, page: &str) -> Result<()> {
+        let mut db = self.db.lock();
+        db.execute("DELETE FROM wiki_versions WHERE page = ?1", params![page])?;
+        db.execute("DELETE FROM wiki_checkpoints WHERE page = ?1", params![page])?;
+        Ok(())
     }
 
     /// Whose Yjs client id `client` is on `page`.
@@ -5227,6 +5354,13 @@ const WIKI_PAGE_COLUMNS: &str = "id, channel, parent, title, position, created_b
 fn wiki_page_from(row: &Row) -> Result<WikiPage> {
     let deleted: i64 = row.get(8)?;
     Ok(WikiPage { id: row.get(0)?, channel: row.get(1)?, parent: row.get(2)?, title: row.get(3)?, position: row.get(4)?, created_by: row.get(5)?, created_at: row.get(6)?, updated_at: row.get(7)?, deleted: deleted != 0 })
+}
+
+const WIKI_VERSION_COLUMNS: &str = "first_seq, seq, at, did, restored, text, blame";
+
+fn wiki_version_from(row: &Row) -> Result<WikiVersion> {
+    let restored: i64 = row.get(4)?;
+    Ok(WikiVersion { first_seq: row.get(0)?, seq: row.get(1)?, at: row.get(2)?, did: row.get(3)?, restored: restored != 0, text: row.get(5)?, blame: row.get(6)? })
 }
 
 const WIKI_COMMENT_COLUMNS: &str = "id, page, start_at, end_at, quote, text, did, at, reply_to, resolved";
