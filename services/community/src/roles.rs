@@ -334,6 +334,29 @@ impl Community {
         Ok(self.owner()?.into_iter().collect())
     }
 
+    /// Who is warned when the community's public address is about to lapse at its
+    /// DID host: its contacts there (did-hosting/1.0, "Contacts"), at most eight.
+    /// The owners the configuration names, where it names them; otherwise the owner
+    /// and every member holding `administrator` besides, longest-standing first, so
+    /// that the warning doesn't rest on the one person picked as owner by default.
+    pub fn lapse_contacts(&self) -> anyhow::Result<Vec<String>> {
+        let mut contacts = self.owners()?;
+        if self.config.owners.is_empty() {
+            let roles = self.store.roles()?;
+            let administrator = |id: &str| roles.iter().any(|role| role.id == id && role.permissions.iter().any(|p| p == "administrator"));
+            let held = self.store.all_member_roles()?;
+            let mut members = self.store.members()?;
+            members.sort_by_key(|member| member.since);
+            for member in members {
+                if held.iter().any(|(did, role)| *did == member.did && administrator(role)) && !contacts.contains(&member.did) {
+                    contacts.push(member.did);
+                }
+            }
+        }
+        contacts.truncate(8);
+        Ok(contacts)
+    }
+
     /// Whether `did` is one of the owners.
     pub fn is_owner(&self, did: &str) -> anyhow::Result<bool> {
         if !self.config.owners.is_empty() {
@@ -631,6 +654,28 @@ impl Community {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_admins_are_warned_beside_an_owner_picked_by_default_and_configured_owners_alone() {
+        let store = crate::store::Store::in_memory().unwrap();
+        let community = Community::new(store, crate::config::CommunityConfig::default(), None).unwrap();
+        for (did, since) in [("did:example:first", 1), ("did:example:member", 2), ("did:example:second", 3)] {
+            community.store.admit(did, crate::store::Role::Member, since).unwrap();
+        }
+        community.store.give_role("did:example:second", ADMIN_ROLE).unwrap();
+        community.store.give_role("did:example:first", ADMIN_ROLE).unwrap();
+        // The first admin let in is the owner; the other admin is warned too, a member isn't.
+        assert_eq!(community.owners().unwrap(), ["did:example:first"]);
+        assert_eq!(community.lapse_contacts().unwrap(), ["did:example:first", "did:example:second"]);
+
+        let mut config = crate::config::CommunityConfig::default();
+        config.owners = vec!["did:example:named".into()];
+        let named = Community::new(crate::store::Store::in_memory().unwrap(), config, None).unwrap();
+        named.store.admit("did:example:named", crate::store::Role::Member, 1).unwrap();
+        named.store.admit("did:example:admin", crate::store::Role::Member, 2).unwrap();
+        named.store.give_role("did:example:admin", ADMIN_ROLE).unwrap();
+        assert_eq!(named.lapse_contacts().unwrap(), ["did:example:named"]);
+    }
 
     #[test]
     fn every_permission_is_named_once() {

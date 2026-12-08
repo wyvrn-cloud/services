@@ -232,11 +232,11 @@ fn holding(state: &Arc<AppState>, address: Address, document: wyvrn_service::add
             }
         })
     });
-    // Its owners are told when its address is about to lapse at its DID host,
-    // which they wouldn't hear from a community that is down (did-hosting/1.0,
-    // "Names that lapse").
+    // Its owners (and, where none are configured, its admins as well) are told
+    // when its address is about to lapse at its DID host, which they wouldn't hear
+    // from a community that is down (did-hosting/1.0, "Names that lapse").
     let owning = state.clone();
-    let contacts: wyvrn_service::hosted_address::Contacts = Box::new(move || owning.community.owners());
+    let contacts: wyvrn_service::hosted_address::Contacts = Box::new(move || owning.community.lapse_contacts());
     Ok(Holding::new(address, kept, document, ask)?.when_held(held).with_contacts(contacts))
 }
 
