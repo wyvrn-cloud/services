@@ -6561,3 +6561,38 @@ fn a_followed_post_is_held_to_the_hosts_limits_and_carries_files_only_as_a_membe
     community.handle("did:example:workshop", &announce(json!({ "id": "s1", "content": "one, changed" })), now).unwrap();
     assert_eq!(copied("s1").unwrap().content, "one");
 }
+
+#[tokio::test]
+async fn a_pages_blame_is_worked_out_once_for_each_change_and_a_few_at_once() {
+    // security review 2026-12 (re-review), STORM-R8.
+    use base64::Engine;
+    use yrs::{Doc, ReadTxn, StateVector, Text, Transact, Xml, XmlTextPrelim};
+    let server = start_server("").await;
+    let (owner, writer) = (Peer::start(&server).await, Peer::start(&server).await);
+    server.admit(&[&owner, &writer]);
+    for peer in [&owner, &writer] {
+        peer.community("join", json!({})).await;
+    }
+    let wiki = owner.community("create-channel", json!({ "name": "handbook", "kind": "wiki" })).await["body"]["created"].as_str().unwrap().to_string();
+    let page = writer.community("wiki-create-page", json!({ "channel": wiki, "title": "Rules" })).await["body"]["created"].as_str().unwrap().to_string();
+    let doc = Doc::with_client_id(3333);
+    {
+        let root = doc.get_or_insert_text("content");
+        let mut txn = doc.transact_mut();
+        let p = root.insert_embed(&mut txn, 0, XmlTextPrelim::new("Be kind"));
+        p.insert_attribute(&mut txn, "type", "paragraph");
+    }
+    let update = base64::engine::general_purpose::STANDARD.encode(doc.transact().encode_state_as_update_v1(&StateVector::default()));
+    writer.community("wiki-update", json!({ "page": page, "update": update, "client": 3333 })).await;
+
+    // Every slot taken: asked to wait, not queued on a runtime thread.
+    let held = wyvrn_community::wiki::BLAMES.try_acquire_many(2).expect("the slots");
+    let busy = writer.community("wiki-blame-request", json!({ "page": page })).await;
+    assert_eq!(busy["body"]["code"], "e.p.req.rate-limited", "{busy}");
+    drop(held);
+    let blamed = writer.community("wiki-blame-request", json!({ "page": page })).await;
+    assert_eq!(blamed["body"]["lines"], json!([{ "text": "Be kind", "seq": 1, "at": blamed["body"]["lines"][0]["at"], "by": server.id(&writer) }]), "{blamed}");
+    // Kept for that change: asking again doesn't replay the history.
+    assert_eq!(server.state.community.wiki_blames.lock().unwrap().get(&page).map(|(seq, lines)| (*seq, lines.len())), Some((1, 1)));
+    assert_eq!(writer.community("wiki-blame-request", json!({ "page": page })).await["body"], blamed["body"]);
+}

@@ -318,9 +318,27 @@ impl Community {
             "wiki-blame-request" => {
                 let Some((page, _)) = self.wiki_page(did, body["page"].as_str())? else { return no_page() };
                 let versions = self.wiki_versions(&page.id)?;
-                let updates = self.store.wiki_updates_numbered(&page.id)?;
-                let lines: Vec<Value> = blame(&versions, &updates)
-                    .into_iter()
+                // Worked out once for each state of the page, and kept: asking again
+                // doesn't replay its whole history again (security review 2026-12
+                // (re-review), STORM-R8). The server runs it off the runtime's
+                // threads, a few at once (server.rs, `BLAMES`).
+                let latest = versions.last().map_or(0, |version| version.0);
+                let kept = self.wiki_blames.lock().unwrap_or_else(|p| p.into_inner()).get(&page.id).filter(|(seq, _)| *seq == latest).map(|(_, lines)| std::sync::Arc::clone(lines));
+                let blamed = match kept {
+                    Some(lines) => lines,
+                    None => {
+                        let updates = self.store.wiki_updates_numbered(&page.id)?;
+                        let lines: std::sync::Arc<Vec<BlameLine>> = std::sync::Arc::new(blame(&versions, &updates).into_iter().map(|(text, by)| (text, by.cloned())).collect());
+                        let mut blames = self.wiki_blames.lock().unwrap_or_else(|p| p.into_inner());
+                        if blames.len() >= BLAMES_KEPT && !blames.contains_key(&page.id) {
+                            blames.clear();
+                        }
+                        blames.insert(page.id.clone(), (latest, std::sync::Arc::clone(&lines)));
+                        lines
+                    }
+                };
+                let lines: Vec<Value> = blamed
+                    .iter()
                     .map(|(text, by)| match by {
                         Some((seq, at, who)) => json!({ "text": text, "seq": seq, "at": at, "by": self.store.member_id(&who, now).unwrap_or_default() }),
                         None => json!({ "text": text }),
@@ -449,6 +467,25 @@ impl Community {
 
 /// Pages open, by page, each with who has it open and since when they last said.
 pub type OpenPages = std::sync::Mutex<HashMap<String, HashMap<String, i64>>>;
+
+/// A line of a page's blame: its text, and the version (number, time, sender) it
+/// is from.
+pub type BlameLine = (String, Option<(i64, i64, String)>);
+
+/// Each page's blame as last worked out, by page: for the change numbered, and
+/// good until another comes (STORM-R8).
+pub type Blames = std::sync::Mutex<HashMap<String, (i64, std::sync::Arc<Vec<BlameLine>>)>>;
+
+/// How many pages' blames are kept at once, in one community.
+const BLAMES_KEPT: usize = 32;
+
+/// `wiki-blame-request`, which the server answers off the runtime's threads.
+pub const BLAME_REQUEST: &str = "https://wyvrn.app/community/1.0/wiki-blame-request";
+
+/// How many blames may be worked out at once in this process (every Storm a host
+/// serves): each replays a page's whole history and diffs every version, for up
+/// to `BLAME_TIME` and more (security review 2026-12 (re-review), STORM-R8).
+pub static BLAMES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 /// Who wrote each line of a page, as git blame says it (asked 2026-11-21: Yjs's
 /// own record of which client inserted a piece gave Bob's line to Yuki, since

@@ -915,7 +915,20 @@ impl CommunityService {
         .filter(|did| matches!(state.community.store.waiting_one(did), Ok(Some(_))));
         // Someone joining who wasn't a member: asked for their profile once let in.
         let newcomer = message["type"] == community::JOIN && matches!(state.community.store.member(&sender), Ok(None));
-        let outcome = state.community.handle(&sender, message, now())?;
+        // Blame replays a wiki page's whole history: off the runtime's threads, and
+        // only a few at once, the rest asked to wait (security review 2026-12
+        // (re-review), STORM-R8). Anything else is quick, and answered here.
+        let outcome = if message["type"] == crate::wiki::BLAME_REQUEST {
+            let Ok(_turn) = crate::wiki::BLAMES.try_acquire() else {
+                let mut busy = community::problem(message, "e.p.req.rate-limited", "Working out who wrote what is busy just now. Try again in a moment.");
+                busy["body"]["args"] = json!({ "retry_after": 5 });
+                return Ok(Some(busy));
+            };
+            let (working, asker, asked) = (Arc::clone(state), sender.clone(), message.clone());
+            tokio::task::spawn_blocking(move || working.community.handle(&asker, &asked, now())).await??
+        } else {
+            state.community.handle(&sender, message, now())?
+        };
         // Let in, or waiting to be, with an address proven: kept against this DID
         // for a ban to follow (protection.rs, STORM-R2). Not for one turned away.
         if let Some(address) = proven_address {
