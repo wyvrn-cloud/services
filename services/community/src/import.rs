@@ -169,8 +169,14 @@ fn copy_files(from: &Path, to: &Path) -> anyhow::Result<usize> {
         let entry = entry?;
         let target = to.join(entry.file_name());
         let file = entry.file_name().to_string_lossy().to_string();
-        if entry.file_type()?.is_dir() {
+        // (`file_type` doesn't follow a link.) Only real folders and files: a link
+        // would copy whatever it points at, the server's keys say, into files
+        // anyone may fetch (security review 2026-12, STORM-5).
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
             count += copy_files(&entry.path(), &target)?;
+        } else if !kind.is_file() {
+            anyhow::bail!("{} isn't a plain file (a link?): not brought in", entry.path().display());
         } else if file != "files.sqlite" && !file.starts_with("files.sqlite-") {
             anyhow::ensure!(!target.exists(), "{} is there already", target.display());
             std::fs::copy(entry.path(), &target)?;

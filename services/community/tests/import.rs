@@ -96,6 +96,29 @@ fn an_export_comes_into_sqlite_files_elsewhere_with_its_keys_members_and_files()
     assert_eq!(members(&to.community), ["did:peer:2.ana", "did:peer:2.ben"]);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_link_among_an_exports_files_is_refused_not_followed() {
+    // Security review 2026-12, STORM-5: a link named as a file copied what it
+    // pointed at (the server's keys, say) into the files anyone may fetch.
+    let from = folder("link");
+    exported(&from.join("data"));
+    let secret = from.join("secret.txt");
+    std::fs::write(&secret, b"not for anyone").unwrap();
+    std::os::unix::fs::symlink(&secret, from.join("data/files/AAAAAAAAAAAAAAAAAAAAAAAAAAA")).unwrap();
+    let root = folder("link-to");
+    let config = config(&root);
+    let to = Stores {
+        community: Location::Sqlite(root.join("data/community.sqlite")),
+        stickers: Some(Location::Sqlite(root.join("data/stickers.sqlite"))),
+        files: Some(Location::Sqlite(root.join("data/files/files.sqlite"))),
+    };
+    std::fs::create_dir_all(root.join("data/files")).unwrap();
+    let refused = wyvrn_community::import::from_folder(&config, &to, &from.join("data")).unwrap_err();
+    assert!(format!("{refused:#}").contains("isn't a plain file"), "{refused:#}");
+    assert!(!root.join("data/files/AAAAAAAAAAAAAAAAAAAAAAAAAAA").exists());
+}
+
 #[test]
 fn a_folder_that_is_already_where_the_server_keeps_it_is_nothing_to_import() {
     let root = folder("same");
