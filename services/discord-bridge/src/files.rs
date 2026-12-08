@@ -52,6 +52,26 @@ pub fn client() -> reqwest::Client {
     reqwest::Client::builder().timeout(Duration::from_secs(120)).user_agent("wyvrn-discord-bridge").build().unwrap_or_default()
 }
 
+/// The bytes at `url`, named by someone else (a member's post), if there are at
+/// most `most` of them: https only, at public addresses only (`wyvrn_service::
+/// guard`), following no redirect. Whoever posts the link could otherwise have
+/// the bridge fetch from its own network and post the answer on Discord for them
+/// to read (security review 2026-12, HOST-4).
+pub async fn fetch_public(url: &str, most: u64) -> anyhow::Result<Option<(Vec<u8>, Option<String>)>> {
+    static GUARDED: std::sync::LazyLock<reqwest::Client> = std::sync::LazyLock::new(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .user_agent("wyvrn-discord-bridge")
+            .dns_resolver(std::sync::Arc::new(wyvrn_service::guard::Guard::new(&[])))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_default()
+    });
+    // (The guard's check looks up a name, and an address written as itself.)
+    let checked = wyvrn_service::guard::Guard::new(&[]).check(url, &["https"]).await.map_err(|why| anyhow::anyhow!("{why}"))?;
+    fetch(&GUARDED, checked.as_str(), most).await
+}
+
 /// The bytes at `url` (http or https), if there are at most `most` of them.
 pub async fn fetch(http: &reqwest::Client, url: &str, most: u64) -> anyhow::Result<Option<(Vec<u8>, Option<String>)>> {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
@@ -108,6 +128,10 @@ impl Bridge {
         }
         let done = self.ask(community, &format!("{FILES}complete"), json!({ "file": file })).await?;
         let url = done["url"].as_str().ok_or_else(|| anyhow::anyhow!("the community kept no file"))?;
+        // Where the community keeps its files: what of a post is fetched as its own.
+        if let Some((place, _)) = url.rsplit_once('/') {
+            self.own_files.lock().unwrap_or_else(|p| p.into_inner()).insert(community.to_string(), format!("{place}/"));
+        }
         let id = uuid::Uuid::new_v4().to_string();
         let attachment = json!({ "id": id, "media_type": media_type, "filename": name, "byte_count": sealed.len(), "data": { "links": [url], "hash": done["hash"].as_str().unwrap_or(&hash) } });
         let mut item = json!({ "attachment": id, "ciphering": ciphering });
@@ -122,6 +146,27 @@ impl Bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_link_someone_posts_is_fetched_only_out_on_the_internet() {
+        // Security review 2026-12, HOST-4: a member's attachment link was fetched
+        // wherever it went, and what came back posted on Discord.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut asked = [0u8; 4096];
+                let _ = socket.read(&mut asked).await;
+                let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret").await;
+            }
+        });
+        // Reached as any file is (the community's own): there.
+        assert!(fetch(&client(), &format!("http://127.0.0.1:{port}/f/x"), 100).await.unwrap().is_some());
+        for link in [format!("http://127.0.0.1:{port}/f/x"), format!("https://127.0.0.1:{port}/f/x"), format!("https://localhost:{port}/f/x"), "https://169.254.169.254/latest".to_string(), "https://[::1]/x".to_string()] {
+            assert!(fetch_public(&link, 100).await.is_err(), "{link}");
+        }
+    }
 
     #[test]
     fn a_sealed_file_opens_with_its_key_alone() {

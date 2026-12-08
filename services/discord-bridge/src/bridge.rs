@@ -93,6 +93,9 @@ pub struct Bridge {
     discord_accounts: Mutex<HashMap<MemberKey, Asked<Option<String>>>>,
     /// Each community's custom emoji (from its packs), by shortcode, and when read.
     storm_expressions: Mutex<HashMap<String, Asked<Expressions>>>,
+    /// Where each community keeps its files, as its `complete` said (the address
+    /// before a file's id): a post's file there is fetched as the community's own.
+    pub(crate) own_files: Mutex<HashMap<String, String>>,
     pub busy: tokio::sync::Mutex<()>,
 }
 
@@ -485,6 +488,7 @@ impl Bridge {
             guild_emoji: Mutex::new(HashMap::new()),
             storm_expressions: Mutex::new(HashMap::new()),
             discord_accounts: Mutex::new(HashMap::new()),
+            own_files: Mutex::new(HashMap::new()),
             busy: tokio::sync::Mutex::new(()),
         }
     }
@@ -895,7 +899,8 @@ impl Bridge {
 
     /// A post's files to attach on Discord, up to `most` bytes in all; and how many
     /// of its files weren't.
-    async fn files_for_discord(&self, post: &Value, most: u64) -> (Vec<Outgoing>, usize) {
+    async fn files_for_discord(&self, community: &str, post: &Value, most: u64) -> (Vec<Outgoing>, usize) {
+        let own = lock(&self.own_files).get(community).cloned();
         let items = post["media"].as_array().cloned().unwrap_or_default();
         let attachments = post["attachments"].as_array().cloned().unwrap_or_default();
         let (mut sent, mut left, mut total) = (Vec::new(), 0, 0u64);
@@ -906,7 +911,13 @@ impl Bridge {
             };
             let room = most.saturating_sub(total);
             let link = attachment["data"]["links"][0].as_str().unwrap_or_default();
-            let opened = match crate::files::fetch(&self.http, link, room + 16).await {
+            // The community's own file as any; a link elsewhere, out on the
+            // internet only (security review 2026-12, HOST-4).
+            let fetched = match &own {
+                Some(own) if link.strip_prefix(own.as_str()).is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')) => crate::files::fetch(&self.http, link, room + 16).await,
+                _ => crate::files::fetch_public(link, room + 16).await,
+            };
+            let opened = match fetched {
                 Ok(Some((sealed, _))) => crate::files::open(sealed, &item["ciphering"]),
                 _ => None,
             };
@@ -1018,7 +1029,7 @@ impl Bridge {
             Some(guild) => self.file_limit(guild).await,
             None => FILES_UNBOOSTED,
         };
-        let (files, unsent) = self.files_for_discord(post, most).await;
+        let (files, unsent) = self.files_for_discord(community, post, most).await;
         let (text, allowed) = self.discord_mentions(community, guild.as_deref(), post, post["content"].as_str().unwrap_or_default()).await;
         let text = self.emoji_there(guild.as_deref(), &text).await;
         let content = render_wyvrn(&text, &footer(unsent));
