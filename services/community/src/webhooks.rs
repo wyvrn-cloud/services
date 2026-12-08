@@ -215,7 +215,7 @@ fn unknown() -> Response {
 static RECENT: LazyLock<Mutex<HashMap<String, VecDeque<i64>>>> = LazyLock::new(Default::default);
 
 /// Whether `id` may post now; if not, how long until it may, in seconds.
-fn allowed_now(id: &str, now_ms: i64) -> Result<(), f64> {
+pub(crate) fn allowed_now(id: &str, now_ms: i64) -> Result<(), f64> {
     let mut recent = RECENT.lock().unwrap_or_else(|p| p.into_inner());
     let times = recent.entry(id.to_string()).or_default();
     while times.front().is_some_and(|t| now_ms - t >= RATE_WINDOW_MS) {

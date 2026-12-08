@@ -100,7 +100,7 @@ pub fn read_extra(body: &Value, channel: &Channel, in_thread: bool, now: i64) ->
 }
 
 /// Each of a post's attachments by reference: an id, web links and a hash.
-fn check_attachments(attachments: &[Value]) -> Result<(), (&'static str, String)> {
+pub(crate) fn check_attachments(attachments: &[Value]) -> Result<(), (&'static str, String)> {
     for attachment in attachments {
         // (http as well as https: what is fetched is checked against the hash.)
         let web = |link: &str| link.starts_with("https://") || link.starts_with("http://");

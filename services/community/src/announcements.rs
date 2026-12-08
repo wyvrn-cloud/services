@@ -428,12 +428,19 @@ impl Community {
         let post = &body["post"];
         let Some(source_post) = post["id"].as_str().filter(|id| !id.is_empty() && id.len() <= 64) else { return Ok(Outcome::default()) };
         let deleted = post["deleted"] == true;
+        // security review 2026-12 (re-review), STORM-R3: a followed post is written
+        // here as a member's or a webhook's is, so it is held to what they are: not
+        // while the Storm is moving ("read, and leave, and nothing else"), no faster
+        // than a webhook posts, each follow on its own, and (a new one) within the
+        // posts a minute and the room its host gives it. Nothing is answered: the
+        // source sends each post once, and a refusal would only tell it so.
+        if self.moving()? || (!deleted && crate::webhooks::allowed_now(&format!("follow:{}", follow.id), chrono::Utc::now().timestamp_millis()).is_err()) {
+            return Ok(Outcome::default());
+        }
         let content: String = post["content"].as_str().unwrap_or_default().chars().take(self.config.max_post_length).collect();
         let mut extra = json!({ "followed": { "follow": follow.id, "community": follow.source, "name": follow.name, "channel_name": follow.channel_name, "post": source_post } });
-        for key in ["media", "attachments"] {
-            if let Some(items) = post[key].as_array().filter(|items| !items.is_empty() && items.len() <= 10) {
-                extra[key] = json!(items);
-            }
+        for (key, items) in followed_files(post) {
+            extra[key] = items;
         }
         match self.store.followed_post(&follow.id, source_post)? {
             Some(local) => {
@@ -450,6 +457,9 @@ impl Community {
             }
             None if deleted => Ok(Outcome::default()),
             None => {
+                if self.host_refused(now)?.is_some() {
+                    return Ok(Outcome::default());
+                }
                 let Some(own) = self.own.clone() else { return Ok(Outcome::default()) };
                 if content.trim().is_empty() && extra.get("media").is_none() {
                     return Ok(Outcome::default());
@@ -687,6 +697,26 @@ impl Community {
             _ => Err(Refusal::new("guard_failed", "That can't be done here.")),
         }
     }
+}
+
+/// The most a followed post's `media` and `attachments` may take, written out
+/// together (STORM-R3): ten files by reference are a few kilobytes.
+const MAX_FOLLOWED_FILES_BYTES: usize = 64 * 1024;
+
+/// A followed post's `media` and `attachments`, where they are as a member's post
+/// may carry them (`posting::read_extra`): one to ten each, every attachment by
+/// reference, every media item an object, and the two within
+/// `MAX_FOLLOWED_FILES_BYTES`. Anything else, and the post is copied without its
+/// files (security review 2026-12 (re-review), STORM-R3).
+fn followed_files(post: &Value) -> Vec<(&'static str, Value)> {
+    let listed = |key: &str| post[key].as_array().filter(|items| !items.is_empty() && items.len() <= 10);
+    let media = listed("media").filter(|media| media.iter().all(Value::is_object));
+    let attachments = listed("attachments").filter(|attachments| crate::posting::check_attachments(attachments).is_ok());
+    let files: Vec<(&'static str, Value)> = [("media", media), ("attachments", attachments)].into_iter().filter_map(|(key, items)| items.map(|items| (key, json!(items)))).collect();
+    if serde_json::to_string(&files.iter().map(|(_, items)| items).collect::<Vec<_>>()).map_or(usize::MAX, |written| written.len()) > MAX_FOLLOWED_FILES_BYTES {
+        return Vec::new();
+    }
+    files
 }
 
 /// What a webhook follower is called, as given: one line, 80 characters at most;

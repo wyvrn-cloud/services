@@ -6519,3 +6519,45 @@ async fn a_ban_follows_the_address_a_member_was_let_in_with_not_only_the_one_the
     owner.community("unban", json!({ "did": alice.did() })).await;
     assert_eq!(store.banned_address(&alice.did(), now).unwrap(), None);
 }
+
+#[test]
+fn a_followed_post_is_held_to_the_hosts_limits_and_carries_files_only_as_a_members_post_may() {
+    // security review 2026-12 (re-review), STORM-R3.
+    use wyvrn_community::store::Follow;
+    let config = wyvrn_community::config::CommunityConfig { max_community_posts_per_minute: 2, ..Default::default() };
+    let mut community = Community::new(Store::in_memory().unwrap(), config, None).unwrap();
+    community.own = Some("did:example:annex".into());
+    let now = chrono::Utc::now().timestamp();
+    community.store.add_channel("lobby", "lobby", "", "did:example:owner", now).unwrap();
+    let follow = Follow {
+        id: "f1".into(),
+        channel: "lobby".into(),
+        source: "did:example:workshop".into(),
+        name: "The Workshop".into(),
+        channel_name: "news".into(),
+        remote: Some("r1".into()),
+        asked_by: "did:example:owner".into(),
+        asked_thid: None,
+        pending: false,
+        created_at: now,
+    };
+    community.store.save_follow(&follow).unwrap();
+    let announce = |post: Value| json!({ "type": wyvrn_community::announcements::ANNOUNCEMENT, "id": uuid::Uuid::new_v4().to_string(), "body": { "follow": "r1", "post": post } });
+    let copied = |source: &str| community.store.followed_post("f1", source).unwrap().and_then(|id| community.store.post_by_id(&id).unwrap());
+    let attachment = |extra: &str| json!({ "id": "a", "data": { "links": ["https://example.com/a.png"], "hash": "abc" }, "description": extra });
+
+    // Files past what any post carries: the post comes, without them.
+    community.handle("did:example:workshop", &announce(json!({ "id": "s1", "content": "one", "media": [{ "attachment": "a" }], "attachments": [attachment(&"x".repeat(100_000))] })), now).unwrap();
+    let one = copied("s1").expect("copied");
+    assert!(one.extra.as_ref().is_none_or(|extra| extra.get("attachments").is_none()), "{:?}", one.extra);
+    // Files by reference, as a member's: kept.
+    community.handle("did:example:workshop", &announce(json!({ "id": "s2", "content": "two", "media": [{ "attachment": "a" }], "attachments": [attachment("a picture")] })), now).unwrap();
+    assert_eq!(copied("s2").expect("copied").extra.unwrap()["attachments"][0]["id"], "a");
+    // Past the posts a minute the host allows the whole Storm: not written.
+    community.handle("did:example:workshop", &announce(json!({ "id": "s3", "content": "three" })), now).unwrap();
+    assert!(copied("s3").is_none());
+    // Moving: nothing changes.
+    community.set_moving(true).unwrap();
+    community.handle("did:example:workshop", &announce(json!({ "id": "s1", "content": "one, changed" })), now).unwrap();
+    assert_eq!(copied("s1").unwrap().content, "one");
+}
