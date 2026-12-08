@@ -394,9 +394,15 @@ async fn a_channels_live_page_hears_who_comes_into_voice_and_goes() {
     admin.community("set-web", json!({ "voice": "names" })).await;
     let (cookie, _) = server.session(&admin.did());
     let mut theirs = server.http.get(format!("{}ch/{general}/live", server.url)).header(header::COOKIE, cookie).send().await.unwrap();
-    assert_eq!(next_event(&mut theirs, "voice").await, r#"[["Backroom",0,[]],["Lounge",1,["Bob"]]]"#);
+    // (Both; made in the same second, they may come in either order.)
+    let rooms = |said: String| -> Vec<Value> {
+        let mut rooms: Vec<Value> = serde_json::from_str(&said).unwrap();
+        rooms.sort_by_key(|room| room[0].as_str().unwrap_or_default().to_string());
+        rooms
+    };
+    assert_eq!(rooms(next_event(&mut theirs, "voice").await), [json!(["Backroom", 0, []]), json!(["Lounge", 1, ["Bob"]])]);
     member.tell("https://wyvrn.app/community-voice/1.0/leave", json!({ "channel": lounge })).await;
-    assert_eq!(next_event(&mut theirs, "voice").await, r#"[["Backroom",0,[]],["Lounge",0,[]]]"#);
+    assert_eq!(rooms(next_event(&mut theirs, "voice").await), [json!(["Backroom", 0, []]), json!(["Lounge", 0, []])]);
 
     // Taken off again: unticked.
     let saved = admin.ask(&format!("{W}advance"), json!({ "instance_id": id, "event": "save", "input": { format!("voice:{lounge}"): false, "css": "" } })).await;
