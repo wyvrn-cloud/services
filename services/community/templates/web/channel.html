@@ -40,7 +40,7 @@
         {% for item in post.media %}
           {% if item.kind == "sticker" %}<img class="sticker" src="{{ item.href }}" alt="{{ item.name }}" title="{{ item.name }}" loading="lazy"{% if let Some(w) = item.width %} width="{{ w }}"{% endif %}{% if let Some(h) = item.height %} height="{{ h }}"{% endif %}>
           {% else if item.kind == "image" %}<a href="{{ item.href }}"><img src="{{ item.href }}" alt="{{ item.name }}" loading="lazy"{% if let Some(w) = item.width %} width="{{ w }}"{% endif %}{% if let Some(h) = item.height %} height="{{ h }}"{% endif %}></a>
-          {% else if item.kind == "video" %}<video src="{{ item.href }}" controls preload="metadata"></video>
+          {% else if item.kind == "video" %}<video src="{{ item.href }}" controls preload="metadata"{% if let Some(w) = item.width %} width="{{ w }}"{% endif %}{% if let Some(h) = item.height %} height="{{ h }}"{% endif %}></video>
           {% else if item.kind == "audio" %}<audio src="{{ item.href }}" controls preload="none"></audio>
           {% else %}<a class="file" href="{{ item.href }}" download><span aria-hidden="true">📄</span> {{ item.name }} <span class="quiet">{{ item.size }}</span></a>{% endif %}
         {% endfor %}
@@ -53,7 +53,7 @@
         {% if let Some(title) = embed.title %}{% if let Some(href) = embed.href %}<a class="embed-title" href="{{ href }}" rel="nofollow ugc noopener noreferrer">{{ title }}</a>{% else %}<div class="embed-title">{{ title }}</div>{% endif %}{% endif %}
         {% if !embed.html.is_empty() %}<div class="embed-description">{{ embed.html|safe }}</div>{% endif %}
         {% if !embed.fields.is_empty() %}<dl class="embed-fields">{% for field in embed.fields %}<div class="embed-field{% if field.inline %} inline{% endif %}"><dt>{{ field.name }}</dt><dd>{{ field.html|safe }}</dd></div>{% endfor %}</dl>{% endif %}
-        {% if let Some(image) = embed.image %}<img class="embed-image" src="{{ image }}" alt="" loading="lazy">{% endif %}
+        {% if let Some(image) = embed.image %}<img class="embed-image" src="{{ image }}" alt="" loading="lazy"{% if let Some(w) = embed.image_width %} width="{{ w }}"{% endif %}{% if let Some(h) = embed.image_height %} height="{{ h }}"{% endif %}>{% endif %}
         {% if let Some(footer) = embed.footer %}<div class="embed-footer">{{ footer }}</div>{% endif %}
       </div>
       {% endfor %}

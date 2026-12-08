@@ -130,7 +130,11 @@ html.post-list { overflow-anchor: none; }
 .reply { font-size: .9rem; margin: .3rem 0; }
 .reply .author { font-weight: 600; color: var(--text); }
 .media { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .5rem; }
-.media img, .media video { max-height: 360px; width: auto; border-radius: calc(var(--radius) / 1.5); border: 1px solid var(--border); background: var(--surface); }
+.media img, .media video { border-radius: calc(var(--radius) / 1.5); border: 1px solid var(--border); background: var(--surface); }
+/* A picture whose size the post says is given it (pages.rs's `fitted`), so its
+   room is kept before it loads; one whose size isn't known is held to the same. */
+.media img:not([width]), .media video:not([width]) { max-height: 360px; width: auto; }
+.media video[width] { height: auto; }
 /* Pictures from packs and GIFs (web/outside.rs): an emoji sits in the line, a
    sticker and a GIF stand on their own, with no frame. */
 /* As the app draws them: a custom emoji is a character of the line (1.375em), and a
@@ -152,7 +156,7 @@ a.link-card-channel:hover { text-decoration: underline; }
 .link-card-title:hover { text-decoration: underline; }
 .link-card-description { margin: 0; font-size: .9rem; white-space: pre-line; overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 6; -webkit-box-orient: vertical; overflow: hidden; }
 .link-card-pictures { position: relative; display: block; margin-top: .25rem; }
-.link-card-pictures img { display: block; width: 100%; height: auto; max-height: 360px; object-fit: cover; border-radius: calc(var(--radius) / 2); }
+.link-card-pictures img { display: block; width: 100%; height: auto; max-height: 360px; aspect-ratio: 1.91; object-fit: cover; border-radius: calc(var(--radius) / 2); background: var(--surface); }
 .link-card-pictures.several { display: grid; grid-template-columns: 1fr 1fr; gap: .25rem; }
 .link-card-pictures.several img { aspect-ratio: 1; }
 .link-card.youtube .link-card-pictures img { aspect-ratio: 16 / 9; }
@@ -201,7 +205,8 @@ a.link-card-channel:hover { text-decoration: underline; }
 .embed-field dt { font-size: .8rem; font-weight: 700; }
 .embed-field dd { margin: 0; }
 .embed-field dd p { margin: 0; }
-.embed-image { max-width: 100%; border-radius: 4px; margin-top: .3rem; }
+.embed-image { display: block; max-width: 100%; border-radius: 4px; margin-top: .3rem; background: var(--surface); }
+.embed-image:not([width]) { max-width: min(100%, 400px); max-height: 300px; }
 .embed-thumbnail { position: absolute; top: .6rem; right: .75rem; width: 64px; height: 64px; object-fit: cover; border-radius: 4px; }
 .embed:has(.embed-thumbnail) { padding-right: 5.5rem; }
 .embed-footer { font-size: .75rem; color: var(--muted); }

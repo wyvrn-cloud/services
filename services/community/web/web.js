@@ -130,14 +130,16 @@
     })
   }
 
-  // A list of posts read a screenful at a time. Every post the page has had is
-  // kept (`entries`, oldest first), but only a run of them is in the page: about
-  // two screens at first, never so many that the page is over four screens long
-  // (the scrollbar's handle never under a quarter). As the reader nears either
-  // end, more are put in, from what is kept or from the server's next page (the
-  // "Older posts" and "Newer posts" links, which stay in the page for search
-  // engines and for anyone without this script); those far off screen the other
-  // way are taken out, and kept.
+  // A list of posts read a few screens at a time. Every post the page has had is
+  // kept (`entries`, oldest first), but only a run of them is in the page: a few
+  // screens at first, and as the reader nears either end, more, from what is kept
+  // or from the server's next page (the "Older posts" and "Newer posts" links,
+  // which stay in the page for search engines and for anyone without this
+  // script). Only once the run is many screens long are the posts furthest off
+  // screen taken out, and kept; the room they took stays (each one's height as it
+  // was measured, before and after the run), so the page is as long as it was and
+  // its scrollbar doesn't jump. Dragged into that room, the posts there are put
+  // back in place of the run.
   //
   // A page opens where it should without being seen to move: at the newest posts,
   // at the post a link names (centred), or, coming back in this visit, where the
@@ -145,8 +147,13 @@
   // there whenever the newest posts aren't on screen, and Ctrl+F (Cmd+F) is the
   // page's own find, over every post kept and then the server's search of the
   // channel.
-  var SCREENS = 4
-  var FIRST = 2
+  // Screens: how long the run of posts in the page may grow before any is taken
+  // out; how far off screen a post must be to be taken out; how much is put in at
+  // a time as the reader nears an end; and how much a page opens with.
+  var DRAWN = 16
+  var KEEP = 6
+  var STEP = 2
+  var FIRST = 3
   function postList(posts) {
     var html = document.documentElement
     html.classList.add('post-list')
@@ -205,19 +212,37 @@
     }
     var changing = false
 
-    // Posts far off screen taken out, from the top or the bottom, while the page
-    // is near its four screens; never one within a quarter of a screen of what is seen.
+    // The room of the posts kept but not in the page: what each took when it was
+    // last in it, before the run (on the top edge) and after it (on the bottom's).
+    function pads() {
+      var above = 0
+      var below = 0
+      for (var i = 0; i < lo; i++) above += entries[i].height || 0
+      for (var j = hi; j < entries.length; j++) below += entries[j].height || 0
+      topEdge.style.paddingTop = above ? above + 'px' : ''
+      bottomEdge.style.paddingBottom = below ? below + 'px' : ''
+    }
+    // A post taken out of the page, its room measured first.
+    function letGo(e) {
+      var before = posts.offsetHeight
+      e.node.remove()
+      e.height = Math.max(0, before - posts.offsetHeight)
+    }
+
+    // Posts far off screen taken out, from the top or the bottom, once the run is
+    // DRAWN screens long; never one within KEEP screens of what is seen.
     function trim(fromTop) {
+      if (posts.offsetHeight <= DRAWN * screen()) return
       anchored(function () {
-        // (A little under four, for the pages' own head and foot and what comes next.)
-        while (html.scrollHeight > (SCREENS - 0.5) * screen() && hi - lo > 1) {
-          var node = (fromTop ? entries[lo] : entries[hi - 1]).node
-          var box = node.getBoundingClientRect()
-          if (fromTop ? box.bottom > -screen() / 4 : box.top < 1.25 * screen()) break
-          node.remove()
+        while (posts.offsetHeight > DRAWN * screen() && hi - lo > 1) {
+          var e = fromTop ? entries[lo] : entries[hi - 1]
+          var box = e.node.getBoundingClientRect()
+          if (fromTop ? box.bottom > -KEEP * screen() : box.top < (KEEP + 1) * screen()) break
+          letGo(e)
           if (fromTop) lo++
           else hi--
         }
+        pads()
       })
     }
 
@@ -257,7 +282,7 @@
     }
     var held = function (id) { for (var i = 0; i < entries.length; i++) if (entries[i].id === id) return i; return -1 }
 
-    // About a screen more, older or newer: from what is kept, or the server.
+    // A few screens more, older or newer: from what is kept, or the server.
     var loading = false
     function more(older) {
       if (loading) return Promise.resolve(false)
@@ -265,12 +290,13 @@
         changing = true
         anchored(function () {
           var added = 0
-          while ((older ? lo > 0 : hi < entries.length) && added < 0.75 * screen()) {
+          while ((older ? lo > 0 : hi < entries.length) && added < STEP * screen()) {
             var e = older ? entries[--lo] : entries[hi++]
             if (older) posts.insertBefore(e.node, posts.firstChild)
             else posts.appendChild(e.node)
             added += e.node.offsetHeight
           }
+          pads()
         })
         trim(!older)
         changing = false
@@ -301,7 +327,7 @@
     // at the bottom, or at a kept place (`{ into }`).
     function windowTo(index, how) {
       changing = true
-      for (var i = lo; i < hi; i++) entries[i].node.remove()
+      for (var i = hi - 1; i >= lo; i--) letGo(entries[i])
       lo = index
       hi = index + 1
       posts.appendChild(entries[index].node)
@@ -312,10 +338,45 @@
         else if (hi < entries.length) posts.appendChild(entries[hi++].node)
         turn = !turn
       }
+      pads()
       var node = entries[index].node
       if (how === 'bottom') window.scrollTo(0, bottom())
       else if (how && typeof how.into === 'number') window.scrollTo(0, window.scrollY + node.getBoundingClientRect().top - topBar() + how.into)
       else window.scrollTo(0, window.scrollY + node.getBoundingClientRect().top - (window.innerHeight - node.offsetHeight) / 2)
+      noteAnchor()
+      changing = false
+    }
+
+    // Dragged (or jumped) into the room kept for posts taken out: the posts that
+    // were there put back in place of the run, each where its room is, so nothing
+    // on the page moves.
+    function intoRoom() {
+      var box = posts.getBoundingClientRect()
+      var from = topBar()
+      var index = -1
+      if (lo > 0 && box.top > window.innerHeight + screen()) {
+        // Up from the run's first post, to the one whose room is at the top of the screen.
+        var y = box.top
+        for (var i = lo - 1; i >= 0; i--) {
+          y -= entries[i].height || 0
+          index = i
+          if (y <= from) break
+        }
+      } else if (hi < entries.length && box.bottom < -screen()) {
+        var at = box.bottom
+        for (var j = hi; j < entries.length; j++) {
+          index = j
+          at += entries[j].height || 0
+          if (at > from) break
+        }
+      }
+      if (index < 0) return
+      changing = true
+      for (var k = hi - 1; k >= lo; k--) letGo(entries[k])
+      lo = index
+      hi = index
+      while (hi < entries.length && posts.offsetHeight < FIRST * screen()) posts.appendChild(entries[hi++].node)
+      pads()
       noteAnchor()
       changing = false
     }
@@ -332,7 +393,7 @@
               showJump()
             })
           })
-        }, { rootMargin: '100% 0px' })
+        }, { rootMargin: '200% 0px' })
       : null
 
     // Jump to newest.
@@ -416,9 +477,14 @@
       window.addEventListener(name, function () { moved = true }, { passive: true })
     })
     var pending = null
+    var room = false
     window.addEventListener('scroll', function () {
       if (changing || placing) return
       if (moved) pinned = atNewest() && nearBottom()
+      if (!room && (lo > 0 || hi < entries.length)) {
+        room = true
+        requestAnimationFrame(function () { room = false; if (!changing && !placing) intoRoom() })
+      }
       noteAnchor()
       showJump()
       if (pending) return
@@ -452,6 +518,7 @@
             var at = held(fresh.id)
             if (at >= 0) {
               if (at >= lo && at < hi) entries[at].node.replaceWith(fresh.node)
+              else fresh.height = entries[at].height
               entries[at] = fresh
             } else if (!entries.length || fresh.seq > entries[entries.length - 1].seq) {
               var showing = hi === entries.length
@@ -466,6 +533,7 @@
             else if (i < lo) { lo--; hi-- }
             entries.splice(i, 1)
           }
+          pads()
         })
         changing = false
         if (wasPinned) window.scrollTo(0, bottom())

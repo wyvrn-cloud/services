@@ -188,8 +188,24 @@ pub struct EmbedView {
     pub html: String,
     pub fields: Vec<EmbedField>,
     pub image: Option<String>,
+    /// Its image's size as drawn, where the embed says it: room kept before it loads.
+    pub image_width: Option<i64>,
+    pub image_height: Option<i64>,
     pub thumbnail: Option<String>,
     pub footer: Option<String>,
+}
+
+/// The largest a picture in a post is drawn (CSS pixels), as the app draws one.
+const MEDIA_MOST: (i64, i64) = (640, 360);
+/// An embed's picture, as Discord draws one.
+const EMBED_MOST: (i64, i64) = (400, 300);
+
+/// A picture of `width` by `height` as drawn within `most`, never larger than
+/// itself: the size the page gives it, so its room is kept before it loads.
+fn fitted(width: Option<i64>, height: Option<i64>, most: (i64, i64)) -> (Option<i64>, Option<i64>) {
+    let (Some(width), Some(height)) = (width.filter(|w| *w > 0 && *w <= 100_000), height.filter(|h| *h > 0 && *h <= 100_000)) else { return (None, None) };
+    let scale = (most.0 as f64 / width as f64).min(most.1 as f64 / height as f64).min(1.0);
+    (Some(((width as f64 * scale).round() as i64).max(1)), Some(((height as f64 * scale).round() as i64).max(1)))
 }
 
 pub struct EmbedField {
@@ -539,13 +555,14 @@ fn post_view(state: &AppState, post: &Post, channel: &Channel, root: &str, focus
             } else {
                 "file"
             };
+            let (width, height) = fitted(item["width"].as_i64(), item["height"].as_i64(), MEDIA_MOST);
             Some(Media {
                 kind,
                 href: format!("{root}media/{}/{n}", url::form_urlencoded::byte_serialize(post.id.as_bytes()).collect::<String>()),
                 name: attachment["filename"].as_str().unwrap_or("file").chars().take(120).collect(),
                 size: attachment["byte_count"].as_u64().map(render::size).unwrap_or_default(),
-                width: item["width"].as_i64(),
-                height: item["height"].as_i64(),
+                width,
+                height,
             })
         })
         .collect::<Vec<Media>>();
@@ -596,6 +613,7 @@ fn post_view(state: &AppState, post: &Post, channel: &Channel, root: &str, focus
             .map(|embed| {
                 let text = |value: &Value| value.as_str().map(str::to_string).filter(|t| !t.trim().is_empty());
                 let picture = |value: &Value| value.as_str().and_then(|address| secret.as_deref().and_then(|secret| super::outside::picture_href(secret, root, address)));
+                let (image_width, image_height) = fitted(embed["image"]["width"].as_i64(), embed["image"]["height"].as_i64(), EMBED_MOST);
                 EmbedView {
                     color: embed["color"].as_u64().filter(|c| *c <= 0xFF_FF_FF).map(|c| format!("#{c:06x}")),
                     author: text(&embed["author"]["name"]),
@@ -609,6 +627,8 @@ fn post_view(state: &AppState, post: &Post, channel: &Channel, root: &str, focus
                         .filter_map(|field| Some(EmbedField { name: text(&field["name"])?, html: render::markdown(field["value"].as_str().unwrap_or_default()), inline: field["inline"] == true }))
                         .collect(),
                     image: picture(&embed["image"]["url"]),
+                    image_width,
+                    image_height,
                     thumbnail: picture(&embed["thumbnail"]["url"]),
                     footer: text(&embed["footer"]["text"]),
                 }
@@ -1523,6 +1543,15 @@ mod tests {
         assert!(!inline_type("image/svg+xml"));
         assert!(!inline_type("text/html"));
         assert!(!inline_type("application/pdf"));
+    }
+
+    #[test]
+    fn a_picture_is_given_the_size_it_is_drawn_at_so_its_room_is_kept() {
+        assert_eq!(fitted(Some(1920), Some(1080), EMBED_MOST), (Some(400), Some(225)));
+        assert_eq!(fitted(Some(600), Some(608), MEDIA_MOST), (Some(355), Some(360)));
+        assert_eq!(fitted(Some(100), Some(50), MEDIA_MOST), (Some(100), Some(50)), "never larger than itself");
+        assert_eq!(fitted(Some(100), None, MEDIA_MOST), (None, None));
+        assert_eq!(fitted(Some(0), Some(10), MEDIA_MOST), (None, None));
     }
 }
 
