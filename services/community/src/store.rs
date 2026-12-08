@@ -319,6 +319,9 @@ fn marks(count: usize) -> String {
     (1..=count).map(|n| format!("?{n}")).collect::<Vec<_>>().join(", ")
 }
 
+/// How many posts' serials a search reads at a time, holding the database.
+const SEARCH_CHUNK: i64 = 2000;
+
 /// What is counted of a thread: its posts (taken back ones too: they stay in it
 /// as gaps), and its last.
 #[derive(Debug, Clone)]
@@ -4506,12 +4509,17 @@ impl Store {
     /// newest first, older than `before` (a serial), in `channel` and by `author`
     /// where given.
     /// `within`, if given, the channels to search (and no others).
+    ///
+    /// No index serves `LIKE '%word%'`, so this reads posts one by one. It reads
+    /// them `SEARCH_CHUNK` serials at a time, letting go of the database between,
+    /// so delivery, posting and every page go on meanwhile, however long the
+    /// search (security review 2026-12, STORM-6).
     pub fn search(&self, words: &[String], channel: Option<&str>, author: Option<&str>, within: Option<&[String]>, before: Option<i64>, limit: usize) -> Result<Vec<Post>> {
         let mut sql = format!(
-            "SELECT {POST_COLUMNS} FROM posts WHERE serial < ?1 AND (?2 IS NULL OR channel = ?2) AND (?3 IS NULL OR author_did = ?3) \
+            "SELECT {POST_COLUMNS} FROM posts WHERE serial < ?1 AND serial >= ?5 AND (?2 IS NULL OR channel = ?2) AND (?3 IS NULL OR author_did = ?3) \
              AND NOT EXISTS (SELECT 1 FROM post_state WHERE post_state.post = posts.id AND deleted = 1)"
         );
-        let mut values = params![before.unwrap_or(i64::MAX), channel, author, limit as i64].to_vec();
+        let mut values = params![before.unwrap_or(i64::MAX), channel, author, limit as i64, 0_i64].to_vec();
         for word in words {
             // (`!` escapes, not `\\`: MySQL reads a backslash in a string as an escape itself.)
             let pattern = format!("%{}%", word.to_lowercase().replace('!', "!!").replace('%', "!%").replace('_', "!_"));
@@ -4530,7 +4538,17 @@ impl Store {
             sql.push_str(&format!(" AND channel IN ({})", marks.join(", ")));
         }
         sql.push_str(" ORDER BY serial DESC LIMIT ?4");
-        let posts = self.db.lock().query(&sql, &values, post_from)?;
+        let newest: Option<i64> = self.db.lock().query_value("SELECT MAX(serial) FROM posts", params![])?;
+        let mut below = before.unwrap_or(i64::MAX).min(newest.unwrap_or(0).saturating_add(1));
+        let mut posts = Vec::new();
+        while below > 0 && posts.len() < limit {
+            let from = below.saturating_sub(SEARCH_CHUNK).max(0);
+            values[0] = wyvrn_service::db::ToValue::to_value(&below);
+            values[3] = wyvrn_service::db::ToValue::to_value(&((limit - posts.len()) as i64));
+            values[4] = wyvrn_service::db::ToValue::to_value(&from);
+            posts.extend(self.db.lock().query(&sql, &values, post_from)?);
+            below = from;
+        }
         self.all_filled(posts)
     }
 
@@ -5524,5 +5542,38 @@ mod merged_member_ids {
         assert_eq!(merges, [(newer, older.clone(), 10), (third, older, 20)]);
         drop(store);
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod chunked_search {
+    use super::*;
+
+    #[test]
+    fn a_search_reads_a_chunk_at_a_time_and_finds_what_it_found_before() {
+        // Security review 2026-12, STORM-6: a search no longer holds the database
+        // for the whole of it, a chunk of serials at a time; what it finds, and in
+        // what order, is as it was.
+        let store = Store::in_memory().unwrap();
+        store.set_member("did:example:bea", Role::Member, 1).unwrap();
+        let bea = store.member("did:example:bea").unwrap().unwrap();
+        store.add_channel("c", "c", "", "did:example:bea", 1).unwrap();
+        let total = SEARCH_CHUNK as usize * 2 + 500;
+        let saying = [1, SEARCH_CHUNK as usize + 3, total - 2];
+        let mut serials = Vec::new();
+        for n in 1..=total {
+            let post = store.add_post("c", &format!("p{n}"), if saying.contains(&n) { "the Plan" } else { "words" }, &bea, None, None, 10).unwrap();
+            if saying.contains(&n) {
+                serials.push(post.serial);
+            }
+        }
+        let ids = |found: Vec<Post>| found.into_iter().map(|post| post.id).collect::<Vec<_>>();
+        let words = ["plan".to_string()];
+        let newest_first = [format!("p{}", total - 2), format!("p{}", SEARCH_CHUNK + 3), "p1".to_string()];
+        assert_eq!(ids(store.search(&words, None, None, None, None, 10).unwrap()), newest_first);
+        assert_eq!(ids(store.search(&words, None, None, None, None, 2).unwrap()), newest_first[..2]);
+        assert_eq!(ids(store.search(&words, None, None, None, Some(serials[2]), 10).unwrap()), newest_first[1..]);
+        assert_eq!(ids(store.search(&words, Some("c"), None, Some(&["c".to_string()]), Some(serials[1]), 10).unwrap()), newest_first[2..]);
+        assert!(store.search(&["nowhere".to_string()], None, None, None, None, 10).unwrap().is_empty());
     }
 }

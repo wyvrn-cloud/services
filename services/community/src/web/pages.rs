@@ -1646,6 +1646,9 @@ pub struct Searched {
     channel: Option<String>,
 }
 
+/// How many searches from the web view may be under way at once, in this process.
+static WEB_SEARCHES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
 /// `/search?q=`: the posts that say it, in what the viewer may read here.
 async fn search(State(state): State<Arc<AppState>>, Query(asked): Query<Searched>, headers: HeaderMap) -> Response {
     let Some(web) = web_of(&state) else { return nothing() };
@@ -1661,8 +1664,16 @@ async fn search(State(state): State<Arc<AppState>>, Query(asked): Query<Searched
     };
     let within: Vec<String> = readable.keys().filter(|id| asked.channel.as_ref().is_none_or(|only| only == *id)).cloned().collect();
     let found = if query.trim().chars().count() >= 2 && !within.is_empty() {
-        match state.community.store.search(&words, None, None, Some(&within), None, 30) {
-            Ok(found) => found,
+        // Anyone may search what is public, and a search reads posts one by one:
+        // a few at a time in this process (every Storm a host serves), each off
+        // the runtime's threads (security review 2026-12, STORM-6).
+        let Ok(_turn) = WEB_SEARCHES.try_acquire() else {
+            return page_error(StatusCode::SERVICE_UNAVAILABLE, "Busy", "Searching is busy just now. Try again in a moment.");
+        };
+        let searching = state.clone();
+        match tokio::task::spawn_blocking(move || searching.community.store.search(&words, None, None, Some(&within), None, 30)).await {
+            Ok(Ok(found)) => found,
+            Ok(Err(error)) => return internal(error.into()),
             Err(error) => return internal(error.into()),
         }
     } else {
