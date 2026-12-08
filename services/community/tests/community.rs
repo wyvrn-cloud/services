@@ -1088,7 +1088,7 @@ async fn an_admin_opens_voice_channels_with_a_text_chat_of_their_own() {
     assert_eq!(admin.community("update-channel", json!({ "channel": id, "voice": { "bitrate": 128 } })).await["body"]["code"], "e.p.msg.invalid-voice");
     assert_eq!(admin.community("update-channel", json!({ "channel": id, "voice": { "max_bitrate": 600 } })).await["body"]["code"], "e.p.msg.invalid-voice");
     assert_eq!(admin.community("update-channel", json!({ "channel": id, "voice": { "stereo": "yes" } })).await["body"]["code"], "e.p.msg.invalid-voice");
-    // Taken away, each is its default again (32, and 128 at most): 64 now fits under no most at all.
+    // Taken away, each is its default again (32, and 256 at most): 64 now fits under no most at all.
     let back = admin.community("update-channel", json!({ "channel": id, "voice": { "max_bitrate": null, "stereo": null } })).await;
     let listed = back["body"]["channels"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap().clone();
     assert_eq!((listed["voice"]["bitrate"].as_i64(), listed["voice"].get("max_bitrate"), listed["voice"].get("stereo")), (Some(64), None, None));

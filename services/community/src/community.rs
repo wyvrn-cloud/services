@@ -131,7 +131,8 @@ const MAX_VOICE_LIMIT: i64 = 500;
 const VOICE_BITRATES: std::ops::RangeInclusive<i64> = 8..=510;
 /// A voice channel's `bitrate` and `max_bitrate` where it says none.
 const DEFAULT_VOICE_BITRATE: i64 = 32;
-const DEFAULT_VOICE_MAX_BITRATE: i64 = 128;
+/// (256 since 2026-12-07; 128 before.)
+const DEFAULT_VOICE_MAX_BITRATE: i64 = 256;
 
 /// The kinds of channel a host may turn off (`disabled_channel_kinds`): every
 /// kind but a plain text channel.
