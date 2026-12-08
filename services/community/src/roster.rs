@@ -542,11 +542,31 @@ impl Community {
     /// one given can't be told from one turned.
     pub fn untold_dids_dropped(&self, sender: &str, message: &Value) -> anyhow::Result<Value> {
         let names_did = |key: &str| message["body"][key].as_str().is_some_and(|named| named.starts_with("did:"));
-        if message["type"] != crate::community::MEMBER_REQUEST || !(names_did("member") || names_did("did")) || self.told_dids(sender)? {
+        if message["type"] == crate::community::MEMBER_REQUEST && (names_did("member") || names_did("did")) && !self.told_dids(sender)? {
+            let mut dropped = message.clone();
+            dropped["body"] = json!({ "member": "" });
+            return Ok(dropped);
+        }
+        // security review 2026-12 (re-review), STORM-R1: not only `member-request`.
+        // Any message naming a person by DID (a post's or an edit's `mentions`, a
+        // `report`'s `member`, a reference's `author`, a voice `invite`'s `to`) was
+        // answered as a lookup: the DID kept only if it was a member's, and then
+        // shown back as their member id. From a member not told DIDs, every DID in
+        // a field that names a person (those `unmasked_from` turns) names nobody,
+        // as community/1.0 says ("gets nothing from giving one but the same answer
+        // as for a member who isn't there"). Their own DID, and the community's,
+        // tell them nothing. `message-request` passes the DID on to its owner
+        // alone, and answers alike whoever it names (member_ids.rs).
+        if message["type"] == crate::community::MESSAGE_REQUEST {
+            return Ok(message.clone());
+        }
+        let own = self.own_dids();
+        let given = |named: &str| named.starts_with("did:") && named != sender && !own.iter().any(|own| own == named);
+        if !names_given_did(&message["body"], &given) || self.told_dids(sender)? {
             return Ok(message.clone());
         }
         let mut dropped = message.clone();
-        dropped["body"] = json!({ "member": "" });
+        drop_given_dids(&mut dropped["body"], &given);
         Ok(dropped)
     }
 
@@ -560,5 +580,55 @@ impl Community {
             return Ok(reply_to(message, MEMBER, json!({ "member": entry })));
         }
         Ok(reply_to(message, MEMBERS, self.members_for(asker)?))
+    }
+}
+
+/// The fields a person is named in where `unmasked_from` turns a member id into a
+/// DID, and a DID given there is taken as it is.
+const NAMING_KEYS: &[&str] = &["member", "to", "who", "author", "did"];
+
+/// Whether `value` gives a DID `given` says counts, in a field that names a
+/// person, anywhere `unmasked_from` would look (STORM-R1).
+fn names_given_did(value: &Value, given: &dyn Fn(&str) -> bool) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(|item| names_given_did(item, given)),
+        Value::Object(fields) => fields.iter().any(|(key, inner)| {
+            let named = NAMING_KEYS.contains(&key.as_str())
+                && match inner {
+                    Value::String(named) => given(named),
+                    Value::Array(items) => items.iter().any(|item| item.as_str().is_some_and(given)),
+                    _ => false,
+                };
+            named || (key != "content" && key != "memberStatement" && key != "linkedAccounts" && names_given_did(inner, given))
+        }),
+        _ => false,
+    }
+}
+
+/// `value` with each DID `names_given_did` finds made empty: a name nobody has.
+fn drop_given_dids(value: &mut Value, given: &dyn Fn(&str) -> bool) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(|item| drop_given_dids(item, given)),
+        Value::Object(fields) => {
+            for (key, inner) in fields.iter_mut() {
+                if NAMING_KEYS.contains(&key.as_str()) {
+                    match inner {
+                        Value::String(named) if given(named) => named.clear(),
+                        Value::Array(items) => {
+                            for item in items.iter_mut() {
+                                if item.as_str().is_some_and(given) {
+                                    *item = json!("");
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if key != "content" && key != "memberStatement" && key != "linkedAccounts" {
+                    drop_given_dids(inner, given);
+                }
+            }
+        }
+        _ => {}
     }
 }

@@ -337,7 +337,7 @@ async fn a_post_is_answered_reacted_to_changed_pinned_and_taken_back_and_everyon
 
     admin.community("post", json!({ "channel": channel, "id": "p1", "content": "Shall we ship?" })).await;
     // An answer names what it answers, and calls on whom it likes among the members.
-    let answer = member.community("post", json!({ "channel": channel, "id": "p2", "content": "Yes @admin", "reply_to": { "id": "p1", "author": admin.did(), "snippet": "Shall we ship?" }, "mentions": [{ "who": admin.did(), "name": " admin " }, { "who": "did:example:nobody", "name": "x" }, { "who": "everyone" }] })).await;
+    let answer = member.community("post", json!({ "channel": channel, "id": "p2", "content": "Yes @admin", "reply_to": { "id": "p1", "author": server.id(&admin), "snippet": "Shall we ship?" }, "mentions": [{ "who": server.id(&admin), "name": " admin " }, { "who": "did:example:nobody", "name": "x" }, { "who": "everyone" }] })).await;
     assert_eq!(kind(&answer), "posted", "{answer}");
     admin.next_message().await;
     let got = admin.next_message().await;
@@ -523,7 +523,7 @@ async fn an_admin_decides_who_is_let_in() {
 
     // Asking puts them on the waiting list; only an admin lets them in.
     assert_eq!(kind(&newcomer.community("join", json!({})).await), "waiting");
-    assert_eq!(member.community("set-member", json!({ "did": newcomer.did(), "role": "member" })).await["body"]["code"], "e.p.trust.not-authorized");
+    assert_eq!(member.community("set-member", json!({ "member": server.id(&newcomer), "role": "member" })).await["body"]["code"], "e.p.trust.not-authorized");
     let listed = admin.community("set-member", json!({ "did": newcomer.did(), "role": "member" })).await;
     assert_eq!(kind(&listed), "members");
     assert_eq!(listed["body"]["members"].as_array().unwrap().len(), 3);
@@ -959,7 +959,7 @@ async fn a_member_reports_a_post_or_a_member_and_only_admins_are_told() {
     assert_eq!(alice.community("report", json!({ "post": "spam-1", "reason": "rude" })).await["body"]["code"], "e.p.msg.invalid-report");
     assert_eq!(bob.community("report", json!({ "post": "spam-1", "reason": "spam" })).await["body"]["code"], "e.p.msg.invalid-report");
     assert_eq!(alice.community("report", json!({ "post": "nope", "reason": "spam" })).await["body"]["code"], "e.p.msg.unknown-post");
-    assert_eq!(alice.community("report", json!({ "post": "spam-1", "member": bob.did(), "reason": "spam" })).await["body"]["code"], "e.p.msg.invalid-report");
+    assert_eq!(alice.community("report", json!({ "post": "spam-1", "member": server.id(&bob), "reason": "spam" })).await["body"]["code"], "e.p.msg.invalid-report");
 
     let received = alice.community("report", json!({ "channel": channel, "post": "spam-1", "reason": "spam", "note": "third time today" })).await;
     assert_eq!(kind(&received), "report-received", "{received}");
@@ -971,7 +971,7 @@ async fn a_member_reports_a_post_or_a_member_and_only_admins_are_told() {
 
     // Reporting it again replaces the first; a member is reported apart.
     alice.community("report", json!({ "post": "spam-1", "reason": "other" })).await;
-    alice.community("report", json!({ "member": bob.did(), "reason": "harassment" })).await;
+    alice.community("report", json!({ "member": server.id(&bob), "reason": "harassment" })).await;
     let open = admin.community("reports-request", json!({})).await;
     assert_eq!(open["body"]["reports"].as_array().unwrap().len(), 2, "{open}");
 
@@ -1853,7 +1853,7 @@ async fn roles_are_made_given_and_ranked_through_workflows() {
 
     // Given the role, a member removes someone else's post, as they couldn't before.
     other.community("post", json!({ "channel": channel, "id": "p1", "content": "spam" })).await;
-    let before = artist.ask("https://wyvrn.app/message-edits/1.0/delete", json!({ "to": { "id": "p1", "author": other.did() } })).await;
+    let before = artist.ask("https://wyvrn.app/message-edits/1.0/delete", json!({ "to": { "id": "p1", "author": server.id(&other) } })).await;
     assert_eq!(before["body"]["code"], "e.p.trust.not-authorized");
     owner.workflow("start", json!({ "template_id": "member-roles", "instance_id": "m1", "context": { "member": artist.did() } })).await;
     let given = advance(&owner, "m1", "save", json!({ format!("role-{artist_role}"): true })).await;
@@ -5098,7 +5098,7 @@ async fn a_public_thread_is_never_made_private_after_it_grew() {
     assert_eq!(kind(&ann.community("create-thread", json!({ "to": { "id": "root" } })).await), "changed");
     assert_eq!(kind(&ann.community("post", json!({ "channel": channel, "id": "t1", "content": "in the thread", "thread": "root" })).await), "posted");
     // Bob answers the post, so he is in the conversation it grew from.
-    bob.community("post", json!({ "channel": channel, "content": "me too", "reply_to": { "id": "root", "author": ann.did() } })).await;
+    bob.community("post", json!({ "channel": channel, "content": "me too", "reply_to": { "id": "root", "author": server.id(&ann) } })).await;
     let taken = bob.community("create-thread", json!({ "to": { "id": "root" }, "private": true })).await;
     assert_eq!(taken["body"]["code"], "e.p.trust.not-authorized", "{taken}");
     assert!(!server.state.community.store.is_private_thread("root").unwrap());
@@ -6396,8 +6396,10 @@ async fn a_bot_holding_administrator_bridges_posts_under_their_authors_elsewhere
     assert_eq!(kind(&reacted), "changed", "{reacted}");
     let by = reacted["body"]["reactions"][0]["by"].clone();
     assert_eq!(by, json!([server.state.community.store.member_id("did:wyvrn:tmp:discord:444", 1).unwrap()]), "{reacted}");
-    assert_eq!(member.ask("https://wyvrn.app/message-reactions/1.0/reactions", json!({ "to": to, "emoji": ["👍"], "as": { "id": "444", "name": "bo" } })).await["body"]["code"], "e.p.trust.not-authorized");
-    assert_eq!(member.ask("https://wyvrn.app/message-edits/1.0/edit", json!({ "to": to, "content": "not mine" })).await["body"]["code"], "e.p.trust.not-authorized");
+    // (A member not told DIDs names the post's author by member id.)
+    let to_member = json!({ "id": "discord-111", "author": server.state.community.store.member_id(&outside, 1).unwrap() });
+    assert_eq!(member.ask("https://wyvrn.app/message-reactions/1.0/reactions", json!({ "to": to_member, "emoji": ["👍"], "as": { "id": "444", "name": "bo" } })).await["body"]["code"], "e.p.trust.not-authorized");
+    assert_eq!(member.ask("https://wyvrn.app/message-edits/1.0/edit", json!({ "to": to_member, "content": "not mine" })).await["body"]["code"], "e.p.trust.not-authorized");
     let edited = bot.ask("https://wyvrn.app/message-edits/1.0/edit", json!({ "to": to, "content": "hi, edited on Discord" })).await;
     assert_eq!(edited["body"]["content"], "hi, edited on Discord", "{edited}");
     let deleted = bot.ask("https://wyvrn.app/message-edits/1.0/delete", json!({ "to": to })).await;
@@ -6463,4 +6465,35 @@ async fn a_bots_admin_pages_are_offered_to_admins_and_passed_on_both_ways() {
     // Finished, it is no longer passed on.
     let after = member.workflow("advance", json!({ "instance_id": instance, "event": "pair" })).await;
     assert_eq!(kind(&after), "problem-report", "{after}");
+}
+
+#[tokio::test]
+async fn a_member_not_told_dids_learns_nothing_by_naming_someone_by_their_did() {
+    // security review 2026-12 (re-review), STORM-R1: a mention, a report or a
+    // reference naming a DID answered whether it was a member's, and whose.
+    let server = start_server("").await;
+    let (admin, alice, bob) = (Peer::start(&server).await, Peer::start(&server).await, Peer::start(&server).await);
+    server.admit(&[&admin, &alice, &bob]);
+    let channel = open_channel(&admin, "general").await;
+    for peer in [&admin, &alice, &bob] {
+        peer.community("join", json!({})).await;
+    }
+
+    // Alice knows Bob's DID from elsewhere: mentioning it calls on nobody.
+    let posted = alice.community("post", json!({ "channel": channel, "id": "p1", "content": "hi", "mentions": [{ "who": bob.did(), "name": "x" }, { "who": "did:example:nobody", "name": "y" }] })).await;
+    assert_eq!(kind(&posted), "posted", "{posted}");
+    let got = bob.next_of(&format!("{C}message")).await;
+    assert!(got["body"]["mentions"].as_array().is_none_or(Vec::is_empty), "{got}");
+    // A report naming his DID is answered as one naming nobody's.
+    let (him, nobody) = (
+        alice.community("report", json!({ "member": bob.did(), "reason": "spam" })).await,
+        alice.community("report", json!({ "member": "did:example:nobody", "reason": "spam" })).await,
+    );
+    assert_eq!((kind(&him), &him["body"]["code"]), (kind(&nobody), &nobody["body"]["code"]), "{him} {nobody}");
+    // By member id, as the protocol has it, she calls on him.
+    alice.community("post", json!({ "channel": channel, "id": "p2", "content": "hi", "mentions": [{ "who": server.id(&bob), "name": "bob" }] })).await;
+    assert_eq!(bob.next_of(&format!("{C}message")).await["body"]["mentions"], json!([{ "who": server.id(&bob), "name": "bob" }]));
+    // One told DIDs may still give one.
+    admin.community("post", json!({ "channel": channel, "id": "p3", "content": "hi", "mentions": [{ "who": bob.did(), "name": "bob" }] })).await;
+    assert_eq!(bob.next_of(&format!("{C}message")).await["body"]["mentions"], json!([{ "who": server.id(&bob), "name": "bob" }]));
 }
