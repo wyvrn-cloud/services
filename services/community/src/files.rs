@@ -308,6 +308,7 @@ mod tests {
             secret: std::env::var("WYVRN_TEST_BUCKET_SECRET").unwrap(),
             key_env: None,
             secret_env: None,
+            public_only: false,
         };
         let config = FilesConfig { dir: dir.clone(), bucket: Some(bucket), ..Default::default() };
         let files = Files::open(&config, &wyvrn_service::db::Location::Sqlite(dir.join("files.sqlite")), "https://community.example/").unwrap();

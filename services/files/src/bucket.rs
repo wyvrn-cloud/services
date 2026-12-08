@@ -80,6 +80,14 @@ pub struct BucketConfig {
     pub key_env: Option<String>,
     #[serde(default)]
     pub secret_env: Option<String>,
+    /// Whether the bucket is someone else's than the operator's (a Storm owner's
+    /// own, on a community host): reached only at public addresses, and never by a
+    /// redirect, since whoever names its endpoint could otherwise make the service
+    /// fetch from its own network and, passing downloads on, hand them the answer
+    /// (security review 2026-12, HOST-3). Never read from a file: set by the code
+    /// that takes the endpoint from someone.
+    #[serde(skip)]
+    pub public_only: bool,
 }
 
 impl std::fmt::Debug for BucketConfig {
@@ -135,6 +143,7 @@ impl BucketConfig {
                 secret: String::new(),
                 key_env: None,
                 secret_env: None,
+                public_only: false,
             },
             _ => return Ok(None),
         };
@@ -181,6 +190,20 @@ const ONE_PUT_BYTES: u64 = 64 * 1024 * 1024;
 /// How long a signed request the service sends itself is good for.
 const SIGNED_FOR: Duration = Duration::from_secs(600);
 
+/// The HTTP client a bucket is reached with: for one that is `public_only`, only
+/// at public addresses (`wyvrn_service::guard`), following no redirect. An
+/// S3-compatible service answers at the endpoint it is asked at, so neither
+/// stands in a real one's way.
+fn client(public_only: bool) -> anyhow::Result<reqwest::Client> {
+    let builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(20));
+    let builder = if public_only {
+        builder.dns_resolver(std::sync::Arc::new(wyvrn_service::guard::Guard::new(&[]))).redirect(reqwest::redirect::Policy::none())
+    } else {
+        builder
+    };
+    Ok(builder.build()?)
+}
+
 /// A bucket the store keeps files in.
 pub struct Bucket {
     s3: S3Bucket,
@@ -190,6 +213,7 @@ pub struct Bucket {
     link_for: Duration,
     tag: String,
     client: reqwest::Client,
+    public_only: bool,
 }
 
 impl std::fmt::Debug for Bucket {
@@ -214,6 +238,14 @@ impl Bucket {
             bail!("the bucket {} has no key and secret", config.name);
         }
         let endpoint: url::Url = config.endpoint.parse().with_context(|| format!("the bucket's endpoint {:?}", config.endpoint))?;
+        if config.public_only {
+            // (A name is looked up through the guard; an address written as itself
+            // never is, so it is looked at here.)
+            let host = endpoint.host_str().unwrap_or_default().trim_start_matches('[').trim_end_matches(']');
+            if endpoint.host_str().is_none() || host.parse::<std::net::IpAddr>().is_ok_and(|ip| !wyvrn_service::guard::is_public(ip)) {
+                bail!("the bucket's endpoint {} is on a private network or this machine", config.endpoint);
+            }
+        }
         let style = if config.path_style { UrlStyle::Path } else { UrlStyle::VirtualHost };
         let s3 = S3Bucket::new(endpoint, style, config.name.clone(), config.region.clone()).map_err(|e| anyhow!("the bucket {}: {e}", config.name))?;
         let prefix = normal_prefix(&config.prefix);
@@ -224,7 +256,8 @@ impl Bucket {
             prefix,
             downloads: config.downloads,
             link_for: Duration::from_secs(config.link_seconds.clamp(30, 7 * 24 * 3600)),
-            client: reqwest::Client::builder().connect_timeout(Duration::from_secs(20)).build()?,
+            client: client(config.public_only)?,
+            public_only: config.public_only,
         })
     }
 
@@ -239,7 +272,8 @@ impl Bucket {
             downloads: self.downloads,
             link_for: self.link_for,
             tag: self.tag.clone(),
-            client: reqwest::Client::builder().connect_timeout(Duration::from_secs(20)).build()?,
+            client: client(self.public_only)?,
+            public_only: self.public_only,
         })
     }
 
@@ -499,7 +533,42 @@ mod tests {
             secret: "SECRET".into(),
             key_env: None,
             secret_env: None,
+            public_only: false,
         }
+    }
+
+    #[tokio::test]
+    async fn a_bucket_someone_else_names_is_reached_only_out_on_the_internet_and_never_by_a_redirect() {
+        // Security review 2026-12, HOST-3: a Storm owner's own bucket was fetched
+        // wherever its endpoint, or a redirect from it, went.
+        let guarded = |endpoint: &str| BucketConfig { endpoint: endpoint.into(), public_only: true, ..config() };
+        for private in ["https://10.0.0.5:9000", "http://127.0.0.1:9000", "https://[::1]:9000", "https://169.254.169.254"] {
+            assert!(Bucket::new(&guarded(private)).is_err(), "{private}");
+            assert!(Bucket::new(&BucketConfig { endpoint: private.into(), ..config() }).is_ok(), "the operator's own may be anywhere: {private}");
+        }
+        assert!(Bucket::new(&guarded("https://us-east-1.linodeobjects.com")).is_ok());
+
+        // A name that is this machine: refused when connecting.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let bucket = Bucket::new(&guarded(&format!("http://localhost:{port}"))).unwrap();
+        assert!(bucket.get(&bucket.key("x")).await.is_err());
+
+        // A redirect from a bucket is not followed: what it answers is the answer.
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut asked = [0u8; 4096];
+                let _ = socket.read(&mut asked).await;
+                let _ = socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/secret\r\nContent-Length: 0\r\n\r\n").await;
+            }
+        });
+        let unguarded = Bucket::new(&BucketConfig { endpoint: format!("http://127.0.0.1:{port}"), ..config() }).unwrap();
+        let mut guarded_here = unguarded.detached().unwrap();
+        guarded_here.client = client(true).unwrap();
+        // (A test of the client alone: an address written as itself isn't looked up.)
+        let answer = guarded_here.fetch(&guarded_here.key("x"), None).await.unwrap();
+        assert_eq!(answer.status(), 302);
     }
 
     #[test]

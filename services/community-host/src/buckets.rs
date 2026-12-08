@@ -87,6 +87,14 @@ impl Host {
         self.config.storage.bucket.as_ref().map(|bucket| bucket.within(&format!("c{}", record.id)))
     }
 
+    /// Whether an owner's own bucket is reached only at public addresses, never
+    /// by a redirect: whoever owns a Storm names its endpoint, and could otherwise
+    /// point the host at its own network (security review 2026-12, HOST-3). All but
+    /// a host on plain http (a test, a LAN), as with `https://` endpoints.
+    pub fn own_buckets_public_only(&self) -> bool {
+        !self.config.server.public_url.starts_with("http://")
+    }
+
     /// `record`'s own bucket, opened, and whether it is the one in use.
     pub fn own_bucket_for(&self, record: &Record) -> Option<(BucketConfig, OwnBucket)> {
         let kept = match self.registry.own_bucket(&record.name) {
@@ -98,7 +106,7 @@ impl Host {
             }
         };
         match open(&self.config.storage.dir, &kept.sealed) {
-            Ok(config) => Some((config, kept)),
+            Ok(config) => Some((BucketConfig { public_only: self.own_buckets_public_only(), ..config }, kept)),
             Err(error) => {
                 tracing::error!(community = %record.name, %error, "a community's own bucket couldn't be opened");
                 None
@@ -262,6 +270,7 @@ impl Pages for OwnBucketPage {
                     secret: field(input, "secret").to_string(),
                     key_env: None,
                     secret_env: None,
+                    public_only: host.own_buckets_public_only(),
                 };
                 if config.endpoint.is_empty() || config.name.is_empty() || config.key.is_empty() || config.secret.is_empty() {
                     return Err("Say the endpoint, the bucket, and the access key and secret.".into());
@@ -382,6 +391,7 @@ mod tests {
             secret: "THE-SECRET".into(),
             key_env: None,
             secret_env: None,
+            public_only: false,
         }
     }
 

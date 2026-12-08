@@ -46,6 +46,7 @@ async fn bucket_config(downloads: Downloads) -> Option<BucketConfig> {
         secret: std::env::var("WYVRN_TEST_BUCKET_SECRET").expect("WYVRN_TEST_BUCKET_SECRET"),
         key_env: None,
         secret_env: None,
+        public_only: false,
     };
     // The bucket itself, made if it isn't there yet.
     let s3 = rusty_s3::Bucket::new(endpoint.parse().unwrap(), rusty_s3::UrlStyle::Path, BUCKET, "us-east-1").unwrap();

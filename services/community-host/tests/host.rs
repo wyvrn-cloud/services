@@ -922,6 +922,7 @@ async fn a_communitys_files_go_to_the_hosts_bucket_or_its_owners_and_come_down_i
         secret: std::env::var("WYVRN_TEST_BUCKET_SECRET").unwrap(),
         key_env: None,
         secret_env: None,
+        public_only: false,
     })
     .unwrap();
     // Something of the owner's own in their bucket, which isn't the community's.
