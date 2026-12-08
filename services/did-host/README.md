@@ -166,11 +166,23 @@ over and over, with one key or many.
 A name in a namespace held for a kind (`community:`) stays its holder's only while
 its DID still is that kind. Once a day the host asks the DID published under each
 such name, as it asked when the name was claimed (discover-features, over the
-DID's own endpoint), whether it is a community server. A name whose DID hasn't
-answered for `lapse_after_days` (30) in a row lapses: it is freed, as an admin's
-`free` does, and its log, `did.json` and whois are no longer served, which
-`did:web` and `did:webvh` resolvers take as the DID's end. A Storm that answers
-again before then is as it was. A day on which no such DID answers counts for
+DID's own endpoint), whether it is a community server. From the first day it
+doesn't answer:
+
+- **At `lapse_after_days - lapse_warn_days` (76 days)** the Storm and its
+  contacts (its owners, which a Storm names with `contacts`) are sent `lapse`,
+  `soon`: the name lapses in two weeks unless the Storm answers.
+- **At `lapse_after_days` (90)** the name lapses: its log, `did.json` and whois
+  are no longer served, which `did:web` and `did:webvh` resolvers take as the
+  DID's end, and the Storm and its contacts are told (`lapsed`). The name is kept
+  for its holder: nobody else may take it.
+- **For `lapse_grace_days` (30) more** the Storm answering again (asked at its own
+  `did:web`, which its log names, since the address no longer resolves), or
+  publishing its next entry, has it served again as it was (`restored`).
+- **At 120 days** it is freed, as an admin's `free` does.
+
+A Storm that answers again before it lapses is as it was, and if it was warned,
+it and its contacts are told so. A day on which no such DID answers counts for
 none: the host is more likely cut off than every Storm gone. `user:` names don't
 lapse. `lapse_after_days = 0` turns this off.
 
@@ -189,7 +201,7 @@ environment overrides `DID_HOST_BIND`, `DID_HOST_PUBLIC_URL`,
 `DID_HOST_DID_METHOD`, `DID_HOST_DOMAIN` and `DID_HOST_ADMINS`. Under `[host]`
 there are also `hold_seconds` (600: how long a name is held for whoever asked),
 `hold_cooldown_seconds` (86400: how long a name held and not published under
-can't be held again), `lapse_after_days` (30, above),
+can't be held again), `lapse_after_days` (90), `lapse_warn_days` (14) and `lapse_grace_days` (30) (above),
 `max_labels` (2), `require_portable` (true), `max_log_bytes` (256 KiB) and
 `max_whois_bytes` (256 KiB: a picture and banner, and the twelve linked
 accounts a profile shows at most, with room to spare), `max_whois_pictures` (12) and

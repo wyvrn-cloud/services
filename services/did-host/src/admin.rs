@@ -72,7 +72,7 @@ impl Pages for AppState {
                     return Err("For: a DID, or nothing.".into());
                 }
                 let record = store.get(&key).map_err(failed)?;
-                if matches!(self.host.state_of(&name, record.as_ref(), now), State::Published | State::Stale | State::Deactivated) {
+                if matches!(self.host.state_of(&name, record.as_ref(), now), State::Published | State::Stale | State::Deactivated | State::Lapsed) {
                     return Err("A DID is hosted under that name. Free it first.".into());
                 }
                 store.assign(&key, holder).map_err(failed)?;

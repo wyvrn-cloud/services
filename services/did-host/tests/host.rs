@@ -1365,7 +1365,9 @@ async fn a_hold_is_not_renewed_and_a_name_nobody_published_under_cools_off() {
 async fn a_storm_name_whose_did_stops_answering_lapses_after_its_days_and_one_that_comes_back_doesnt() {
     // Security review 2026-12, HOST-1: a published community: name stayed whoever's
     // published it, answering or not.
-    let host = start_host_with(&[], "open_namespaces = [\"user\", \"community\"]\nlapse_after_days = 30\n").await;
+    // (No grace period: freed the day it lapses. The warning and the grace period
+    // are the next test's.)
+    let host = start_host_with(&[], "open_namespaces = [\"user\", \"community\"]\nlapse_after_days = 30\nlapse_grace_days = 0\n").await;
     let server = || didcomm_agent::Features::standard().with_protocol("https://wyvrn.app/community/1.0", &["server"]);
     let mut storms = Vec::new();
     for name in ["community:steady", "community:gaming", "community:napping"] {
@@ -1427,6 +1429,133 @@ async fn a_storm_name_whose_did_stops_answering_lapses_after_its_days_and_one_th
     }
 }
 
+#[tokio::test]
+async fn a_storm_and_its_owners_are_warned_its_name_lapses_and_it_is_kept_for_the_storm_to_come_back_to() {
+    // At the defaults: warned at 76 days without an answer, lapsed at 90, freed at 120
+    // (did-hosting/1.0, "Names that lapse").
+    let host = start_host_with(&[], "open_namespaces = [\"user\", \"community\"]\n").await;
+    let server = || didcomm_agent::Features::standard().with_protocol("https://wyvrn.app/community/1.0", &["server"]);
+    let mut quiet = Holder::new(&host, "community:quiet");
+    quiet.agent = start_service(server()).await;
+    quiet.register().await;
+    let mut loud = Holder::new(&host, "community:loud");
+    loud.agent = start_service(server()).await;
+    loud.register().await;
+    let mut alice = Holder::new(&host, "user:alice");
+    alice.register().await;
+    let (quiet_did, quiet_elsewhere, loud_did) = (quiet.did(), quiet.agent.did(), loud.did());
+    let owner = "did:web:owner.example".to_string();
+
+    // The Storm names its owners as its contacts; only it may.
+    let named = quiet.ask("contacts", json!({ "name": "community:quiet", "contacts": [owner] }), None).await;
+    assert_eq!(kind(&named), "status", "{named}");
+    assert_eq!(named["body"]["contacts"], json!([owner]));
+    refused_with(&alice.ask("contacts", json!({ "name": "community:quiet", "contacts": ["did:web:evil.example"] }), None).await, "e.p.msg.not-holder");
+    let nine: Vec<String> = (0..9).map(|n| format!("did:web:o{n}.example")).collect();
+    refused_with(&quiet.ask("contacts", json!({ "name": "community:quiet", "contacts": nine }), None).await, "e.p.msg.contacts-invalid");
+    refused_with(&quiet.ask("contacts", json!({ "name": "community:quiet", "contacts": ["not a did"] }), None).await, "e.p.msg.contacts-invalid");
+    // Nobody else is told who they are.
+    assert_eq!(alice.ask("status-request", json!({ "name": "community:quiet" }), None).await["body"].get("contacts"), None);
+
+    const T0: i64 = 1_800_000_000;
+    // `loud` always answers; `quiet` as said, and asked where it is asked.
+    let check = |day: i64, quiet_answers: bool| {
+        let (host, quiet_did, quiet_elsewhere, loud_did) = (&host, quiet_did.clone(), quiet_elsewhere.clone(), loud_did.clone());
+        async move {
+            let lapsed = host.state.host.store.get("community:quiet").unwrap().unwrap().published == wyvrn_did_host::store::Published::Lapsed;
+            host.state
+                .host
+                .lapse_unanswered(T0 + day * DAY, |did, _| {
+                    // A lapsed name's did:webvh no longer resolves: it is asked at its own did:web.
+                    if did == quiet_did || did == quiet_elsewhere {
+                        assert_eq!(did == quiet_elsewhere, lapsed, "asked at {did} (lapsed: {lapsed})");
+                    }
+                    let answers = did == loud_did || ((did == quiet_did || did == quiet_elsewhere) && quiet_answers);
+                    async move { answers }
+                })
+                .await
+                .unwrap()
+        }
+    };
+    // What was sent since last asked: (to, state).
+    let told = || {
+        host.state.host.take_notices().into_iter().map(|notice| {
+            assert_eq!(notice.message["type"], "https://wyvrn.app/did-hosting/1.0/lapse");
+            assert_eq!(notice.message["body"]["did"], quiet_did);
+            (notice.to, notice.message["body"]["state"].as_str().unwrap().to_string(), notice.message["body"]["lapse_time"].as_i64())
+        }).collect::<Vec<_>>()
+    };
+    async fn state(holder: &Holder) -> Value {
+        holder.ask("status-request", json!({ "name": "community:quiet" }), None).await["body"].clone()
+    }
+    host.state.host.take_notices();
+
+    assert!(check(0, false).await.is_empty());
+    assert!(check(75, false).await.is_empty());
+    assert!(told().is_empty());
+    // Day 76: two weeks' warning, to the Storm and to its owner, once.
+    assert!(check(76, false).await.is_empty());
+    let lapse_at = T0 + 90 * DAY;
+    assert_eq!(told(), [
+        (vec![quiet_did.clone(), quiet_elsewhere.clone()], "soon".to_string(), Some(lapse_at)),
+        (vec![owner.clone()], "soon".to_string(), Some(lapse_at)),
+    ]);
+    assert!(check(77, false).await.is_empty());
+    assert!(told().is_empty(), "warned once");
+    // The Storm itself can see when.
+    let own = state(&quiet).await;
+    assert_eq!(own["lapse"], json!({ "since_time": T0, "lapse_time": lapse_at, "free_time": T0 + 120 * DAY }));
+    assert_eq!(fetch(&host, "community/quiet/did.jsonl").await.status(), 200);
+
+    // Day 90: lapsed. Not served, kept for the Storm: nobody else may have it.
+    assert!(check(90, false).await.is_empty());
+    assert_eq!(told().iter().map(|(_, state, _)| state.as_str()).collect::<Vec<_>>(), ["lapsed", "lapsed"]);
+    for file in ["did.jsonl", "did.json", "did-witness.json"] {
+        assert_eq!(fetch(&host, &format!("community/quiet/{file}")).await.status(), 404);
+    }
+    assert_eq!(state(&alice).await["state"], "lapsed");
+    let mut other = Holder::new(&host, "community:quiet");
+    other.agent = start_service(server()).await;
+    refused_with(&other.reserve().await, "e.p.msg.name-taken");
+
+    // Day 100: it answers again, at its own did:web. As it was, and everyone told.
+    assert!(check(100, true).await.is_empty());
+    assert_eq!(told().iter().map(|(to, state, _)| (to.len(), state.as_str())).collect::<Vec<_>>(), [(2, "restored"), (1, "restored")]);
+    assert_eq!(fetch(&host, "community/quiet/did.jsonl").await.status(), 200);
+    assert_eq!(state(&quiet).await["state"], "published");
+    assert_eq!(state(&quiet).await.get("lapse"), None);
+
+    // Silent from day 101. The host misses the warning's day (177): it warns at its
+    // next check instead, and the name lapses only at a later one.
+    assert!(check(101, false).await.is_empty());
+    assert!(check(191, false).await.is_empty());
+    assert_eq!(told().iter().map(|(_, state, _)| state.as_str()).collect::<Vec<_>>(), ["soon", "soon"]);
+    assert_eq!(fetch(&host, "community/quiet/did.jsonl").await.status(), 200);
+    assert!(check(192, false).await.is_empty());
+    assert_eq!(told().iter().map(|(_, state, _)| state.as_str()).collect::<Vec<_>>(), ["lapsed", "lapsed"]);
+    assert_eq!(fetch(&host, "community/quiet/did.jsonl").await.status(), 404);
+    // Its holder publishing its next entry has it back too.
+    let before = quiet.version_id();
+    next_second().await;
+    let document = quiet.document(json!([]));
+    quiet.log.update_document(document, &quiet.update).await.unwrap();
+    assert_eq!(kind(&quiet.publish(1, Some(&before)).await), "published");
+    assert_eq!(fetch(&host, "community/quiet/did.jsonl").await.status(), 200);
+    // (Told `restored` as well, sent as the host answered the publish.)
+    let record = host.state.host.store.get("community:quiet").unwrap().unwrap();
+    assert_eq!((record.unanswered_since, record.lapse_told), (None, None));
+
+    // Silent from day 201: lapsed at 291, and with nothing heard by 321, freed.
+    assert!(check(201, false).await.is_empty());
+    assert!(check(291, false).await.is_empty());
+    assert!(check(320, false).await.is_empty());
+    assert_eq!(check(321, false).await, ["community:quiet"]);
+    assert_eq!(state(&alice).await["state"], "free");
+    assert_eq!(kind(&other.reserve().await), "reservation");
+    // `loud` answered all along.
+    assert_eq!(fetch(&host, "community/loud/did.jsonl").await.status(), 200);
+}
+
 #[test]
 fn a_store_from_before_lapses_is_given_their_column() {
     let dir = std::env::temp_dir().join(format!("wyvrn-did-host-lapse-{}", uuid::Uuid::new_v4()));
@@ -1435,13 +1564,53 @@ fn a_store_from_before_lapses_is_given_their_column() {
     drop(Store::open(&location).unwrap());
     {
         let db = wyvrn_service::db::Db::open(&location, &wyvrn_service::db::Schema { sqlite: "", mysql: "" }, "did-host").unwrap();
-        db.lock().execute("ALTER TABLE names DROP COLUMN unanswered_since", wyvrn_service::params![]).unwrap();
+        for column in ["unanswered_since", "contacts", "lapse_told"] {
+            db.lock().execute(&format!("ALTER TABLE names DROP COLUMN {column}"), wyvrn_service::params![]).unwrap();
+        }
     }
     let store = Store::open(&location).unwrap();
     store.hold("community:x", &["z6LSa".to_string()], 1).unwrap();
     store.unanswered("community:x", 5).unwrap();
     assert_eq!(store.get("community:x").unwrap().unwrap().unanswered_since, Some(5));
+    store.set_contacts("community:x", &["did:web:owner.example".to_string()]).unwrap();
+    store.told_lapse("community:x", "soon").unwrap();
+    let record = store.get("community:x").unwrap().unwrap();
+    assert_eq!((record.contacts, record.lapse_told.as_deref()), (vec!["did:web:owner.example".to_string()], Some("soon")));
     drop(store);
     Store::open(&location).unwrap();
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The same against MySQL (production's): `DID_HOST_TEST_MYSQL_URL=mysql://... cargo
+/// test -p wyvrn-did-host --test host -- --ignored mysql`. Drops its table first.
+#[test]
+#[ignore]
+fn the_lapse_columns_on_mysql() {
+    let Ok(url) = std::env::var("DID_HOST_TEST_MYSQL_URL") else { return };
+    let location = wyvrn_service::db::Location::MySql(url);
+    {
+        let db = wyvrn_service::db::Db::open(&location, &wyvrn_service::db::Schema { sqlite: "", mysql: "" }, "did-host").unwrap();
+        db.lock().execute("DROP TABLE IF EXISTS names", wyvrn_service::params![]).unwrap();
+    }
+    drop(Store::open(&location).unwrap());
+    {
+        // A store from before them.
+        let db = wyvrn_service::db::Db::open(&location, &wyvrn_service::db::Schema { sqlite: "", mysql: "" }, "did-host").unwrap();
+        for column in ["unanswered_since", "contacts", "lapse_told"] {
+            db.lock().execute(&format!("ALTER TABLE names DROP COLUMN {column}"), wyvrn_service::params![]).unwrap();
+        }
+    }
+    let store = Store::open(&location).unwrap();
+    store.hold("community:x", &["z6LSa".to_string()], 1).unwrap();
+    // A contact as long as a did:peer may be.
+    let long = format!("did:peer:4z{}", "a".repeat(64 * 1024 - 12));
+    store.set_contacts("community:x", &[long.clone(), "did:web:owner.example".to_string()]).unwrap();
+    store.unanswered("community:x", 5).unwrap();
+    store.told_lapse("community:x", "lapsed").unwrap();
+    let record = store.get("community:x").unwrap().unwrap();
+    assert_eq!((record.contacts.len(), record.contacts[0].len(), record.lapse_told.as_deref(), record.unanswered_since), (2, long.len(), Some("lapsed"), Some(5)));
+    store.answered("community:x").unwrap();
+    assert_eq!(store.get("community:x").unwrap().unwrap().lapse_told, None);
+    drop(store);
+    Store::open(&location).unwrap();
 }

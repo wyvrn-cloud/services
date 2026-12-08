@@ -92,10 +92,18 @@ pub struct HostConfig {
     pub answer_within_days: i64,
     /// How many days in a row a name in a namespace held for a kind (`kinds`:
     /// `community:`) may go without its DID answering as that kind before the
-    /// name lapses: it is freed, and its log no longer served (security review
-    /// 2026-12, HOST-1; did-hosting/1.0, "Names that lapse"). 0, never.
+    /// name lapses: its log is no longer served, and the name is kept for its
+    /// holder for `lapse_grace_days` more, then freed (security review 2026-12,
+    /// HOST-1; did-hosting/1.0, "Names that lapse"). 0, never.
     #[serde(default = "default_lapse_after_days")]
     pub lapse_after_days: i64,
+    /// How many days before a name lapses its holder and contacts are warned.
+    #[serde(default = "default_lapse_warn_days")]
+    pub lapse_warn_days: i64,
+    /// How many days a lapsed name is kept for its holder: its DID answering, or
+    /// its holder publishing, has it served again as it was.
+    #[serde(default = "default_lapse_grace_days")]
+    pub lapse_grace_days: i64,
     /// Whether the host witnesses the logs it hosts (did-hosting/1.0, "The host as
     /// a witness"): names itself their witness, and holds back for a day an entry
     /// that takes something away unless a recovery key co-signs it.
@@ -121,7 +129,14 @@ fn default_hold_seconds() -> i64 {
 fn default_hold_cooldown_seconds() -> i64 {
     24 * 60 * 60
 }
+/// Long enough for a community that is down a while to come back to its name.
 fn default_lapse_after_days() -> i64 {
+    90
+}
+fn default_lapse_warn_days() -> i64 {
+    14
+}
+fn default_lapse_grace_days() -> i64 {
     30
 }
 fn default_max_labels() -> usize {

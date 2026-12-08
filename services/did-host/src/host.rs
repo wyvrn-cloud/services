@@ -26,7 +26,24 @@ const FREE: &str = "https://wyvrn.app/did-hosting/1.0/free";
 const PENDING: &str = "https://wyvrn.app/did-hosting/1.0/pending";
 const COSIGN: &str = "https://wyvrn.app/did-hosting/1.0/cosign";
 const WITHDRAW: &str = "https://wyvrn.app/did-hosting/1.0/withdraw";
+const CONTACTS: &str = "https://wyvrn.app/did-hosting/1.0/contacts";
+const LAPSE: &str = "https://wyvrn.app/did-hosting/1.0/lapse";
 
+const DAY: i64 = 24 * 60 * 60;
+/// How many contacts a holder may name (did-hosting/1.0, "Contacts").
+const MAX_CONTACTS: usize = 8;
+/// The longest DID a contact may be: the longest `did:peer` the library resolves.
+const MAX_CONTACT_LEN: usize = 64 * 1024;
+
+/// When a name whose DID hasn't been answering is warned, lapses and is freed
+/// (did-hosting/1.0, "Names that lapse"), all in seconds since the epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LapseTimes {
+    pub since: i64,
+    pub warn: i64,
+    pub lapse: i64,
+    pub free: i64,
+}
 /// How a name stands, as the protocol says it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -36,6 +53,7 @@ pub enum State {
     Published,
     Stale,
     Deactivated,
+    Lapsed,
 }
 
 impl State {
@@ -47,6 +65,7 @@ impl State {
             Self::Published => "published",
             Self::Stale => "stale",
             Self::Deactivated => "deactivated",
+            Self::Lapsed => "lapsed",
         }
     }
 }
@@ -272,6 +291,7 @@ impl Host {
             Some(Published::Yes) => return State::Published,
             Some(Published::Stale) => return State::Stale,
             Some(Published::Deactivated) => return State::Deactivated,
+            Some(Published::Lapsed) => return State::Lapsed,
             Some(Published::No) | None => {}
         }
         if record.is_some_and(|r| !r.hold_keys.is_empty() && r.hold_expires > now) {
@@ -305,6 +325,61 @@ impl Host {
     /// The namespace `name` is in, if one is held for a kind of agent.
     pub fn kind_of(&self, name: &Name) -> Option<&crate::config::Kind> {
         (name.labels().len() > 1).then(|| self.config.kinds.get(name.labels()[0].as_str())).flatten()
+    }
+
+    /// When `record`'s name is warned, lapses and is freed, while its DID hasn't
+    /// been answering as the kind its namespace is held for; `None` while it answers,
+    /// or if it is a name that doesn't lapse.
+    pub fn lapse_times(&self, record: &Record) -> Option<LapseTimes> {
+        let since = record.unanswered_since.filter(|_| self.config.lapse_after_days > 0)?;
+        Name::parse(&record.name, usize::MAX).filter(|name| self.kind_of(name).is_some())?;
+        let lapse = since + self.config.lapse_after_days * DAY;
+        Some(LapseTimes {
+            since,
+            warn: (lapse - self.config.lapse_warn_days.max(0) * DAY).max(since),
+            lapse,
+            free: lapse + self.config.lapse_grace_days.max(0) * DAY,
+        })
+    }
+
+    /// Whether `did` is one this host serves: `did:web:<domain>...` or
+    /// `did:webvh:<scid>:<domain>...`.
+    fn at_this_host(&self, did: &str) -> bool {
+        let parts: Vec<&str> = did.split(':').collect();
+        match parts.get(1) {
+            Some(&"web") => parts.get(2) == Some(&self.config.domain.as_str()),
+            Some(&"webvh") => parts.get(3) == Some(&self.config.domain.as_str()),
+            _ => false,
+        }
+    }
+
+    /// The DIDs `record`'s last witnessed document names in `alsoKnownAs` that this
+    /// host doesn't serve (a community's own `did:web`): where its holder is
+    /// reached once its hosted DID no longer resolves.
+    fn known_elsewhere_as(&self, record: &Record) -> Vec<String> {
+        let document = record.log.as_deref().and_then(last_document).unwrap_or_default();
+        wyvrn_hosted_did::verify::also_known_as(&document).into_iter().filter(|did| !self.at_this_host(did)).map(str::to_string).collect()
+    }
+
+    /// Sends `lapse` (did-hosting/1.0, "Names that lapse") about `record`'s name to
+    /// its holder (the hosted DID, then the DIDs it is known as elsewhere) and to
+    /// each of its contacts.
+    fn tell_lapse(&self, record: &Record, state: &str, times: Option<LapseTimes>) {
+        let Some(did) = record.did.clone() else { return };
+        let mut body = json!({ "name": record.name, "did": did, "state": state });
+        if let Some(times) = times {
+            body["since_time"] = json!(times.since);
+            body["lapse_time"] = json!(times.lapse);
+            body["free_time"] = json!(times.free);
+        }
+        let message = json!({ "type": LAPSE, "body": body });
+        let mut holder = vec![did];
+        holder.extend(self.known_elsewhere_as(record));
+        let mut outbox = self.outbox.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        outbox.push(Notice { to: holder, message: message.clone() });
+        for contact in &record.contacts {
+            outbox.push(Notice { to: vec![contact.clone()], message: message.clone() });
+        }
     }
 
     /// Whether a free name may be claimed by `did`: in a namespace new names may be
@@ -360,6 +435,7 @@ impl Host {
             STATUS_REQUEST => self.status(sender, body, now).await?,
             COSIGN => self.cosign(sender, &received.message, now).await?,
             WITHDRAW => self.withdraw(sender, &received.message, now)?,
+            CONTACTS => self.contacts(sender, body, now)?,
             ASSIGN => self.assign(sender, body, now).await?,
             FREE => self.free(sender, body, now).await?,
             _ => return Ok(None),
@@ -408,6 +484,10 @@ impl Host {
             State::Published | State::Stale | State::Deactivated => {
                 return Ok(Err(Refusal::new("e.p.msg.name-taken", "That name is taken.")));
             }
+            State::Lapsed => {
+                let free = record.as_ref().and_then(|r| self.lapse_times(r)).map(|times| times.free).unwrap_or_default();
+                return Ok(Err(Refusal::new("e.p.msg.name-taken", "That name has lapsed, and is kept for its holder until {1} (seconds since the epoch).").with(free.to_string())));
+            }
         }
         // One name per holder: a key already in a document here can't claim another.
         if self.in_use(std::slice::from_ref(&sender.key), &key)? {
@@ -448,14 +528,15 @@ impl Host {
 
         let record = self.store.get(&key)?;
         let state = self.state_of(&name, record.as_ref(), now);
-        let hosted = record.as_ref().filter(|_| matches!(state, State::Published | State::Stale));
+        // A lapsed name is its holder's to publish under, which has it served again.
+        let hosted = record.as_ref().filter(|_| matches!(state, State::Published | State::Stale | State::Lapsed));
         // An entry held back is not built on: it may yet be undone.
         let pending = match hosted {
             Some(_) => self.store.pending(&key)?,
             None => None,
         };
         let full_log = match (state, hosted) {
-            (State::Published | State::Stale, Some(hosted)) => {
+            (State::Published | State::Stale | State::Lapsed, Some(hosted)) => {
                 let last = hosted.version_id.clone().unwrap_or_default();
                 if let Some(pending) = pending.as_ref().filter(|pending| message["body"]["after"].as_str() == Some(pending.version_id.as_str())) {
                     return Ok(Err(Refusal::new("e.p.msg.pending", "{1} is held back, and may yet be undone: write after the last witnessed entry, or wait until it is published.").with(&pending.version_id)));
@@ -599,8 +680,25 @@ impl Host {
             }
         }
 
-        let published = self.commit(&entry, proofs.as_deref(), now)?;
+        let mut published = self.commit(&entry, proofs.as_deref(), now)?;
+        if state == State::Lapsed {
+            if let Some(lapsed) = hosted {
+                self.restore(lapsed)?;
+                published = self.store.get(&key)?.unwrap_or(published);
+            }
+        }
         Ok(Ok((PUBLISHED, self.published_body(&name, &published))))
+    }
+
+    /// `record`'s name, which had stopped answering (or lapsed), answers again: as
+    /// it was, and those told it was going are told it isn't.
+    fn restore(&self, record: &Record) -> anyhow::Result<()> {
+        self.store.answered(&record.name)?;
+        if record.lapse_told.is_some() || record.published == Published::Lapsed {
+            tracing::info!(name = %record.name, "answering again: restored");
+            self.tell_lapse(record, "restored", None);
+        }
+        Ok(())
     }
 
     /// Publishes `entry`, witnessed with `proofs` (where the host witnesses):
@@ -651,6 +749,10 @@ impl Host {
                 self.store.drop_pending(&pending.name)?;
                 continue;
             };
+            // Lapsed: it waits for its name to be served again, or goes with it.
+            if record.published == Published::Lapsed {
+                continue;
+            }
             // What it followed has moved on (an admin's doing): it can't be published.
             if record.version_id.as_deref() != Some(pending.after.as_str()) {
                 self.store.drop_pending(&pending.name)?;
@@ -675,8 +777,10 @@ impl Host {
     /// Names that lapse (did-hosting/1.0, "Names that lapse"; security review
     /// 2026-12, HOST-1): what the host does once a day. The DID published under each
     /// name in a namespace held for a kind (`community:`) is asked, by the host's own
-    /// agent, whether it still is one, as when the name was claimed; a name whose DID
-    /// hasn't answered for `lapse_after_days` in a row is freed. Returns those freed.
+    /// agent, whether it still is one, as when the name was claimed (a lapsed name's,
+    /// which no longer resolves, at the DIDs its document is known as elsewhere). A
+    /// name whose DID hasn't answered is warned, then lapses, then is freed, as
+    /// [`Self::lapse_times`] has it. Returns the names freed.
     pub async fn check_lapses(&self, now: i64, agent: &didcomm_agent::Agent) -> anyhow::Result<Vec<String>> {
         self.lapse_unanswered(now, |did, kind| async move { is_of_kind(agent, &did, &kind).await }).await
     }
@@ -687,19 +791,29 @@ impl Host {
         F: Fn(String, crate::config::Kind) -> Fut,
         Fut: std::future::Future<Output = bool>,
     {
-        const DAY: i64 = 24 * 60 * 60;
         if self.config.lapse_after_days <= 0 {
             return Ok(Vec::new());
         }
         let mut asked = Vec::new();
         for record in self.store.all()? {
-            // Published, and still served (a DID its holder ended stays, as did:webvh has it).
-            if !matches!(record.published, Published::Yes | Published::Stale) {
+            // Published and still served (a DID its holder ended stays, as did:webvh
+            // has it), or lapsed and kept for its holder.
+            if !matches!(record.published, Published::Yes | Published::Stale | Published::Lapsed) {
                 continue;
             }
             let (Some(name), Some(did)) = (Name::parse(&record.name, usize::MAX), record.did.clone()) else { continue };
             let Some(kind) = self.kind_of(&name).cloned() else { continue };
-            let answered = answers(did, kind).await;
+            let ask = match record.published {
+                Published::Lapsed => self.known_elsewhere_as(&record),
+                _ => vec![did],
+            };
+            let mut answered = false;
+            for did in ask {
+                if answers(did, kind.clone()).await {
+                    answered = true;
+                    break;
+                }
+            }
             asked.push((record, answered));
         }
         // Not one answered: more likely the host can't reach anyone than that every
@@ -711,24 +825,37 @@ impl Host {
             return Ok(Vec::new());
         }
         let mut freed = Vec::new();
-        for (record, answered) in asked {
+        for (mut record, answered) in asked {
             if answered {
-                if record.unanswered_since.is_some() {
-                    self.store.answered(&record.name)?;
+                if record.unanswered_since.is_some() || record.published == Published::Lapsed {
+                    self.restore(&record)?;
                 }
                 continue;
             }
-            let since = record.unanswered_since.unwrap_or(now);
             if record.unanswered_since.is_none() {
                 self.store.unanswered(&record.name, now)?;
+                record.unanswered_since = Some(now);
             }
-            if now - since >= self.config.lapse_after_days * DAY {
+            let Some(times) = self.lapse_times(&record) else { continue };
+            let lapsed = record.published == Published::Lapsed;
+            if now >= times.warn && record.lapse_told.is_none() && !lapsed {
+                // Never lapsed unwarned: a check that missed the warning's day (the
+                // host was down) warns, and the name lapses at a later one.
+                self.store.told_lapse(&record.name, "soon")?;
+                tracing::info!(name = %record.name, lapse = times.lapse, "not answering as its kind: its holder and contacts warned");
+                self.tell_lapse(&record, "soon", Some(times));
+            } else if now >= times.free && (lapsed || times.free == times.lapse) {
                 // The host can't end a did:webvh itself (only the holder's update keys
                 // sign an entry): it stops serving it, which did:web and did:webvh both
                 // take as its end (a resolver's notFound), as an admin's `free` does.
                 self.store.free(&record.name)?;
-                tracing::info!(name = %record.name, did = record.did.as_deref().unwrap_or("-"), since, "lapsed: not answering as its kind; freed");
+                tracing::info!(name = %record.name, did = record.did.as_deref().unwrap_or("-"), since = times.since, "lapsed and not answering since: freed");
                 freed.push(record.name);
+            } else if now >= times.lapse && !lapsed {
+                self.store.lapse(&record.name)?;
+                self.store.told_lapse(&record.name, "lapsed")?;
+                tracing::info!(name = %record.name, did = record.did.as_deref().unwrap_or("-"), since = times.since, free = times.free, "not answering as its kind: lapsed, kept for its holder until free");
+                self.tell_lapse(&record, "lapsed", Some(times));
             }
         }
         Ok(freed)
@@ -821,6 +948,29 @@ impl Host {
         Ok(Ok((STATUS, self.status_body(&name, record.as_ref(), true, now))))
     }
 
+    /// `contacts`: whom the holder asks to have told when its name is about to lapse
+    /// (did-hosting/1.0, "Contacts"), in place of whoever it named before.
+    fn contacts(&self, sender: &Sender, body: &Value, now: i64) -> anyhow::Result<Answer> {
+        let name = match self.name(body) {
+            Ok(name) => name,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let key = name.as_did_path();
+        let Some(record) = self.store.get(&key)?.filter(|r| matches!(r.published, Published::Yes | Published::Stale | Published::Lapsed) && sender.holds(&r.holder_keys)) else {
+            return Ok(Err(Refusal::new("e.p.msg.not-holder", "You don't hold a DID under that name.")));
+        };
+        let listed = body["contacts"].as_array().map(|contacts| contacts.iter().map(|contact| contact.as_str().map(str::to_string)).collect::<Option<Vec<String>>>());
+        let mut contacts = match listed.flatten() {
+            Some(contacts) if contacts.len() <= MAX_CONTACTS && contacts.iter().all(|did| did.starts_with("did:") && did.len() <= MAX_CONTACT_LEN && !did.contains('#')) => contacts,
+            _ => return Ok(Err(Refusal::new("e.p.msg.contacts-invalid", "contacts is a list of at most {1} DIDs.").with(MAX_CONTACTS.to_string()))),
+        };
+        contacts.dedup();
+        self.store.set_contacts(&record.name, &contacts)?;
+        self.shown_to_hold(sender, &key)?;
+        let record = self.store.get(&key)?;
+        Ok(Ok((STATUS, self.status_body(&name, record.as_ref(), true, now))))
+    }
+
     fn publish_whois(&self, sender: &Sender, message: &Value, now: i64) -> anyhow::Result<Answer> {
         let name = match self.name(&message["body"]) {
             Ok(name) => name,
@@ -893,7 +1043,7 @@ impl Host {
     fn status_body(&self, name: &Name, record: Option<&Record>, yours: bool, now: i64) -> Value {
         let state = self.state_of(name, record, now);
         let mut body = json!({ "name": name.as_did_path(), "state": state.as_str(), "yours": yours });
-        if let Some(record) = record.filter(|_| matches!(state, State::Published | State::Stale | State::Deactivated)) {
+        if let Some(record) = record.filter(|_| matches!(state, State::Published | State::Stale | State::Deactivated | State::Lapsed)) {
             body["did"] = json!(record.did);
             body["version_id"] = json!(record.version_id);
             body["whois"] = json!(record.whois.is_some());
@@ -901,6 +1051,13 @@ impl Host {
             // being told finds it.
             if let Some(pending) = self.store.pending(&record.name).ok().flatten().filter(|_| yours) {
                 body["pending"] = json!({ "version_id": pending.version_id, "accepted_time": pending.accepted_at, "publish_time": pending.publish_at, "entry": pending.entries });
+            }
+            // Its contacts, and when it lapses while it isn't answering: to its holder alone.
+            if yours && !record.contacts.is_empty() {
+                body["contacts"] = json!(record.contacts);
+            }
+            if let Some(times) = self.lapse_times(record).filter(|_| yours) {
+                body["lapse"] = json!({ "since_time": times.since, "lapse_time": times.lapse, "free_time": times.free });
             }
         }
         if let Some(witness) = &self.witness {
@@ -924,7 +1081,7 @@ impl Host {
         let asked_by_name = body.get("name").is_some();
         let record = self.store.get(&name.as_did_path())?;
         let yours = match self.state_of(&name, record.as_ref(), now) {
-            State::Published | State::Stale | State::Deactivated => record.as_ref().is_some_and(|r| sender.holds(&r.holder_keys)),
+            State::Published | State::Stale | State::Deactivated | State::Lapsed => record.as_ref().is_some_and(|r| sender.holds(&r.holder_keys)),
             State::Held => Self::held_for(record.as_ref(), sender, now),
             State::Reserved => match record.as_ref().and_then(|r| r.assigned.as_deref()) {
                 Some(did) => did == sender.did || sender.holds(&self.keys_of(did).await),
@@ -961,7 +1118,7 @@ impl Host {
         }
         let key = name.as_did_path();
         let record = self.store.get(&key)?;
-        if matches!(self.state_of(&name, record.as_ref(), now), State::Published | State::Stale | State::Deactivated) {
+        if matches!(self.state_of(&name, record.as_ref(), now), State::Published | State::Stale | State::Deactivated | State::Lapsed) {
             return Ok(Err(Refusal::new("e.p.msg.name-taken", "A DID is hosted under that name. Free it first.")));
         }
         self.store.assign(&key, holder)?;

@@ -156,7 +156,9 @@ async fn hosted(State(state): State<Arc<AppState>>, Path(path): Path<String>, re
         return StatusCode::NOT_FOUND.into_response();
     };
     let record = match state.host.store.get(&name.as_did_path()) {
-        Ok(Some(record)) if record.published != Published::No => record,
+        // A lapsed name's DID isn't served: that is what ends it (did-hosting/1.0,
+        // "Names that lapse").
+        Ok(Some(record)) if !matches!(record.published, Published::No | Published::Lapsed) => record,
         Ok(_) => return StatusCode::NOT_FOUND.into_response(),
         Err(error) => return internal(error),
     };

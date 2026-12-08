@@ -13,6 +13,10 @@ pub enum Published {
     Stale,
     /// Its holder ended it. Still served.
     Deactivated,
+    /// Its DID stopped answering as the kind its namespace is held for: not
+    /// served, and kept for its holder for a grace period (did-hosting/1.0,
+    /// "Names that lapse").
+    Lapsed,
 }
 
 impl Published {
@@ -22,6 +26,7 @@ impl Published {
             Self::Yes => "yes",
             Self::Stale => "stale",
             Self::Deactivated => "deactivated",
+            Self::Lapsed => "lapsed",
         }
     }
 
@@ -30,6 +35,7 @@ impl Published {
             "yes" => Self::Yes,
             "stale" => Self::Stale,
             "deactivated" => Self::Deactivated,
+            "lapsed" => Self::Lapsed,
             _ => Self::No,
         }
     }
@@ -60,6 +66,12 @@ pub struct Record {
     /// Since when its DID hasn't answered as the kind its namespace is held for
     /// (did-hosting/1.0, "Names that lapse"); `None` while it answers.
     pub unanswered_since: Option<i64>,
+    /// Whom its holder asked to have told when it is about to lapse (did-hosting/1.0,
+    /// "Contacts").
+    pub contacts: Vec<String>,
+    /// What its holder and contacts were last sent about its lapsing (`lapse`'s
+    /// `state`: `soon`, `lapsed`), so that each is sent once; `None` while it answers.
+    pub lapse_told: Option<String>,
 }
 
 /// An entry held back (did-hosting/1.0, "The host as a witness"): checked, and
@@ -97,7 +109,7 @@ pub struct Store {
 const PENDING_COLUMNS: &str =
     "name, version_id, after_version, entries, did, log, web_document, holder_keys, all_keys, proven, deactivated, accepted_at, publish_at, soon_sent";
 
-const COLUMNS: &str = "name, published, reserved, assigned, hold_keys, hold_expires, did, version_id, log, web_document, holder_keys, whois, heard_at, asked_at, unanswered_since";
+const COLUMNS: &str = "name, published, reserved, assigned, hold_keys, hold_expires, did, version_id, log, web_document, holder_keys, whois, heard_at, asked_at, unanswered_since, contacts, lapse_told";
 
 /// `keys` and `key` are words of MySQL's own, so they are always written quoted.
 const SQLITE: &str = r#"CREATE TABLE IF NOT EXISTS names (
@@ -115,7 +127,9 @@ const SQLITE: &str = r#"CREATE TABLE IF NOT EXISTS names (
         whois BLOB,
         heard_at INTEGER NOT NULL DEFAULT 0,
         asked_at INTEGER,
-        unanswered_since INTEGER
+        unanswered_since INTEGER,
+        contacts TEXT,
+        lapse_told TEXT
     );
     -- Every key any version of a hosted document has had, by name; and
     -- whether the name's holder has shown it holds it (a message
@@ -185,7 +199,9 @@ fn schema() -> Schema {
                 whois MEDIUMBLOB,
                 heard_at BIGINT NOT NULL DEFAULT 0,
                 asked_at BIGINT,
-                unanswered_since BIGINT
+                unanswered_since BIGINT,
+                contacts MEDIUMTEXT,
+                lapse_told VARCHAR(16)
             ) {MYSQL_TABLE};
             CREATE TABLE IF NOT EXISTS "keys" (
                 "key" VARCHAR(255) NOT NULL,
@@ -238,14 +254,20 @@ impl Store {
         Ok(store)
     }
 
-    /// `unanswered_since`, added to a store made before it (neither SQLite nor
-    /// MySQL 8 has `ADD COLUMN IF NOT EXISTS`, so "duplicate column" is taken as
-    /// its being there).
+    /// The columns added since the table was first made, added to a store made
+    /// before them (neither SQLite nor MySQL 8 has `ADD COLUMN IF NOT EXISTS`, so
+    /// "duplicate column" is taken as its being there). `MEDIUMTEXT` is SQLite's
+    /// `TEXT` by its affinity rules.
     fn add_columns(&self) -> anyhow::Result<()> {
-        match self.db.lock().execute("ALTER TABLE names ADD COLUMN unanswered_since BIGINT", params![]) {
-            Err(error) if error.to_string().to_ascii_lowercase().contains("duplicate column") => Ok(()),
-            said => said.map(|_| ()).map_err(Into::into),
+        for column in ["unanswered_since BIGINT", "contacts MEDIUMTEXT", "lapse_told VARCHAR(16)"] {
+            match self.db.lock().execute(&format!("ALTER TABLE names ADD COLUMN {column}"), params![]) {
+                Err(error) if error.to_string().to_ascii_lowercase().contains("duplicate column") => {}
+                said => {
+                    said?;
+                }
+            }
         }
+        Ok(())
     }
 
     pub fn in_memory() -> anyhow::Result<Self> {
@@ -270,6 +292,8 @@ impl Store {
             heard_at: row.get(12)?,
             asked_at: row.get(13)?,
             unanswered_since: row.get(14)?,
+            contacts: row.get::<Option<String>>(15)?.map(list).unwrap_or_default(),
+            lapse_told: row.get(16)?,
         })
     }
 
@@ -417,9 +441,33 @@ impl Store {
         Ok(())
     }
 
-    /// `name`'s DID answered as its kind: whatever went unanswered before is forgotten.
+    /// `name`'s DID answered as its kind, or its holder published: whatever went
+    /// unanswered before is forgotten, and a name that had lapsed is served again.
     pub fn answered(&self, name: &str) -> anyhow::Result<()> {
-        self.db.lock().execute("UPDATE names SET unanswered_since = NULL WHERE name = ?1", params![name])?;
+        self.db.lock().execute(
+            "UPDATE names SET unanswered_since = NULL, lapse_told = NULL, published = CASE published WHEN 'lapsed' THEN 'yes' ELSE published END WHERE name = ?1",
+            params![name],
+        )?;
+        Ok(())
+    }
+
+    /// `name` lapses: no longer served, kept for its holder (did-hosting/1.0,
+    /// "Names that lapse").
+    pub fn lapse(&self, name: &str) -> anyhow::Result<()> {
+        self.db.lock().execute("UPDATE names SET published = 'lapsed' WHERE name = ?1 AND published IN ('yes', 'stale')", params![name])?;
+        Ok(())
+    }
+
+    /// `name`'s holder and contacts have been sent `lapse` with `state`.
+    pub fn told_lapse(&self, name: &str, state: &str) -> anyhow::Result<()> {
+        self.db.lock().execute("UPDATE names SET lapse_told = ?2 WHERE name = ?1", params![name, state])?;
+        Ok(())
+    }
+
+    /// Whom `name`'s holder asks to have told when it is about to lapse.
+    pub fn set_contacts(&self, name: &str, contacts: &[String]) -> anyhow::Result<()> {
+        let contacts = (!contacts.is_empty()).then(|| serde_json::to_string(contacts)).transpose()?;
+        self.db.lock().execute("UPDATE names SET contacts = ?2 WHERE name = ?1", params![name, contacts])?;
         Ok(())
     }
 
