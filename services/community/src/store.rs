@@ -1304,6 +1304,13 @@ const SQLITE: &str = "CREATE TABLE IF NOT EXISTS members (
         at INTEGER NOT NULL,
         PRIMARY KEY (service, account)
     );
+    -- The public address a member was shown to hold when let in where one is
+    -- required (WYV-62): a ban follows it (protection.rs, STORM-R2).
+    CREATE TABLE IF NOT EXISTS member_addresses (
+        did TEXT PRIMARY KEY,
+        address TEXT NOT NULL,
+        at INTEGER NOT NULL
+    );
     -- Members that are bots, and their commands (bots.rs).
     CREATE TABLE IF NOT EXISTS member_bots (
         did TEXT PRIMARY KEY,
@@ -2085,6 +2092,11 @@ fn schema() -> Schema {
                 at BIGINT NOT NULL,
                 PRIMARY KEY (service(150), account(150))
             ) {MYSQL_TABLE};
+            CREATE TABLE IF NOT EXISTS member_addresses (
+                did {MYSQL_DID} NOT NULL PRIMARY KEY,
+                address {MYSQL_DID} NOT NULL,
+                at BIGINT NOT NULL
+            ) {MYSQL_TABLE};
             CREATE TABLE IF NOT EXISTS member_bots (
                 did {MYSQL_DID} NOT NULL,
                 commands MEDIUMTEXT NOT NULL,
@@ -2789,6 +2801,9 @@ impl Store {
             // Their voice preferences follow them.
             tx.execute("UPDATE OR IGNORE voice_prefs SET did = ?2 WHERE did = ?1", params![prior, new])?;
             tx.execute("DELETE FROM voice_prefs WHERE did = ?1", params![prior])?;
+            // So does the public address they were let in with (STORM-R2).
+            tx.execute("UPDATE OR IGNORE member_addresses SET did = ?2 WHERE did = ?1", params![prior, new])?;
+            tx.execute("DELETE FROM member_addresses WHERE did = ?1", params![prior])?;
             // So do what reaches them, and the threads they follow.
             tx.execute("UPDATE OR IGNORE notify_prefs SET did = ?2 WHERE did = ?1", params![prior, new])?;
             tx.execute("DELETE FROM notify_prefs WHERE did = ?1", params![prior])?;

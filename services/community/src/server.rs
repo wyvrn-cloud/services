@@ -708,6 +708,7 @@ impl CommunityService {
         // A community that lets in only someone with a public address (WYV-62): a
         // join from a DID that names none, or none that names it back, is refused
         // before anything else is done with it. A ban then follows the address.
+        let mut proven_address = None;
         if received.message["type"] == crate::community::JOIN && store.member(&sender)?.is_none() && state.community.requires_address()? {
             let mut named: Vec<String> = match state.resolver.resolve(&sender).await {
                 // At most five of the names a document gives are looked up (WYV-62):
@@ -728,13 +729,15 @@ impl CommunityService {
                 let refused = crate::community::refuse(&received.message, "e.p.msg.address-required", "This Storm lets in only someone with a verified public address: set one up in Settings, Public address, then ask again.")?;
                 return Ok(refused.reply);
             };
-            // The same address as someone banned: banned, under whichever DID.
+            // The same address as someone banned: banned, under whichever DID. Found
+            // by the address proven when they were let in, not only by the one their
+            // profile chose to show (security review 2026-12 (re-review), STORM-R2).
             let at = now();
-            let banned_address = store.bans(at)?.iter().any(|ban| store.member_profile(&ban.did).ok().flatten().and_then(|p| p.public_address).as_deref() == Some(address.as_str()));
-            if banned_address {
+            if store.banned_address(&address, at)?.is_some() {
                 let refused = crate::community::refuse(&received.message, "e.p.trust.not-authorized", "This Storm is by invitation: you are not on its list.")?;
                 return Ok(refused.reply);
             }
+            proven_address = Some(address);
         }
         if !store.is_superseded(&sender)? {
             let role = store.member(&sender)?.map(|member| member.role);
@@ -744,8 +747,13 @@ impl CommunityService {
                     tracing::info!(%sender, %named, "an admin named by their public address wrote, and is one under the DID they write from");
                 } else if role.is_none() && store.banned(&sender, now())?.is_none() {
                     if let Some(named) = wyvrn_service::named::holder_among(state.resolver.as_ref(), &config.members, &sender, key).await {
-                        store.admit(&sender, crate::store::Role::Member, now())?;
-                        tracing::info!(%sender, %named, "a member named by their public address wrote, and is let in under the DID they write from");
+                        // Banned under another DID, the address isn't let back in by
+                        // writing from a new one; let in, the ban follows it (STORM-R2).
+                        if store.banned_address(named, now())?.is_none() {
+                            store.admit(&sender, crate::store::Role::Member, now())?;
+                            store.set_member_address(&sender, named, now())?;
+                            tracing::info!(%sender, %named, "a member named by their public address wrote, and is let in under the DID they write from");
+                        }
                     }
                 }
             }
@@ -908,6 +916,13 @@ impl CommunityService {
         // Someone joining who wasn't a member: asked for their profile once let in.
         let newcomer = message["type"] == community::JOIN && matches!(state.community.store.member(&sender), Ok(None));
         let outcome = state.community.handle(&sender, message, now())?;
+        // Let in, or waiting to be, with an address proven: kept against this DID
+        // for a ban to follow (protection.rs, STORM-R2). Not for one turned away.
+        if let Some(address) = proven_address {
+            if state.community.store.member(&sender)?.is_some() || state.community.store.waiting_one(&sender)?.is_some() {
+                state.community.store.set_member_address(&sender, &address, now())?;
+            }
+        }
         if let Some((address, linked)) = linked_with {
             tokio::spawn(consider_profile(Arc::clone(state), sender.clone(), address, linked));
         }

@@ -6497,3 +6497,25 @@ async fn a_member_not_told_dids_learns_nothing_by_naming_someone_by_their_did() 
     admin.community("post", json!({ "channel": channel, "id": "p3", "content": "hi", "mentions": [{ "who": bob.did(), "name": "bob" }] })).await;
     assert_eq!(bob.next_of(&format!("{C}message")).await["body"]["mentions"], json!([{ "who": server.id(&bob), "name": "bob" }]));
 }
+
+#[tokio::test]
+async fn a_ban_follows_the_address_a_member_was_let_in_with_not_only_the_one_their_profile_shows() {
+    // security review 2026-12 (re-review), STORM-R2.
+    let server = start_server("admission = \"open\"").await;
+    let owner = Peer::start(&server).await;
+    server.admit(&[&owner]);
+    owner.community("join", json!({})).await;
+    owner.community("set-admission", json!({ "requires_address": true })).await;
+    let alice = start_at_address(&server, Identity::generate().unwrap(), None).await;
+    assert_eq!(kind(&alice.community("join", json!({})).await), "community");
+    let store = &server.state.community.store;
+    // Her profile says no address: nothing of hers names it but how she was let in.
+    assert!(store.member_profile(&alice.did()).unwrap().and_then(|p| p.public_address).is_none());
+    let now = chrono::Utc::now().timestamp();
+    assert_eq!(store.banned_address(&alice.did(), now).unwrap(), None);
+    let banned = owner.community("ban", json!({ "member": server.id(&alice), "reason": "spam" })).await;
+    assert_ne!(kind(&banned), "problem-report", "{banned}");
+    assert_eq!(store.banned_address(&alice.did(), now).unwrap(), Some(alice.did()));
+    owner.community("unban", json!({ "did": alice.did() })).await;
+    assert_eq!(store.banned_address(&alice.did(), now).unwrap(), None);
+}

@@ -50,6 +50,34 @@ impl Store {
         Ok(accounts.len())
     }
 
+    /// Keeps the public address `did` was shown to hold when it asked to be let in
+    /// (security review 2026-12 (re-review), STORM-R2): the profile's
+    /// `publicAddress` is the member's own to send or leave out, so a ban can't
+    /// follow the address by it alone.
+    pub fn set_member_address(&self, did: &str, address: &str, now: i64) -> wyvrn_service::db::Result<()> {
+        self.db.lock().execute("INSERT OR REPLACE INTO member_addresses (did, address, at) VALUES (?1, ?2, ?3)", params![did, address, now])?;
+        Ok(())
+    }
+
+    /// Who was banned, a ban still running at `now`, having been let in with
+    /// `address`, or with it in their profile: under whichever DID.
+    pub fn banned_address(&self, address: &str, now: i64) -> wyvrn_service::db::Result<Option<String>> {
+        let proven: Option<String> = self.db.lock().query_row(
+            "SELECT bans.did FROM bans JOIN member_addresses ON member_addresses.did = bans.did WHERE member_addresses.address = ?1 AND (bans.until IS NULL OR bans.until > ?2) LIMIT 1",
+            params![address, now],
+            |row| row.get(0),
+        )?;
+        if proven.is_some() {
+            return Ok(proven);
+        }
+        for ban in self.bans(now)? {
+            if self.member_profile(&ban.did)?.and_then(|profile| profile.public_address).as_deref() == Some(address) {
+                return Ok(Some(ban.did));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn unban_accounts_of(&self, did: &str) -> wyvrn_service::db::Result<()> {
         self.db.lock().execute("DELETE FROM banned_accounts WHERE banned_did = ?1", params![did])?;
         Ok(())
