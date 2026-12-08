@@ -263,7 +263,9 @@ pub fn write(plan: &Plan, store: &Store, owner: &str, now: i64) -> anyhow::Resul
     for planned in &plan.packs {
         let draft = format!("import:{}", planned.name);
         for item in &planned.items {
-            store.add_sticker(&draft, &item.image, &item.bytes, &item.emoji, item.shortcode.as_deref())?;
+            // The host's own import, from its command line: not held to the total a
+            // stranger's uploads are (security review 2026-12 (re-review), SVC-R3).
+            store.add_sticker(&draft, &item.image, &item.bytes, &item.emoji, item.shortcode.as_deref(), 0)?;
         }
         let pack = Pack {
             name: planned.name.clone(),

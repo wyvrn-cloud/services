@@ -20,13 +20,13 @@ wyvrn-service = { path = "crates/wyvrn-service" }
 wyvrn-hosted-did = { path = "crates/wyvrn-hosted-did" }
 
 # Tracks didcomm's default branch; pin a tag (tag = "...") once it publishes releases.
-didcomm-agent = { git = "https://github.com/wyvrn-cloud/didcomm", rev = "dca872b7b21b85a95d980a752cb3fc76a1a046f2" }
-didcomm-core = { git = "https://github.com/wyvrn-cloud/didcomm", rev = "dca872b7b21b85a95d980a752cb3fc76a1a046f2" }
-didcomm-crypto-askar = { git = "https://github.com/wyvrn-cloud/didcomm", rev = "dca872b7b21b85a95d980a752cb3fc76a1a046f2" }
-didcomm-diddoc = { git = "https://github.com/wyvrn-cloud/didcomm", rev = "dca872b7b21b85a95d980a752cb3fc76a1a046f2" }
-didcomm-quickstart = { git = "https://github.com/wyvrn-cloud/didcomm", rev = "dca872b7b21b85a95d980a752cb3fc76a1a046f2" }
-didcomm-resolver-peer = { git = "https://github.com/wyvrn-cloud/didcomm", rev = "dca872b7b21b85a95d980a752cb3fc76a1a046f2" }
-didcomm-resolver-webvh = { git = "https://github.com/wyvrn-cloud/didcomm", rev = "dca872b7b21b85a95d980a752cb3fc76a1a046f2" }
+didcomm-agent = { git = "https://github.com/wyvrn-cloud/didcomm", rev = "0ac5d70ece2e100cb48e0b8a1e469d55283e7794" }
+didcomm-core = { git = "https://github.com/wyvrn-cloud/didcomm", rev = "0ac5d70ece2e100cb48e0b8a1e469d55283e7794" }
+didcomm-crypto-askar = { git = "https://github.com/wyvrn-cloud/didcomm", rev = "0ac5d70ece2e100cb48e0b8a1e469d55283e7794" }
+didcomm-diddoc = { git = "https://github.com/wyvrn-cloud/didcomm", rev = "0ac5d70ece2e100cb48e0b8a1e469d55283e7794" }
+didcomm-quickstart = { git = "https://github.com/wyvrn-cloud/didcomm", rev = "0ac5d70ece2e100cb48e0b8a1e469d55283e7794" }
+didcomm-resolver-peer = { git = "https://github.com/wyvrn-cloud/didcomm", rev = "0ac5d70ece2e100cb48e0b8a1e469d55283e7794" }
+didcomm-resolver-webvh = { git = "https://github.com/wyvrn-cloud/didcomm", rev = "0ac5d70ece2e100cb48e0b8a1e469d55283e7794" }
 
 anyhow = "1"
 async-trait = "0.1"

@@ -1216,7 +1216,7 @@ dependencies = [
 [[package]]
 name = "didcomm-agent"
 version = "0.0.1"
-source = "git+https://github.com/wyvrn-cloud/didcomm?rev=dca872b7b21b85a95d980a752cb3fc76a1a046f2#dca872b7b21b85a95d980a752cb3fc76a1a046f2"
+source = "git+https://github.com/wyvrn-cloud/didcomm?rev=0ac5d70ece2e100cb48e0b8a1e469d55283e7794#0ac5d70ece2e100cb48e0b8a1e469d55283e7794"
 dependencies = [
  "askar-crypto",
  "base64 0.22.1",
@@ -1238,7 +1238,7 @@ dependencies = [
 [[package]]
 name = "didcomm-core"
 version = "0.0.1"
-source = "git+https://github.com/wyvrn-cloud/didcomm?rev=dca872b7b21b85a95d980a752cb3fc76a1a046f2#dca872b7b21b85a95d980a752cb3fc76a1a046f2"
+source = "git+https://github.com/wyvrn-cloud/didcomm?rev=0ac5d70ece2e100cb48e0b8a1e469d55283e7794#0ac5d70ece2e100cb48e0b8a1e469d55283e7794"
 dependencies = [
  "async-trait",
  "ciborium",
@@ -1255,7 +1255,7 @@ dependencies = [
 [[package]]
 name = "didcomm-crypto-askar"
 version = "0.0.1"
-source = "git+https://github.com/wyvrn-cloud/didcomm?rev=dca872b7b21b85a95d980a752cb3fc76a1a046f2#dca872b7b21b85a95d980a752cb3fc76a1a046f2"
+source = "git+https://github.com/wyvrn-cloud/didcomm?rev=0ac5d70ece2e100cb48e0b8a1e469d55283e7794#0ac5d70ece2e100cb48e0b8a1e469d55283e7794"
 dependencies = [
  "askar-crypto",
  "async-trait",
@@ -1272,7 +1272,7 @@ dependencies = [
 [[package]]
 name = "didcomm-diddoc"
 version = "0.0.1"
-source = "git+https://github.com/wyvrn-cloud/didcomm?rev=dca872b7b21b85a95d980a752cb3fc76a1a046f2#dca872b7b21b85a95d980a752cb3fc76a1a046f2"
+source = "git+https://github.com/wyvrn-cloud/didcomm?rev=0ac5d70ece2e100cb48e0b8a1e469d55283e7794#0ac5d70ece2e100cb48e0b8a1e469d55283e7794"
 dependencies = [
  "serde",
  "serde_json",
@@ -1282,7 +1282,7 @@ dependencies = [
 [[package]]
 name = "didcomm-multiformats"
 version = "0.0.1"
-source = "git+https://github.com/wyvrn-cloud/didcomm?rev=dca872b7b21b85a95d980a752cb3fc76a1a046f2#dca872b7b21b85a95d980a752cb3fc76a1a046f2"
+source = "git+https://github.com/wyvrn-cloud/didcomm?rev=0ac5d70ece2e100cb48e0b8a1e469d55283e7794#0ac5d70ece2e100cb48e0b8a1e469d55283e7794"
 dependencies = [
  "multibase",
  "thiserror 1.0.69",
@@ -1291,7 +1291,7 @@ dependencies = [
 [[package]]
 name = "didcomm-quickstart"
 version = "0.0.1"
-source = "git+https://github.com/wyvrn-cloud/didcomm?rev=dca872b7b21b85a95d980a752cb3fc76a1a046f2#dca872b7b21b85a95d980a752cb3fc76a1a046f2"
+source = "git+https://github.com/wyvrn-cloud/didcomm?rev=0ac5d70ece2e100cb48e0b8a1e469d55283e7794#0ac5d70ece2e100cb48e0b8a1e469d55283e7794"
 dependencies = [
  "askar-crypto",
  "didcomm-core",
@@ -1310,7 +1310,7 @@ dependencies = [
 [[package]]
 name = "didcomm-resolver-jwk"
 version = "0.0.1"
-source = "git+https://github.com/wyvrn-cloud/didcomm?rev=dca872b7b21b85a95d980a752cb3fc76a1a046f2#dca872b7b21b85a95d980a752cb3fc76a1a046f2"
+source = "git+https://github.com/wyvrn-cloud/didcomm?rev=0ac5d70ece2e100cb48e0b8a1e469d55283e7794#0ac5d70ece2e100cb48e0b8a1e469d55283e7794"
 dependencies = [
  "async-trait",
  "didcomm-core",
@@ -1322,7 +1322,7 @@ dependencies = [
 [[package]]
 name = "didcomm-resolver-key"
 version = "0.0.1"
-source = "git+https://github.com/wyvrn-cloud/didcomm?rev=dca872b7b21b85a95d980a752cb3fc76a1a046f2#dca872b7b21b85a95d980a752cb3fc76a1a046f2"
+source = "git+https://github.com/wyvrn-cloud/didcomm?rev=0ac5d70ece2e100cb48e0b8a1e469d55283e7794#0ac5d70ece2e100cb48e0b8a1e469d55283e7794"
 dependencies = [
  "async-trait",
  "didcomm-core",
@@ -1334,7 +1334,7 @@ dependencies = [
 [[package]]
 name = "didcomm-resolver-peer"
 version = "0.0.1"
-source = "git+https://github.com/wyvrn-cloud/didcomm?rev=dca872b7b21b85a95d980a752cb3fc76a1a046f2#dca872b7b21b85a95d980a752cb3fc76a1a046f2"
+source = "git+https://github.com/wyvrn-cloud/didcomm?rev=0ac5d70ece2e100cb48e0b8a1e469d55283e7794#0ac5d70ece2e100cb48e0b8a1e469d55283e7794"
 dependencies = [
  "async-trait",
  "didcomm-core",
@@ -1347,10 +1347,11 @@ dependencies = [
 [[package]]
 name = "didcomm-resolver-web"
 version = "0.0.1"
-source = "git+https://github.com/wyvrn-cloud/didcomm?rev=dca872b7b21b85a95d980a752cb3fc76a1a046f2#dca872b7b21b85a95d980a752cb3fc76a1a046f2"
+source = "git+https://github.com/wyvrn-cloud/didcomm?rev=0ac5d70ece2e100cb48e0b8a1e469d55283e7794#0ac5d70ece2e100cb48e0b8a1e469d55283e7794"
 dependencies = [
  "async-trait",
  "didcomm-core",
+ "didwebvh-rs",
  "js-sys",
  "reqwest",
  "serde_json",
@@ -1360,7 +1361,7 @@ dependencies = [
 [[package]]
 name = "didcomm-resolver-webvh"
 version = "0.0.1"
-source = "git+https://github.com/wyvrn-cloud/didcomm?rev=dca872b7b21b85a95d980a752cb3fc76a1a046f2#dca872b7b21b85a95d980a752cb3fc76a1a046f2"
+source = "git+https://github.com/wyvrn-cloud/didcomm?rev=0ac5d70ece2e100cb48e0b8a1e469d55283e7794#0ac5d70ece2e100cb48e0b8a1e469d55283e7794"
 dependencies = [
  "async-trait",
  "didcomm-core",
@@ -1374,7 +1375,7 @@ dependencies = [
 [[package]]
 name = "didcomm-v1"
 version = "0.0.1"
-source = "git+https://github.com/wyvrn-cloud/didcomm?rev=dca872b7b21b85a95d980a752cb3fc76a1a046f2#dca872b7b21b85a95d980a752cb3fc76a1a046f2"
+source = "git+https://github.com/wyvrn-cloud/didcomm?rev=0ac5d70ece2e100cb48e0b8a1e469d55283e7794#0ac5d70ece2e100cb48e0b8a1e469d55283e7794"
 dependencies = [
  "askar-crypto",
  "didcomm-core",
