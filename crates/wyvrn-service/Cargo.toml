@@ -11,6 +11,9 @@ publish.workspace = true
 didcomm-agent = { workspace = true }
 didcomm-core = { workspace = true }
 didcomm-crypto-askar = { workspace = true }
+# The key a message was opened with, as the library found it (named.rs).
+didcomm-diddoc = { workspace = true }
+async-trait = { workspace = true }
 wyvrn-hosted-did = { workspace = true }
 chrono = { workspace = true }
 anyhow = { workspace = true }
@@ -33,4 +36,3 @@ hkdf = "0.12"
 
 [dev-dependencies]
 didcomm-resolver-peer = { workspace = true }
-async-trait = { workspace = true }

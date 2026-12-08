@@ -52,17 +52,14 @@ pub async fn receive<S: Service>(service: Arc<S>, body: Bytes) -> Response {
     tracing::debug!(sender = ?received.sender, message_type = received.message_type(), "received");
     // Which key it was authenticated with: `receive` says whose, and a service
     // that decides by the key (not every key of a DID is the same party's word)
-    // needs to know which. Opened a second time to learn it; the first already
-    // established that it opens.
-    let sender_kid = match crate::fetch_budget::charged(client, agent.messaging().unpack_verified(&body)).await {
-        Ok(unpacked) => unpacked.sender_kid,
-        Err(_) => None,
-    };
-    if service.requires_authcrypt() && sender_kid.is_none() {
+    // needs to know which, and the key itself as it was decrypted with (SVC-R1).
+    // Opened a second time to learn it; the first already established that it opens.
+    let opened = crate::fetch_budget::charged(client, crate::named::opened(agent.messaging(), &body)).await;
+    if service.requires_authcrypt() && opened.kid.is_none() {
         // There is nobody to answer in DIDComm: say it where the sender will see it.
         return (StatusCode::FORBIDDEN, "this service only takes messages their sender has authenticated (authcrypt)").into_response();
     }
-    let incoming = Incoming { received: &received, sender_kid };
+    let incoming = Incoming { received: &received, sender_kid: opened.kid, sender_key: opened.key };
     // Asked for on this connection, the reply is the response: packed, not sent,
     // with any bytes kept beside it packed as they are.
     if received.wants_reply_on_connection() {

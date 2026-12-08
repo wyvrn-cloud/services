@@ -62,6 +62,11 @@ pub struct Incoming<'a> {
     /// endpoint or carried by a mediator: a mediator hands on the sender's sealed
     /// message, and it is opened here either way.
     pub sender_kid: Option<String>,
+    /// The key itself (multibase) that `sender_kid` named when the message was
+    /// opened: the one it was decrypted with, so the sender holds it. What decides
+    /// by key decides by this, never by looking the sender's document up again
+    /// (security review 2026-12 (re-review), SVC-R1: [`named::opened`]).
+    pub sender_key: Option<String>,
 }
 
 /// A service, as the plumbing here sees it: an agent, and what it answers.

@@ -47,11 +47,12 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Whether `sender` (writing with `kid`) is one of `STICKERS_ADMINS`: by DID,
-    /// or by the key of a public address's holder.
-    pub async fn is_admin(&self, sender: &str, kid: Option<&str>) -> bool {
+    /// Whether `sender` (writing with `key`, the one its message was decrypted
+    /// with) is one of `STICKERS_ADMINS`: by DID, or by the key of a public
+    /// address's holder.
+    pub async fn is_admin(&self, sender: &str, key: Option<&str>) -> bool {
         let admins = &self.processor.config.admins;
-        admins.iter().any(|did| did == sender) || named::holder_among(self.resolver.as_ref(), admins, sender, kid).await.is_some()
+        admins.iter().any(|did| did == sender) || named::holder_among(self.resolver.as_ref(), admins, sender, key).await.is_some()
     }
 }
 
@@ -111,7 +112,7 @@ impl Service for StickerService {
         // own (to an admin), and a message about one goes to them.
         if received.message_type().starts_with(PIURI) {
             let admin = &self.0.admin;
-            let is_admin = self.0.is_admin(sender, incoming.sender_kid.as_deref()).await;
+            let is_admin = self.0.is_admin(sender, incoming.sender_key.as_deref()).await;
             if received.message_type().ends_with("/discover") {
                 if let Some(Ok((kind, mut body))) = self.0.processor.handle(sender, &received.message, now()) {
                     let listed = admin.listed(self.0.as_ref(), is_admin, &received.message["body"]);

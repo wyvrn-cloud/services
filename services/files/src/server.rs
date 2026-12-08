@@ -87,10 +87,10 @@ async fn rotation(state: &AppState, received: &Received, sender: &str) -> Option
     }
 }
 
-/// Whether `sender` (writing with `kid`) is among `named`: by DID, or by the key
-/// of a public address's holder.
-async fn among(state: &AppState, named: &[String], sender: &str, kid: Option<&str>) -> bool {
-    named.iter().any(|did| did == sender) || named::holder_among(state.resolver.as_ref(), named, sender, kid).await.is_some()
+/// Whether `sender` (writing with `key`, the one its message was decrypted with)
+/// is among `named`: by DID, or by the key of a public address's holder.
+async fn among(state: &AppState, named: &[String], sender: &str, key: Option<&str>) -> bool {
+    named.iter().any(|did| did == sender) || named::holder_among(state.resolver.as_ref(), named, sender, key).await.is_some()
 }
 
 impl AppState {
@@ -99,8 +99,8 @@ impl AppState {
         Ok(self.host.store.policy()?.unwrap_or_else(|| Policy::from_config(&self.host.config)))
     }
 
-    pub async fn is_admin(&self, sender: &str, kid: Option<&str>) -> bool {
-        among(self, &self.host.config.admins, sender, kid).await
+    pub async fn is_admin(&self, sender: &str, key: Option<&str>) -> bool {
+        among(self, &self.host.config.admins, sender, key).await
     }
 }
 
@@ -116,14 +116,14 @@ enum Access {
 /// Whether `sender` may put files here, as the rules stand at `now`: an admin; an
 /// uploader the settings name or the service knows and hasn't blocked; or, with
 /// sign-up open and not locked down, anyone, who becomes an uploader by asking.
-async fn access(state: &AppState, sender: &str, kid: Option<&str>, now: i64) -> anyhow::Result<Access> {
+async fn access(state: &AppState, sender: &str, key: Option<&str>, now: i64) -> anyhow::Result<Access> {
     let policy = state.policy()?;
-    let admin = state.is_admin(sender, kid).await;
+    let admin = state.is_admin(sender, key).await;
     let known = state.host.store.uploader(sender)?;
     if known.as_ref().is_some_and(|uploader| uploader.blocked) && !admin {
         return Ok(Access::Refused(Refusal::not_allowed()));
     }
-    let in_settings = among(state, &state.host.config.uploaders, sender, kid).await;
+    let in_settings = among(state, &state.host.config.uploaders, sender, key).await;
     if !admin && known.is_none() && !in_settings {
         if policy.locked && policy.open {
             return Ok(Access::Refused(Refusal::closed()));
@@ -145,7 +145,7 @@ async fn access(state: &AppState, sender: &str, kid: Option<&str>, now: i64) -> 
 
 /// Keeps the name a profile gives, for an uploader, or for someone who could
 /// become one: what tells an anonymous uploader from one with a name.
-async fn take_profile(state: &AppState, received: &Received, sender: &str, kid: Option<&str>, now: i64) -> anyhow::Result<()> {
+async fn take_profile(state: &AppState, received: &Received, sender: &str, key: Option<&str>, now: i64) -> anyhow::Result<()> {
     let profile = &received.message["body"]["profile"];
     let Some(name) = profile["displayName"].as_str().map(str::trim).filter(|name| !name.is_empty()) else {
         return Ok(());
@@ -156,8 +156,8 @@ async fn take_profile(state: &AppState, received: &Received, sender: &str, kid: 
         Some(known) => Uploader { name: Some(name), ..known },
         None => {
             let policy = state.policy()?;
-            let admin = state.is_admin(sender, kid).await;
-            let in_settings = among(state, &state.host.config.uploaders, sender, kid).await;
+            let admin = state.is_admin(sender, key).await;
+            let in_settings = among(state, &state.host.config.uploaders, sender, key).await;
             if !admin && !in_settings && (!policy.open || policy.locked) {
                 return Ok(());
             }
@@ -194,13 +194,13 @@ impl Service for FilesService {
         if let Some(reply) = self.0.agent.auto_reply(received) {
             return Ok(Some(reply));
         }
-        let kid = incoming.sender_kid.as_deref();
+        let key = incoming.sender_key.as_deref();
         if received.message_type() == PROFILE {
-            take_profile(&self.0, received, sender, kid, now()).await?;
+            take_profile(&self.0, received, sender, key, now()).await?;
             return Ok(None);
         }
         if received.message_type().starts_with(wyvrn_service::admin::PIURI) {
-            let is_admin = self.0.is_admin(sender, kid).await;
+            let is_admin = self.0.is_admin(sender, key).await;
             return Ok(self.0.admin.handle(self.0.as_ref(), is_admin, sender, &received.message, now()).map(|answer| match answer {
                 Ok((kind, body)) => received.reply(&kind, body),
                 Err(refusal) => received.reply(&format!("{}/problem-report", wyvrn_service::admin::PIURI), refusal.body()),
@@ -209,7 +209,7 @@ impl Service for FilesService {
         if !received.message_type().starts_with(PIURI) {
             return Ok(None);
         }
-        let answer = match access(&self.0, sender, kid, now()).await? {
+        let answer = match access(&self.0, sender, key, now()).await? {
             Access::Uploader(limits) => self.0.host.handle(sender, &limits, &self.0.policy()?, &received.message, now()),
             Access::Refused(refusal) => Some(Err(refusal)),
             Access::Anonymous => {

@@ -169,8 +169,9 @@ async fn connection(state: Arc<AppState>, socket: WebSocket, client: Option<std:
                 continue;
             }
         };
-        let Ok(unpacked) = wyvrn_service::fetch_budget::charged(client, state.agent.messaging().unpack_verified(&bytes)).await else { continue };
-        let (Some(sender), Some(sender_kid)) = (received.sender.clone(), unpacked.sender_kid) else {
+        // Who authenticated it, and the key it was decrypted with (SVC-R1).
+        let opened = wyvrn_service::fetch_budget::charged(client, wyvrn_service::named::opened(state.agent.messaging(), &bytes)).await;
+        let (Some(sender), Some(sender_kid)) = (received.sender.clone(), opened.kid) else {
             tracing::debug!("a frame nobody authenticated");
             continue;
         };
@@ -186,7 +187,7 @@ async fn connection(state: Arc<AppState>, socket: WebSocket, client: Option<std:
                 }
                 None
             }
-            _ => service.answer(&Incoming { received: &received, sender_kid: Some(sender_kid) }).await.unwrap_or_else(|error| {
+            _ => service.answer(&Incoming { received: &received, sender_kid: Some(sender_kid), sender_key: opened.key.clone() }).await.unwrap_or_else(|error| {
                 tracing::warn!(%error, "couldn't answer");
                 None
             }),

@@ -155,16 +155,14 @@ pub async fn deliver<S: Service>(service: &Arc<S>, packed: &[u8]) {
     if let Some(headers) = received.message.as_object_mut() {
         headers.remove("return_route");
     }
-    let sender_kid = match agent.messaging().unpack_verified(packed).await {
-        Ok(unpacked) => unpacked.sender_kid,
-        Err(_) => None,
-    };
+    // Who authenticated it, and the key it was decrypted with (SVC-R1).
+    let opened = crate::named::opened(agent.messaging(), packed).await;
     tracing::debug!(sender = ?received.sender, message_type = received.message_type(), "picked up");
-    if service.requires_authcrypt() && sender_kid.is_none() {
+    if service.requires_authcrypt() && opened.kid.is_none() {
         tracing::debug!(message_type = received.message_type(), "dropped a message nobody authenticated");
         return;
     }
-    match service.answer(&Incoming { received: &received, sender_kid }).await {
+    match service.answer(&Incoming { received: &received, sender_kid: opened.kid, sender_key: opened.key }).await {
         Ok(Some(reply)) => {
             if let Err(e) = agent.respond(&received, &reply).await {
                 tracing::warn!(error = %e, "couldn't deliver reply");

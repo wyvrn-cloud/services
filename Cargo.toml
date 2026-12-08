@@ -23,6 +23,7 @@ wyvrn-hosted-did = { path = "crates/wyvrn-hosted-did" }
 didcomm-agent = { git = "https://github.com/wyvrn-cloud/didcomm", rev = "dca872b7b21b85a95d980a752cb3fc76a1a046f2" }
 didcomm-core = { git = "https://github.com/wyvrn-cloud/didcomm", rev = "dca872b7b21b85a95d980a752cb3fc76a1a046f2" }
 didcomm-crypto-askar = { git = "https://github.com/wyvrn-cloud/didcomm", rev = "dca872b7b21b85a95d980a752cb3fc76a1a046f2" }
+didcomm-diddoc = { git = "https://github.com/wyvrn-cloud/didcomm", rev = "dca872b7b21b85a95d980a752cb3fc76a1a046f2" }
 didcomm-quickstart = { git = "https://github.com/wyvrn-cloud/didcomm", rev = "dca872b7b21b85a95d980a752cb3fc76a1a046f2" }
 didcomm-resolver-peer = { git = "https://github.com/wyvrn-cloud/didcomm", rev = "dca872b7b21b85a95d980a752cb3fc76a1a046f2" }
 didcomm-resolver-webvh = { git = "https://github.com/wyvrn-cloud/didcomm", rev = "dca872b7b21b85a95d980a752cb3fc76a1a046f2" }

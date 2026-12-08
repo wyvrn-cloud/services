@@ -652,7 +652,7 @@ impl Service for CommunityService {
             received.message = state.community.untold_dids_dropped(sender, &received.message)?;
         }
         received.message = state.community.unmasked_from(&received.message)?;
-        let reply = self.answer_unmasked(&Incoming { received: &received, sender_kid: incoming.sender_kid.clone() }).await?;
+        let reply = self.answer_unmasked(&Incoming { received: &received, sender_kid: incoming.sender_kid.clone(), sender_key: incoming.sender_key.clone() }).await?;
         match (reply, &received.sender) {
             (Some(reply), Some(sender)) => Ok(Some(state.community.masked_for(sender, &reply)?)),
             (reply, _) => Ok(reply),
@@ -685,7 +685,7 @@ impl CommunityService {
                 // Only from the DID pinged, or a key of its own document: an answer
                 // from anyone else who knew the ping's id is no answer.
                 if let Some(pinged) = web.sign_in.pinged(thid) {
-                    let from_it = sender == pinged || wyvrn_service::named::holder_among(state.resolver.as_ref(), std::slice::from_ref(&pinged), &sender, incoming.sender_kid.as_deref()).await.is_some();
+                    let from_it = sender == pinged || wyvrn_service::named::holder_among(state.resolver.as_ref(), std::slice::from_ref(&pinged), &sender, incoming.sender_key.as_deref()).await.is_some();
                     if from_it && web.sign_in.answered(thid) {
                         return Ok(None);
                     }
@@ -702,7 +702,9 @@ impl CommunityService {
         // account's DID: they are who it names, under the DID they write from.
         let store = &state.community.store;
         let config = &state.community.config;
-        let kid = incoming.sender_kid.as_deref();
+        // The key the message was decrypted with: who holds a named address is
+        // decided by it, not by the sender's document fetched again (SVC-R1).
+        let key = incoming.sender_key.as_deref();
         // A community that lets in only someone with a public address (WYV-62): a
         // join from a DID that names none, or none that names it back, is refused
         // before anything else is done with it. A ban then follows the address.
@@ -722,7 +724,7 @@ impl CommunityService {
             // counts (community/1.0's address_hosts): the resolver verified its log.
             let hosts = state.community.address_hosts()?;
             let named: Vec<String> = named.into_iter().filter(|address| crate::community::Community::address_at_listed_host(address, &hosts)).collect();
-            let Some(address) = wyvrn_service::named::holder_among(state.resolver.as_ref(), &named, &sender, kid).await.map(str::to_string) else {
+            let Some(address) = wyvrn_service::named::holder_among(state.resolver.as_ref(), &named, &sender, key).await.map(str::to_string) else {
                 let refused = crate::community::refuse(&received.message, "e.p.msg.address-required", "This Storm lets in only someone with a verified public address: set one up in Settings, Public address, then ask again.")?;
                 return Ok(refused.reply);
             };
@@ -737,11 +739,11 @@ impl CommunityService {
         if !store.is_superseded(&sender)? {
             let role = store.member(&sender)?.map(|member| member.role);
             if role != Some(crate::store::Role::Admin) {
-                if let Some(named) = wyvrn_service::named::holder_among(state.resolver.as_ref(), &config.admins, &sender, kid).await {
+                if let Some(named) = wyvrn_service::named::holder_among(state.resolver.as_ref(), &config.admins, &sender, key).await {
                     store.set_member(&sender, crate::store::Role::Admin, now())?;
                     tracing::info!(%sender, %named, "an admin named by their public address wrote, and is one under the DID they write from");
                 } else if role.is_none() && store.banned(&sender, now())?.is_none() {
-                    if let Some(named) = wyvrn_service::named::holder_among(state.resolver.as_ref(), &config.members, &sender, kid).await {
+                    if let Some(named) = wyvrn_service::named::holder_among(state.resolver.as_ref(), &config.members, &sender, key).await {
                         store.admit(&sender, crate::store::Role::Member, now())?;
                         tracing::info!(%sender, %named, "a member named by their public address wrote, and is let in under the DID they write from");
                     }
@@ -750,7 +752,7 @@ impl CommunityService {
             // An owner named by their public address: owner under the DID they
             // write from, kept so that it follows them when they move.
             let others = state.community.owners_named_by_address_besides(&sender)?;
-            if let Some(named) = wyvrn_service::named::holder_among(state.resolver.as_ref(), &others, &sender, kid).await {
+            if let Some(named) = wyvrn_service::named::holder_among(state.resolver.as_ref(), &others, &sender, key).await {
                 state.community.note_owner_holder(named, &sender)?;
                 tracing::info!(%sender, %named, "an owner named by their public address wrote, and is one under the DID they write from");
             }
@@ -841,7 +843,7 @@ impl CommunityService {
         let message = if received.message["type"] == community::PROFILE && received.message["body"]["profile"]["publicAddress"].is_string() {
             checked = received.message.clone();
             let address = checked["body"]["profile"]["publicAddress"].as_str().unwrap_or_default().to_string();
-            if wyvrn_service::named::holder_among(state.resolver.as_ref(), std::slice::from_ref(&address), &sender, kid).await.is_none() {
+            if wyvrn_service::named::holder_among(state.resolver.as_ref(), std::slice::from_ref(&address), &sender, key).await.is_none() {
                 if let Some(profile) = checked["body"]["profile"].as_object_mut() {
                     profile.remove("publicAddress");
                     profile.remove("linkedAccounts");
@@ -1409,8 +1411,9 @@ async fn live_connection(state: Arc<AppState>, socket: WebSocket, client: Option
         // DID documents fetched to open it are charged to the socket's address
         // (WYV-73); past its share the frame is dropped unopened.
         let Ok(mut received) = wyvrn_service::fetch_budget::charged(client, state.agent.receive(&bytes)).await else { continue };
-        let Ok(unpacked) = wyvrn_service::fetch_budget::charged(client, state.agent.messaging().unpack_verified(&bytes)).await else { continue };
-        let (Some(sender), Some(sender_kid)) = (received.sender.clone(), unpacked.sender_kid) else { continue };
+        // Who authenticated it, and the key it was decrypted with (SVC-R1).
+        let opened = wyvrn_service::fetch_budget::charged(client, wyvrn_service::named::opened(state.agent.messaging(), &bytes)).await;
+        let (Some(sender), Some(sender_kid)) = (received.sender.clone(), opened.kid) else { continue };
         // A move's messages: answered as over HTTPS, a piece's bytes raw beside its
         // answer in the one frame, and the socket never a member's (no presence, no
         // rooms, nothing pushed). One mover's socket; on a member's, ignored.
@@ -1484,7 +1487,7 @@ async fn live_connection(state: Arc<AppState>, socket: WebSocket, client: Option
                 None
             })
         } else {
-            service.answer(&Incoming { received: &received, sender_kid: Some(sender_kid) }).await.unwrap_or_else(|error| {
+            service.answer(&Incoming { received: &received, sender_kid: Some(sender_kid), sender_key: opened.key.clone() }).await.unwrap_or_else(|error| {
                 tracing::warn!(%error, "couldn't answer");
                 None
             })

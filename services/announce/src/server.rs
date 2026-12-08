@@ -241,12 +241,12 @@ impl Service for ChannelService {
     }
 
     async fn answer(&self, incoming: &Incoming<'_>) -> anyhow::Result<Option<Value>> {
-        answer(&self.0, incoming.received, incoming.sender_kid.as_deref()).await
+        answer(&self.0, incoming.received, incoming.sender_key.as_deref()).await
     }
 }
 
 /// Acts on one message, however it got here, and returns what to answer it with.
-async fn answer(state: &Arc<AppState>, received: &Received, sender_kid: Option<&str>) -> anyhow::Result<Option<Value>> {
+async fn answer(state: &Arc<AppState>, received: &Received, sender_key: Option<&str>) -> anyhow::Result<Option<Value>> {
     // Nothing is done for someone nobody vouches for: there is no one to answer.
     let Some(sender) = received.sender.clone() else {
         return Ok(None);
@@ -272,7 +272,7 @@ async fn answer(state: &Arc<AppState>, received: &Received, sender_kid: Option<&
     // account's DID: they are the admin, under the DID they write from.
     let known = state.channel.store.member(&sender)?.is_some_and(|member| member.role == crate::store::Role::Admin);
     if !known && !state.channel.store.is_superseded(&sender)? {
-        if let Some(named) = wyvrn_service::named::holder_among(state.resolver.as_ref(), &state.admins, &sender, sender_kid).await {
+        if let Some(named) = wyvrn_service::named::holder_among(state.resolver.as_ref(), &state.admins, &sender, sender_key).await {
             state.channel.store.set_role(&sender, crate::store::Role::Admin, now())?;
             tracing::info!(%sender, %named, "an admin named by their public address wrote, and is one under the DID they write from");
         }

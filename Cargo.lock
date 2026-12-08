@@ -5678,6 +5678,7 @@ dependencies = [
  "didcomm-agent",
  "didcomm-core",
  "didcomm-crypto-askar",
+ "didcomm-diddoc",
  "didcomm-resolver-peer",
  "hkdf 0.12.4",
  "mysql",

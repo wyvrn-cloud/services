@@ -42,11 +42,12 @@ pub fn build_agent(config: &Config, identity: Identity) -> anyhow::Result<(Agent
 }
 
 impl AppState {
-    /// Whether `sender` (with the key `kid`) is one of the host's admins: named by
-    /// their DID, or by a public address they hold.
-    pub async fn is_admin(&self, sender: &str, kid: Option<&str>) -> bool {
+    /// Whether `sender` (with `key`, the one its message was decrypted with) is
+    /// one of the host's admins: named by their DID, or by a public address they
+    /// hold.
+    pub async fn is_admin(&self, sender: &str, key: Option<&str>) -> bool {
         let admins = &self.host.config.host.admins;
-        admins.iter().any(|admin| admin == sender) || wyvrn_service::named::holder_among(self.resolver.as_ref(), admins, sender, kid).await.is_some()
+        admins.iter().any(|admin| admin == sender) || wyvrn_service::named::holder_among(self.resolver.as_ref(), admins, sender, key).await.is_some()
     }
 }
 
@@ -71,7 +72,7 @@ impl Service for HostService {
         if !received.message_type().starts_with(wyvrn_service::admin::PIURI) {
             return Ok(None);
         }
-        let is_admin = self.0.is_admin(sender, incoming.sender_kid.as_deref()).await;
+        let is_admin = self.0.is_admin(sender, incoming.sender_key.as_deref()).await;
         let message = &received.message;
         let open = crate::creating::ForAnyone(self.0.as_ref());
         // Asked what there is: the admin pages to an admin, and to anyone what anyone may.
