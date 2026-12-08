@@ -88,6 +88,20 @@ impl Files {
         Self::opened(item, attachment, bytes)
     }
 
+    /// A file named on its own, as a post's imported or bridged author's picture
+    /// is (`{ links, media_type, ciphering? }`: its first link here), opened with
+    /// its own key, if it is kept here and is at most `most` bytes.
+    pub async fn named(&self, file: &Value, most: u64) -> Carried {
+        let link = file["links"].as_array().and_then(|links| links.first()).and_then(Value::as_str).unwrap_or_default();
+        let Some(file_id) = link.strip_prefix(&self.host.download_url("")).filter(|id| !id.is_empty() && !id.contains('/')) else { return Carried::NotHere };
+        let Ok(stored) = self.host.stored(file_id, wyvrn_service::now()) else { return Carried::NotHere };
+        if stored.byte_count > most {
+            return Carried::NotHere;
+        }
+        let Ok(bytes) = self.host.store.read(&stored).await else { return Carried::NotHere };
+        Self::opened(file, file, bytes)
+    }
+
     /// As [`Files::carried`], read here and now: for work that answers nobody (the
     /// pictures of posts kept before their sizes were, measured: [`crate::picture_sizes::fill`]).
     pub fn carried_now(&self, extra: &Value, n: usize, most: u64) -> Carried {

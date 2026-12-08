@@ -110,11 +110,13 @@ struct Options<'a> {
     voice: bool,
     /// This machine counted like any client, not as a proxy beside the server.
     counted: bool,
+    /// Files kept by the community (in a directory of their own).
+    files: bool,
 }
 
 impl Default for Options<'_> {
     fn default() -> Self {
-        Self { name: "The Workshop", web_url: None, fresh: true, limit: 10_000, public: "chosen", voice: false, counted: false }
+        Self { name: "The Workshop", web_url: None, fresh: true, limit: 10_000, public: "chosen", voice: false, counted: false, files: false }
     }
 }
 
@@ -145,6 +147,9 @@ async fn start(options: Options<'_>) -> Running {
     }
     let mut community = Community::new(store, config.community.clone(), Some(wyvrn_service::profile::Kept::scratch().unwrap())).unwrap().with_voice(config.voice.clone());
     community.web_url = web.as_ref().map(|w| w.url.to_string());
+    if options.files {
+        community.files = Some(wyvrn_community::files::Files::scratch(&Default::default(), &url).unwrap());
+    }
     let mut state = AppState::new(agent, Default::default(), community, did_document, didcomm_quickstart::default_resolver());
     state.web = web;
     if options.counted {
@@ -1218,4 +1223,39 @@ async fn a_member_who_asks_is_a_member_on_the_web_and_a_copy_of_a_post_shows_onl
     let (_, page) = server.text(&format!("ch/{general}/general")).await;
     assert!(page.contains("in #general") && page.contains("We ship on Friday"), "{page}");
     assert!(!page.contains("stale copy") && !page.contains("1234") && !page.contains("Elsewhere's news"), "{page}");
+}
+
+#[tokio::test]
+async fn a_post_brought_in_from_elsewhere_shows_its_authors_picture_from_here() {
+    let server = start(Options { files: true, ..Options::default() }).await;
+    let (admin, _) = with_channels(&server).await;
+    let general = server.channel_id("general");
+    admin.community("update-channel", json!({ "channel": general, "web": { "public": true, "history": true } })).await;
+    let store = &server.state.community.store;
+    // An author from a Discord import, not a member here: their picture is a file
+    // the import kept, sealed, named in the post.
+    let png = base64::engine::general_purpose::STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==").unwrap();
+    let (sealed, ciphering) = wyvrn_community::discord_history::seal(&png);
+    let files = server.state.community.files.as_ref().unwrap();
+    let (_, link, hash) = files.keep_any("import:discord:1", "avatar.png", "image/png", &sealed, 1).unwrap();
+    store.admit("did:wyvrn:tmp:discord:572", Role::Member, 1).unwrap();
+    let author = store.member("did:wyvrn:tmp:discord:572").unwrap().unwrap();
+    let post = store.add_post(&general, "discord-1", "did you crack the screen?", &author, None, None, 10).unwrap();
+    let avatar = json!({ "links": [link], "hash": hash, "media_type": "image/png", "byte_count": sealed.len(), "ciphering": ciphering });
+    store.set_post_extra(&post.id, &json!({ "imported": { "from": "discord", "id": "1", "author": { "id": "572", "name": "winger", "avatar": avatar } } })).unwrap();
+
+    let (_, page) = server.text(&format!("ch/{general}/general")).await;
+    assert!(page.contains("<img src=\"../../a/discord-1\""), "{page}");
+    let picture = server.get("a/discord-1").await;
+    assert_eq!(picture.status(), 200);
+    assert_eq!(picture.headers()[header::CONTENT_TYPE], "image/png");
+    assert_eq!(picture.bytes().await.unwrap().to_vec(), png);
+    // Nothing for a post that carries none, nor one in a channel not shown.
+    let plain = say(&admin, &server, "general", "no picture here").await;
+    let id = plain["body"]["id"].as_str().unwrap_or_default().to_string();
+    assert_eq!(server.text(&format!("a/{id}")).await.0, 404);
+    let secret = server.channel_id("secret");
+    let hidden = store.add_post(&secret, "discord-2", "elsewhere", &author, None, None, 11).unwrap();
+    store.set_post_extra(&hidden.id, &json!({ "imported": { "author": { "avatar": avatar } } })).unwrap();
+    assert_eq!(server.text("a/discord-2").await.0, 404);
 }

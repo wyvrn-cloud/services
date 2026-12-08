@@ -51,6 +51,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/icon", get(icon))
         .route("/p/{token}", get(picture))
         .route("/media/{post}/{n}", get(media))
+        .route("/a/{post}", get(author_picture))
         .route("/x/{file}", get(outside_file))
         .route("/i/{name}", get(preview_picture))
 }
@@ -504,6 +505,12 @@ fn picture_href(state: &AppState, did: &str, root: &str) -> Option<String> {
     Some(format!("{root}p/{token}"))
 }
 
+/// The picture a post brought in from elsewhere carries for its author (an
+/// import's or a bridge's `author.avatar`, a file kept here), where it has one.
+fn carried_avatar(extra: &Value) -> Option<&Value> {
+    ["imported", "bridged"].into_iter().map(|from| &extra[from]["author"]["avatar"]).find(|avatar| avatar["links"].is_array())
+}
+
 /// A custom emoji written as Markdown (`![name](<pack>/<hash>.png)`): its name and address.
 fn custom_emoji(written: &str) -> Option<(String, String)> {
     let inner = written.strip_prefix("![")?;
@@ -586,7 +593,11 @@ fn post_view(state: &AppState, post: &Post, channel: &Channel, root: &str, focus
         anchor: format!("m{}", post.seq),
         href: format!("{ch}/m/{}", post.seq),
         initial: author.chars().next().map(|c| c.to_uppercase().collect()).unwrap_or_else(|| "?".into()),
-        picture: picture_href(state, &post.author_did, root),
+        // A member's own picture; else, for a post brought in from elsewhere (an
+        // import's or a bridge's author, never a member here), the one it carries.
+        picture: picture_href(state, &post.author_did, root).or_else(|| {
+            (carried_avatar(&extra).is_some() && !hidden_on_web(state, &post.author_did)).then(|| format!("{root}a/{}", url::form_urlencoded::byte_serialize(post.id.as_bytes()).collect::<String>()))
+        }),
         author,
         when: render::when(post.posted_at),
         iso: render::iso(post.posted_at),
@@ -1476,6 +1487,37 @@ async fn picture(State(state): State<Arc<AppState>>, Path(token): Path<String>) 
         None => nothing(),
     }
 }
+
+/// The author's picture a post brought in from elsewhere carries (above), for a
+/// post the viewer may read: opened as its media are.
+async fn author_picture(State(state): State<Arc<AppState>>, Path(post_id): Path<String>, headers: HeaderMap) -> Response {
+    if !page_on(&state.community.store) {
+        return nothing();
+    }
+    let viewer = Viewer::of(&state, &headers);
+    let Some(post) = state.community.store.post_by_id(&post_id).ok().flatten().filter(|p| !p.deleted && !in_private_thread(&state, p)) else { return nothing() };
+    let Some((_, since)) = visible_channel(&state, &viewer, &post.channel) else { return nothing() };
+    if !shows(&post, since) || hidden_on_web(&state, &post.author_did) {
+        return nothing();
+    }
+    let extra = post.extra.unwrap_or(Value::Null);
+    let (Some(avatar), Some(files)) = (carried_avatar(&extra), &state.community.files) else { return nothing() };
+    let crate::files::Carried::Opened { bytes, media_type, .. } = files.named(avatar, MAX_AVATAR_BYTES).await else { return nothing() };
+    if !media_type.starts_with("image/") || !inline_type(&media_type) {
+        return nothing();
+    }
+    let mut response = bytes.into_response();
+    let headers = response.headers_mut();
+    if let Ok(value) = HeaderValue::from_str(&media_type) {
+        headers.insert(header::CONTENT_TYPE, value);
+    }
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(if since.is_some() { "public, max-age=86400" } else { "private, max-age=3600" }));
+    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; sandbox"));
+    as_page(response)
+}
+
+/// The most an author's picture carried by a post may be.
+const MAX_AVATAR_BYTES: u64 = 8 * 1024 * 1024;
 
 /// A file a post carries, from the community's own store, opened with the key
 /// the post carries: for a post the viewer may read. Pictures, videos and sounds
