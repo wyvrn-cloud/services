@@ -33,3 +33,5 @@ futures-util = "0.3"
 url = "2"
 
 [dev-dependencies]
+# Calling the router directly, with a body that never ends (tests/files.rs).
+tower = { version = "0.5", features = ["util"] }

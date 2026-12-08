@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::{
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{DefaultBodyLimit, Path, Request, State},
     http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -285,12 +285,34 @@ async fn upload_standing(State(state): State<Arc<AppState>>, Path(id): Path<Stri
 }
 
 /// `PUT /u/<id>` with `Upload-Offset`: one chunk, appended if it is the next.
-async fn put_chunk(State(state): State<Arc<AppState>>, Path(id): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
+///
+/// Nothing of the body is read until it is known to be the next chunk of an
+/// upload in progress, and then no more than that upload has room for: a body
+/// read first would let anyone hold up to a chunk's worth of memory per request,
+/// for any id at all (security review 2026-12 (re-review), SVC-R2).
+async fn put_chunk(State(state): State<Arc<AppState>>, Path(id): Path<String>, headers: HeaderMap, body: Body) -> Response {
     let Some(offset) = headers.get("upload-offset").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok()) else {
         return (StatusCode::BAD_REQUEST, "Upload-Offset is missing or not a number").into_response();
     };
+    let file = match state.host.upload_in_progress(&id, now()) {
+        Ok(file) => file,
+        Err(error) => return fetch_response(error),
+    };
     let lock = state.upload_lock(&id);
     let _held = lock.lock().await;
+    let held = state.host.store.received(&id);
+    if offset != held {
+        return with_offset(StatusCode::CONFLICT, held);
+    }
+    let room = state.host.config.chunk_bytes.min(file.byte_count.saturating_sub(offset));
+    let length = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
+    if length.is_some_and(|length| length > room) {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    // Longer than it said, or than there is room for, or broken off: nothing is taken.
+    let Ok(body) = axum::body::to_bytes(body, room as usize).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
     // The append is a write of up to chunk_bytes: off the async threads.
     let outcome = tokio::task::spawn_blocking(move || state.host.put_chunk(&id, offset, &body, now())).await;
     match outcome {

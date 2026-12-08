@@ -275,3 +275,34 @@ async fn admins_alone_see_the_admin_pages_and_what_they_save_holds() {
     assert_eq!(removed["body"]["ui"][1]["text"], "Removed big.txt.");
     assert_eq!(state.host.store.file_count().unwrap(), 0);
 }
+
+/// A request body that sends a byte and then nothing more, ever: read, it never ends.
+fn endless() -> axum::body::Body {
+    let first = futures_util::stream::once(async { Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"x")) });
+    axum::body::Body::from_stream(futures_util::StreamExt::chain(first, futures_util::stream::pending()))
+}
+
+async fn put_endless(state: &Arc<AppState>, id: &str, offset: u64) -> axum::http::StatusCode {
+    use tower::ServiceExt;
+    let request = axum::http::Request::put(format!("/u/{id}")).header("Upload-Offset", offset.to_string()).body(endless()).unwrap();
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(5), server::router(state.clone()).oneshot(request)).await;
+    answer.expect("answered without reading the body").unwrap().status()
+}
+
+#[tokio::test]
+async fn a_chunk_for_no_upload_or_the_wrong_offset_is_refused_before_its_body_is_read() {
+    // security review 2026-12 (re-review), SVC-R2: the body was read whole (up to a
+    // chunk) before the id was looked at.
+    let alice = Agent::new(Identity::generate().unwrap()).unwrap();
+    let (service, state) = start_with(&alice.did(), "").await;
+    let alice = Uploader::new(alice, &service);
+    assert_eq!(put_endless(&state, "nothing-here", 0).await, 404);
+    assert_eq!(put_endless(&state, &"a".repeat(32), 0).await, 404);
+    let bytes = b"The quick brown fox jumps over the lazy dog.";
+    let granted = alice.upload("fox.txt", bytes).await;
+    let id = granted["body"]["file"].as_str().unwrap().to_string();
+    assert_eq!(put_endless(&state, &id, 8).await, 409);
+    // The next chunk is read, up to what the upload has room for.
+    let upload_url = granted["body"]["upload_url"].as_str().unwrap().to_string();
+    assert_eq!(alice.put(&upload_url, 0, &bytes[..8]).await.status(), 204);
+}
