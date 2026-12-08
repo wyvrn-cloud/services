@@ -2346,11 +2346,27 @@ impl Community {
                     return refuse(message, "e.p.trust.not-authorized", "A thread is started by someone who wrote in the replies it grows from.");
                 }
                 let name = line(&body["name"], MAX_THREAD_NAME);
-                if private {
-                    // Private before it is there, so nothing of it is ever told to anyone else.
-                    self.store.make_thread_private(&post.id, sender, now)?;
+                // A thread that has grown already stays as it is: asking again for a
+                // private one would take a public thread from everyone in it
+                // (security review 2026-12, STORM-1), and asking again for any one
+                // of a private thread changes nothing.
+                if let Some(grown) = self.store.thread(&post.id)? {
+                    if private {
+                        return refuse(message, "e.p.trust.not-authorized", "A thread has grown from this post already.");
+                    }
+                    if grown.private {
+                        return self.changed_answer(message, &post.id);
+                    }
                 }
-                self.store.add_thread(&post.id, &post.channel, name.as_deref(), sender, now)?;
+                if private {
+                    // Private as it is made (one lock), so nothing of it is ever told
+                    // to anyone else; and only if it is made here and now.
+                    if !self.store.add_private_thread(&post.id, &post.channel, name.as_deref(), sender, now)? {
+                        return refuse(message, "e.p.trust.not-authorized", "A thread has grown from this post already.");
+                    }
+                } else {
+                    self.store.add_thread(&post.id, &post.channel, name.as_deref(), sender, now)?;
+                }
                 // Whoever grew it follows it, and so does whoever wrote the post (a
                 // private one, only who started it: the rest are added to it).
                 self.store.follow_thread(sender, &post.id, true)?;

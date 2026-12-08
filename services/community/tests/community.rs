@@ -5084,6 +5084,33 @@ async fn a_private_thread_is_read_only_by_those_in_it_and_whoever_manages_thread
 }
 
 #[tokio::test]
+async fn a_public_thread_is_never_made_private_after_it_grew() {
+    // Security review 2026-12, STORM-1: asking for a private thread from a post a
+    // public thread grew from took that thread from everyone else in it.
+    let server = start_server("").await;
+    let (admin, ann, bob) = (Peer::start(&server).await, Peer::start(&server).await, Peer::start(&server).await);
+    server.admit(&[&admin, &ann, &bob]);
+    for peer in [&ann, &bob] {
+        peer.community("join", json!({})).await;
+    }
+    let channel = open_channel(&admin, "general").await;
+    ann.community("post", json!({ "channel": channel, "id": "root", "content": "Open to all" })).await;
+    assert_eq!(kind(&ann.community("create-thread", json!({ "to": { "id": "root" } })).await), "changed");
+    assert_eq!(kind(&ann.community("post", json!({ "channel": channel, "id": "t1", "content": "in the thread", "thread": "root" })).await), "posted");
+    // Bob answers the post, so he is in the conversation it grew from.
+    bob.community("post", json!({ "channel": channel, "content": "me too", "reply_to": { "id": "root", "author": ann.did() } })).await;
+    let taken = bob.community("create-thread", json!({ "to": { "id": "root" }, "private": true })).await;
+    assert_eq!(taken["body"]["code"], "e.p.trust.not-authorized", "{taken}");
+    assert!(!server.state.community.store.is_private_thread("root").unwrap());
+    // Ann still reads her thread; asking again for the public one changes nothing.
+    let read = ann.community("history-request", json!({ "channel": channel, "thread": "root" })).await;
+    assert_eq!(read["body"]["messages"][0]["content"], "in the thread", "{read}");
+    let again = bob.community("create-thread", json!({ "to": { "id": "root" } })).await;
+    assert_eq!(kind(&again), "changed", "{again}");
+    assert_ne!(again["body"]["grew"]["private"], true, "{again}");
+}
+
+#[tokio::test]
 async fn posting_in_threads_and_making_polls_are_permissions_of_their_own() {
     let server = start_server("").await;
     let (admin, member) = (Peer::start(&server).await, Peer::start(&server).await);

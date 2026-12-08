@@ -4247,12 +4247,20 @@ impl Store {
         Ok(self.db.lock().query_row("SELECT 1 FROM private_threads WHERE thread = ?1", params![id], |_| Ok(()))?.is_some())
     }
 
-    /// Makes the thread `id` private, with `by` in it.
-    pub fn make_thread_private(&self, id: &str, by: &str, now: i64) -> Result<()> {
+    /// Grows a private thread from the post `id`, with `by` in it. `false` if a
+    /// thread had grown from it already, which is left as it was: only a thread
+    /// made here and now is made private, under the one lock, so a public thread
+    /// others are in is never taken from them (security review 2026-12, STORM-1).
+    pub fn add_private_thread(&self, id: &str, channel: &str, name: Option<&str>, by: &str, now: i64) -> Result<bool> {
         let mut db = self.db.lock();
-        db.execute("INSERT OR IGNORE INTO private_threads (thread) VALUES (?1)", params![id])?;
-        db.execute("INSERT OR IGNORE INTO thread_members (thread, did, added_by, at) VALUES (?1, ?2, ?2, ?3)", params![id, by, now])?;
-        Ok(())
+        let made = db.execute("INSERT OR IGNORE INTO threads (id, channel, name, created_by, created_at) VALUES (?1, ?2, ?3, ?4, ?5)", params![id, channel, name, by, now])? > 0;
+        if made {
+            db.execute("INSERT OR IGNORE INTO private_threads (thread) VALUES (?1)", params![id])?;
+            db.execute("INSERT OR IGNORE INTO thread_members (thread, did, added_by, at) VALUES (?1, ?2, ?2, ?3)", params![id, by, now])?;
+            Self::touch(&mut db, id)?;
+            Self::forget_sections(&mut db, channel)?;
+        }
+        Ok(made)
     }
 
     /// Whether `did` is in the private thread `id`.
