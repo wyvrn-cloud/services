@@ -458,7 +458,19 @@ pub type OpenPages = std::sync::Mutex<HashMap<String, HashMap<String, i64>>>;
 /// are `wiki_versions`'s, `updates` every change in order. Each line of the page
 /// now, with the version (number, time, sender) it is from.
 pub fn blame<'v>(versions: &'v [(i64, i64, String)], updates: &[(i64, Vec<u8>)]) -> Vec<(String, Option<&'v (i64, i64, String)>)> {
-    use similar::{capture_diff_slices, Algorithm, DiffOp};
+    blame_until(versions, updates, std::time::Instant::now() + BLAME_TIME)
+}
+
+/// How long working out a page's blame may take. Diffing is O((N+M)·D), and a
+/// page's history has no end, so a member writing many long, wholly different
+/// versions could hold a runtime thread for minutes (security review 2026-12,
+/// STORM-4). Past it, each diff left takes the quick way: what isn't the same at
+/// the start and the end is the new version's.
+const BLAME_TIME: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `blame`, with diffing cut short at `deadline`.
+fn blame_until<'v>(versions: &'v [(i64, i64, String)], updates: &[(i64, Vec<u8>)], deadline: std::time::Instant) -> Vec<(String, Option<&'v (i64, i64, String)>)> {
+    use similar::{capture_diff_slices_deadline, Algorithm, DiffOp};
     let doc = Doc::new();
     let mut lines: Vec<(String, Option<&(i64, i64, String)>)> = Vec::new();
     let mut next = versions.iter().peekable();
@@ -475,7 +487,7 @@ pub fn blame<'v>(versions: &'v [(i64, i64, String)], updates: &[(i64, Vec<u8>)])
         let new: Vec<&str> = text.split('\n').collect();
         let old: Vec<&str> = lines.iter().map(|(line, _)| line.as_str()).collect();
         let mut blamed: Vec<(String, Option<&(i64, i64, String)>)> = Vec::with_capacity(new.len());
-        for op in capture_diff_slices(Algorithm::Myers, &old, &new) {
+        for op in capture_diff_slices_deadline(Algorithm::Myers, &old, &new, Some(deadline)) {
             match op {
                 DiffOp::Equal { old_index, new_index, len } => {
                     for i in 0..len {
@@ -538,6 +550,25 @@ mod tests {
         doc.transact_mut().apply_update(Update::decode_v1(&back).unwrap()).unwrap();
         assert_eq!(text_of(&doc), "# Rules\nBe kind");
         assert_eq!(Update::decode_v1(&back).unwrap().state_vector().iter().map(|(c, _)| c.get()).collect::<Vec<_>>(), vec![3]);
+    }
+
+    #[test]
+    fn blame_past_its_time_stops_diffing_line_by_line() {
+        // Security review 2026-12, STORM-4: diffing every version of a page had no
+        // bound. Past the deadline, a version's lines between what is the same at
+        // the start and the end are all its own, without looking further: the
+        // middle line kept is credited to it too.
+        let first = encoded(&page(&["top", "x", "kept", "y"]));
+        let one = Doc::with_client_id(1);
+        one.transact_mut().apply_update(Update::decode_v1(&first).unwrap()).unwrap();
+        let second = saying(&one, "top\na\nkept\nb");
+        let versions = vec![(1, 100, "bob".to_string()), (2, 200, "yuki".to_string())];
+        let updates = vec![(1, first), (2, second)];
+        let by = |blamed: Vec<(String, Option<&(i64, i64, String)>)>| blamed.into_iter().map(|(text, by)| (text, by.map(|v| v.0))).collect::<Vec<_>>();
+        let in_time = by(blame(&versions, &updates));
+        assert_eq!(in_time[2], ("kept".to_string(), Some(1)), "{in_time:?}");
+        let late = by(blame_until(&versions, &updates, std::time::Instant::now()));
+        assert_eq!(late, [("top", Some(1)), ("a", Some(2)), ("kept", Some(2)), ("b", Some(2))].map(|(t, v)| (t.to_string(), v)));
     }
 
     #[test]
