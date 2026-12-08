@@ -1326,3 +1326,122 @@ async fn new_names_go_in_a_namespace_and_community_names_are_for_community_serve
     member.agent = start_service(didcomm_agent::Features::standard().with_protocol("https://wyvrn.app/community/1.0", &["member"])).await;
     refused_with(&member.reserve().await, "e.p.msg.wrong-kind");
 }
+
+#[tokio::test]
+async fn a_hold_is_not_renewed_and_a_name_nobody_published_under_cools_off() {
+    // Security review 2026-12, HOST-1: the same claimant renewed its 600 s hold for
+    // ever, and new keys kept it going, without ever publishing.
+    let host = start_host_with(&[], "hold_seconds = 3\nhold_cooldown_seconds = 3\n").await;
+    let mut eve = Holder::new(&host, "gaming");
+    let first = eve.reserve().await;
+    assert_eq!(kind(&first), "reservation", "{first}");
+    // Asked again a second later, the hold runs out when it was to.
+    next_second().await;
+    assert_eq!(eve.reserve().await["body"]["expires_time"], first["body"]["expires_time"]);
+    // Moved to another name and back, it is not hers again: it cools off from when
+    // her hold was to run out.
+    let until = first["body"]["expires_time"].as_i64().unwrap() + 3;
+    assert_eq!(kind(&eve.ask("reserve", json!({ "name": "other" }), None).await), "reservation");
+    assert_eq!(refused_with(&eve.reserve().await, "e.p.msg.name-taken")["body"]["args"], json!([until.to_string()]));
+
+    // Run out with nothing published: nobody holds it again for a while, neither
+    // Eve nor a new key of hers, nor can she publish under it.
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    assert_eq!(refused_with(&eve.reserve().await, "e.p.msg.name-taken")["body"]["args"], json!([until.to_string()]));
+    refused_with(&Holder::new(&host, "gaming").reserve().await, "e.p.msg.name-taken");
+    eve.write_first_entry().await;
+    refused_with(&eve.publish(0, None).await, "e.p.msg.not-held");
+    assert_eq!(eve.ask("status-request", json!({ "name": "gaming" }), None).await["body"]["state"], "held");
+
+    // Once that is over, it is free: first come, as before.
+    tokio::time::sleep(std::time::Duration::from_millis(3100)).await;
+    let mut alice = Holder::new(&host, "gaming");
+    alice.register().await;
+    // A name published under doesn't cool off: what was held is now hers.
+    assert_eq!(alice.ask("status-request", json!({ "name": "gaming" }), None).await["body"]["state"], "published");
+}
+
+#[tokio::test]
+async fn a_storm_name_whose_did_stops_answering_lapses_after_its_days_and_one_that_comes_back_doesnt() {
+    // Security review 2026-12, HOST-1: a published community: name stayed whoever's
+    // published it, answering or not.
+    let host = start_host_with(&[], "open_namespaces = [\"user\", \"community\"]\nlapse_after_days = 30\n").await;
+    let server = || didcomm_agent::Features::standard().with_protocol("https://wyvrn.app/community/1.0", &["server"]);
+    let mut storms = Vec::new();
+    for name in ["community:steady", "community:gaming", "community:napping"] {
+        let mut storm = Holder::new(&host, name);
+        storm.agent = start_service(server()).await;
+        storm.register().await;
+        storms.push(storm);
+    }
+    let mut alice = Holder::new(&host, "user:alice");
+    alice.register().await;
+    let (steady, napping) = (storms[0].did(), storms[2].did());
+
+    // What answers on a day: `steady` always, `napping` as said, `gaming` never.
+    // A person's name is never asked.
+    let check = |day: i64, napping_answers: bool| {
+        let (host, steady, napping, alice) = (&host, steady.clone(), napping.clone(), alice.did());
+        async move {
+            host.state
+                .host
+                .lapse_unanswered(1_800_000_000 + day * DAY, |did, kind| {
+                    assert_ne!(did, alice, "a user: name is asked");
+                    assert_eq!((kind.protocol.as_str(), kind.role.as_str()), ("https://wyvrn.app/community/1.0", "server"));
+                    let answers = did == steady || (did == napping && napping_answers);
+                    async move { answers }
+                })
+                .await
+                .unwrap()
+        }
+    };
+    let since = |name: &str| host.state.host.store.get(name).unwrap().unwrap().unanswered_since;
+
+    assert!(check(0, false).await.is_empty());
+    assert_eq!((since("community:gaming"), since("community:napping")), (Some(1_800_000_000), Some(1_800_000_000)));
+    // `napping` is back on day 20: as though it had never been away.
+    assert!(check(20, true).await.is_empty());
+    assert_eq!(since("community:napping"), None);
+    assert!(check(29, false).await.is_empty());
+    assert_eq!(fetch(&host, "community/gaming/did.jsonl").await.status(), 200);
+
+    // A day on which nothing answers is the host's own trouble: nothing counts.
+    let nothing = host.state.host.lapse_unanswered(1_800_000_000 + 40 * DAY, |_, _| async { false }).await.unwrap();
+    assert!(nothing.is_empty());
+    assert_eq!(fetch(&host, "community/gaming/did.jsonl").await.status(), 200);
+
+    // Thirty days without an answer: `gaming` lapses. Its log is no longer served,
+    // and the name is anyone's (any community server's) again.
+    assert_eq!(check(30, false).await, ["community:gaming"]);
+    for file in ["did.jsonl", "did.json", "did-witness.json"] {
+        assert_eq!(fetch(&host, &format!("community/gaming/{file}")).await.status(), 404);
+    }
+    assert_eq!(alice.ask("status-request", json!({ "name": "community:gaming" }), None).await["body"]["state"], "free");
+    let mut next = Holder::new(&host, "community:gaming");
+    next.agent = start_service(server()).await;
+    next.register().await;
+    // `napping`, quiet again since day 29, isn't yet; nor are those that answer.
+    assert!(check(50, false).await.is_empty());
+    for name in ["community:steady", "community:napping", "user:alice"] {
+        assert_eq!(fetch(&host, &format!("{}/did.jsonl", name.replace(':', "/"))).await.status(), 200, "{name}");
+    }
+}
+
+#[test]
+fn a_store_from_before_lapses_is_given_their_column() {
+    let dir = std::env::temp_dir().join(format!("wyvrn-did-host-lapse-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let location = wyvrn_service::db::Location::Sqlite(dir.join("did-host.sqlite"));
+    drop(Store::open(&location).unwrap());
+    {
+        let db = wyvrn_service::db::Db::open(&location, &wyvrn_service::db::Schema { sqlite: "", mysql: "" }, "did-host").unwrap();
+        db.lock().execute("ALTER TABLE names DROP COLUMN unanswered_since", wyvrn_service::params![]).unwrap();
+    }
+    let store = Store::open(&location).unwrap();
+    store.hold("community:x", &["z6LSa".to_string()], 1).unwrap();
+    store.unanswered("community:x", 5).unwrap();
+    assert_eq!(store.get("community:x").unwrap().unwrap().unanswered_since, Some(5));
+    drop(store);
+    Store::open(&location).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}

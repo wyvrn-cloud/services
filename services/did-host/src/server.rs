@@ -222,6 +222,20 @@ fn whois_picture(state: &AppState, did_path: &str, file: &str) -> Response {
     response
 }
 
+/// How often the host asks the DIDs under names held for a kind whether they still are.
+const LAPSE_CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Frees, once a day, the names whose DID has stopped answering as the kind their
+/// namespace is held for (did-hosting/1.0, "Names that lapse").
+pub async fn run_lapse_checks(state: Arc<AppState>) {
+    loop {
+        if let Err(error) = state.host.check_lapses(now(), &state.agent).await {
+            tracing::warn!(%error, "checking for names that lapse failed");
+        }
+        tokio::time::sleep(LAPSE_CHECK_EVERY).await;
+    }
+}
+
 /// Asks holders the host hasn't heard from in a long while whether they are still
 /// there, and marks the names of those that don't answer `stale` -- which changes
 /// nothing for anyone resolving them, and lets an admin free them.

@@ -57,6 +57,9 @@ pub struct Record {
     /// When the holder was last heard from, and when it was last asked.
     pub heard_at: i64,
     pub asked_at: Option<i64>,
+    /// Since when its DID hasn't answered as the kind its namespace is held for
+    /// (did-hosting/1.0, "Names that lapse"); `None` while it answers.
+    pub unanswered_since: Option<i64>,
 }
 
 /// An entry held back (did-hosting/1.0, "The host as a witness"): checked, and
@@ -94,7 +97,7 @@ pub struct Store {
 const PENDING_COLUMNS: &str =
     "name, version_id, after_version, entries, did, log, web_document, holder_keys, all_keys, proven, deactivated, accepted_at, publish_at, soon_sent";
 
-const COLUMNS: &str = "name, published, reserved, assigned, hold_keys, hold_expires, did, version_id, log, web_document, holder_keys, whois, heard_at, asked_at";
+const COLUMNS: &str = "name, published, reserved, assigned, hold_keys, hold_expires, did, version_id, log, web_document, holder_keys, whois, heard_at, asked_at, unanswered_since";
 
 /// `keys` and `key` are words of MySQL's own, so they are always written quoted.
 const SQLITE: &str = r#"CREATE TABLE IF NOT EXISTS names (
@@ -111,7 +114,8 @@ const SQLITE: &str = r#"CREATE TABLE IF NOT EXISTS names (
         holder_keys TEXT NOT NULL DEFAULT '[]',
         whois BLOB,
         heard_at INTEGER NOT NULL DEFAULT 0,
-        asked_at INTEGER
+        asked_at INTEGER,
+        unanswered_since INTEGER
     );
     -- Every key any version of a hosted document has had, by name; and
     -- whether the name's holder has shown it holds it (a message
@@ -180,7 +184,8 @@ fn schema() -> Schema {
                 holder_keys TEXT NOT NULL,
                 whois MEDIUMBLOB,
                 heard_at BIGINT NOT NULL DEFAULT 0,
-                asked_at BIGINT
+                asked_at BIGINT,
+                unanswered_since BIGINT
             ) {MYSQL_TABLE};
             CREATE TABLE IF NOT EXISTS "keys" (
                 "key" VARCHAR(255) NOT NULL,
@@ -228,7 +233,19 @@ fn schema() -> Schema {
 
 impl Store {
     pub fn open(location: &Location) -> anyhow::Result<Self> {
-        Ok(Self { db: Db::open(location, &schema(), "did-host")? })
+        let store = Self { db: Db::open(location, &schema(), "did-host")? };
+        store.add_columns()?;
+        Ok(store)
+    }
+
+    /// `unanswered_since`, added to a store made before it (neither SQLite nor
+    /// MySQL 8 has `ADD COLUMN IF NOT EXISTS`, so "duplicate column" is taken as
+    /// its being there).
+    fn add_columns(&self) -> anyhow::Result<()> {
+        match self.db.lock().execute("ALTER TABLE names ADD COLUMN unanswered_since BIGINT", params![]) {
+            Err(error) if error.to_string().to_ascii_lowercase().contains("duplicate column") => Ok(()),
+            said => said.map(|_| ()).map_err(Into::into),
+        }
     }
 
     pub fn in_memory() -> anyhow::Result<Self> {
@@ -252,6 +269,7 @@ impl Store {
             whois: row.get(11)?,
             heard_at: row.get(12)?,
             asked_at: row.get(13)?,
+            unanswered_since: row.get(14)?,
         })
     }
 
@@ -267,10 +285,13 @@ impl Store {
     const ENSURE: &'static str = "INSERT OR IGNORE INTO names (name, hold_keys, holder_keys) VALUES (?1, '[]', '[]')";
 
     /// Holds `name` for whoever has `keys`, until `expires`. They hold nothing else.
+    /// A name they held before keeps when its hold was to run out: it can't be held
+    /// again until its cooling-off after that is over, so moving a hold away and
+    /// back doesn't renew it (security review 2026-12, HOST-1).
     pub fn hold(&self, name: &str, keys: &[String], expires: i64) -> anyhow::Result<()> {
         let mut db = self.db.lock();
         let keys = serde_json::to_string(keys)?;
-        db.execute("UPDATE names SET hold_keys = '[]', hold_expires = 0 WHERE hold_keys = ?1", params![keys])?;
+        db.execute("UPDATE names SET hold_keys = '[]' WHERE hold_keys = ?1 AND name <> ?2", params![keys, name])?;
         db.execute(Self::ENSURE, params![name])?;
         db.execute("UPDATE names SET hold_keys = ?2, hold_expires = ?3 WHERE name = ?1", params![name, keys, expires])?;
         Ok(())
@@ -387,6 +408,18 @@ impl Store {
 
     pub fn asked(&self, name: &str, now: i64) -> anyhow::Result<()> {
         self.db.lock().execute("UPDATE names SET asked_at = ?2 WHERE name = ?1", params![name, now])?;
+        Ok(())
+    }
+
+    /// `name`'s DID didn't answer as its kind: since `now`, unless since before.
+    pub fn unanswered(&self, name: &str, now: i64) -> anyhow::Result<()> {
+        self.db.lock().execute("UPDATE names SET unanswered_since = ?2 WHERE name = ?1 AND unanswered_since IS NULL", params![name, now])?;
+        Ok(())
+    }
+
+    /// `name`'s DID answered as its kind: whatever went unanswered before is forgotten.
+    pub fn answered(&self, name: &str) -> anyhow::Result<()> {
+        self.db.lock().execute("UPDATE names SET unanswered_since = NULL WHERE name = ?1", params![name])?;
         Ok(())
     }
 

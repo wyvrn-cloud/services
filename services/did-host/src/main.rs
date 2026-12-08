@@ -128,6 +128,7 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     let state = Arc::new(AppState { agent, host, did_document, admin: Default::default() });
     tokio::spawn(server::run_staleness_checks(state.clone()));
     tokio::spawn(server::run_pending(state.clone()));
+    tokio::spawn(server::run_lapse_checks(state.clone()));
     if let Some(mediator) = &config.mediator {
         let service = Arc::new(server::HostService(state.clone()));
         tokio::spawn(wyvrn_service::mediator::run_pickups(service, mediator.poll_every()));

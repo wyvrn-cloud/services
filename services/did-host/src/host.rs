@@ -278,9 +278,33 @@ impl Host {
             State::Held
         } else if record.is_some_and(|r| r.reserved) || self.reserved.covers(name) {
             State::Reserved
+        } else if self.cooling_off(record, now).is_some() {
+            // Held by nobody: its hold ran out with nothing published, and nobody
+            // holds it again until its cooling-off is over.
+            State::Held
         } else {
             State::Free
         }
+    }
+
+    /// Until when a name whose hold ran out (or was moved to another name) with
+    /// nothing published can't be held again, by anyone: one hold a name, with no
+    /// renewing it, by the same claimant or by new keys (security review 2026-12,
+    /// HOST-1). `None` once that is over, or if it was never held.
+    fn cooling_off(&self, record: Option<&Record>, now: i64) -> Option<i64> {
+        let record = record.filter(|r| r.published == Published::No && r.hold_expires > 0)?;
+        let until = record.hold_expires + self.config.hold_cooldown_seconds;
+        (now < until).then_some(until)
+    }
+
+    /// Whether `record` is held for `sender` now: a hold that hasn't run out.
+    fn held_for(record: Option<&Record>, sender: &Sender, now: i64) -> bool {
+        record.is_some_and(|r| r.hold_expires > now && sender.holds(&r.hold_keys))
+    }
+
+    /// The namespace `name` is in, if one is held for a kind of agent.
+    pub fn kind_of(&self, name: &Name) -> Option<&crate::config::Kind> {
+        (name.labels().len() > 1).then(|| self.config.kinds.get(name.labels()[0].as_str())).flatten()
     }
 
     /// Whether a free name may be claimed by `did`: in a namespace new names may be
@@ -363,11 +387,15 @@ impl Host {
                     return Ok(Err(refusal));
                 }
             }
-            State::Held => {
-                if !record.as_ref().is_some_and(|r| sender.holds(&r.hold_keys)) {
-                    return Ok(Err(Refusal::new("e.p.msg.name-taken", "Someone else is claiming that name right now.")));
-                }
+            State::Held if !Self::held_for(record.as_ref(), sender, now) => {
+                let someone_holds = record.as_ref().is_some_and(|r| !r.hold_keys.is_empty() && r.hold_expires > now);
+                return Ok(Err(match self.cooling_off(record.as_ref(), now).filter(|_| !someone_holds) {
+                    Some(until) => Refusal::new("e.p.msg.name-taken", "That name was held and nothing was published under it: nobody may hold it again until {1} (seconds since the epoch).")
+                        .with(until.to_string()),
+                    None => Refusal::new("e.p.msg.name-taken", "Someone else is claiming that name right now."),
+                }));
             }
+            State::Held => {}
             State::Reserved => {
                 let assigned = match record.as_ref().and_then(|r| r.assigned.as_deref()) {
                     Some(did) => self.keys_of(did).await,
@@ -385,7 +413,12 @@ impl Host {
         if self.in_use(std::slice::from_ref(&sender.key), &key)? {
             return Ok(Err(Refusal::new("e.p.msg.key-in-use", "You already have a DID hosted here under another name.")));
         }
-        let expires = now + self.config.hold_seconds;
+        // Asked again by whoever holds it, the hold runs out when it was to: a hold
+        // is not renewed (security review 2026-12, HOST-1).
+        let expires = match record.as_ref().filter(|_| Self::held_for(record.as_ref(), sender, now)) {
+            Some(held) => held.hold_expires,
+            None => now + self.config.hold_seconds,
+        };
         self.store.hold(&key, std::slice::from_ref(&sender.key), expires)?;
         let mut reservation = json!({
             "name": key,
@@ -433,7 +466,7 @@ impl Host {
                 format!("{}\n{added}", hosted.log.as_deref().unwrap_or_default())
             }
             (State::Deactivated, _) => return Ok(Err(Refusal::new("e.p.msg.name-taken", "The DID under that name has been ended."))),
-            (State::Held, _) if record.as_ref().is_some_and(|r| sender.holds(&r.hold_keys)) => added.to_string(),
+            (State::Held, _) if Self::held_for(record.as_ref(), sender, now) => added.to_string(),
             _ => return Ok(Err(Refusal::new("e.p.msg.not-held", "Reserve the name first: it isn't held for you."))),
         };
         if full_log.len() > self.config.max_log_bytes {
@@ -639,6 +672,68 @@ impl Host {
         Ok(())
     }
 
+    /// Names that lapse (did-hosting/1.0, "Names that lapse"; security review
+    /// 2026-12, HOST-1): what the host does once a day. The DID published under each
+    /// name in a namespace held for a kind (`community:`) is asked, by the host's own
+    /// agent, whether it still is one, as when the name was claimed; a name whose DID
+    /// hasn't answered for `lapse_after_days` in a row is freed. Returns those freed.
+    pub async fn check_lapses(&self, now: i64, agent: &didcomm_agent::Agent) -> anyhow::Result<Vec<String>> {
+        self.lapse_unanswered(now, |did, kind| async move { is_of_kind(agent, &did, &kind).await }).await
+    }
+
+    /// [`Self::check_lapses`], asking with `answers`.
+    pub async fn lapse_unanswered<F, Fut>(&self, now: i64, answers: F) -> anyhow::Result<Vec<String>>
+    where
+        F: Fn(String, crate::config::Kind) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        const DAY: i64 = 24 * 60 * 60;
+        if self.config.lapse_after_days <= 0 {
+            return Ok(Vec::new());
+        }
+        let mut asked = Vec::new();
+        for record in self.store.all()? {
+            // Published, and still served (a DID its holder ended stays, as did:webvh has it).
+            if !matches!(record.published, Published::Yes | Published::Stale) {
+                continue;
+            }
+            let (Some(name), Some(did)) = (Name::parse(&record.name, usize::MAX), record.did.clone()) else { continue };
+            let Some(kind) = self.kind_of(&name).cloned() else { continue };
+            let answered = answers(did, kind).await;
+            asked.push((record, answered));
+        }
+        // Not one answered: more likely the host can't reach anyone than that every
+        // one of them has gone. Nothing is counted against them.
+        if !asked.iter().any(|(_, answered)| *answered) {
+            if !asked.is_empty() {
+                tracing::warn!(asked = asked.len(), "no name in a namespace held for a kind answered as one: nothing counted against them");
+            }
+            return Ok(Vec::new());
+        }
+        let mut freed = Vec::new();
+        for (record, answered) in asked {
+            if answered {
+                if record.unanswered_since.is_some() {
+                    self.store.answered(&record.name)?;
+                }
+                continue;
+            }
+            let since = record.unanswered_since.unwrap_or(now);
+            if record.unanswered_since.is_none() {
+                self.store.unanswered(&record.name, now)?;
+            }
+            if now - since >= self.config.lapse_after_days * DAY {
+                // The host can't end a did:webvh itself (only the holder's update keys
+                // sign an entry): it stops serving it, which did:web and did:webvh both
+                // take as its end (a resolver's notFound), as an admin's `free` does.
+                self.store.free(&record.name)?;
+                tracing::info!(name = %record.name, did = record.did.as_deref().unwrap_or("-"), since, "lapsed: not answering as its kind; freed");
+                freed.push(record.name);
+            }
+        }
+        Ok(freed)
+    }
+
     /// The pending entry `body` names, under a name `sender` holds (by the last
     /// witnessed document's keys, or the pending one's).
     fn pending_named(&self, sender: &Sender, body: &Value) -> anyhow::Result<Result<(Name, Record, Pending), Refusal>> {
@@ -830,7 +925,7 @@ impl Host {
         let record = self.store.get(&name.as_did_path())?;
         let yours = match self.state_of(&name, record.as_ref(), now) {
             State::Published | State::Stale | State::Deactivated => record.as_ref().is_some_and(|r| sender.holds(&r.holder_keys)),
-            State::Held => record.as_ref().is_some_and(|r| sender.holds(&r.hold_keys)),
+            State::Held => Self::held_for(record.as_ref(), sender, now),
             State::Reserved => match record.as_ref().and_then(|r| r.assigned.as_deref()) {
                 Some(did) => did == sender.did || sender.holds(&self.keys_of(did).await),
                 None => false,

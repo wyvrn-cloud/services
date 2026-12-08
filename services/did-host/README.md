@@ -155,6 +155,25 @@ docker compose exec did-host wyvrn-did-host free alice
 There is no list of unfit names beyond `reserved_names`. Add to it what you
 don't want claimed.
 
+A hold (`hold_seconds`, 600) is not renewed: asked for again by whoever holds
+it, it still runs out when it was to. A name whose hold ran out (or was moved to
+another name) with nothing published can't be held again, by anyone, for
+`hold_cooldown_seconds` (a day), so no one keeps a name from others by holding it
+over and over, with one key or many.
+
+## Names that lapse
+
+A name in a namespace held for a kind (`community:`) stays its holder's only while
+its DID still is that kind. Once a day the host asks the DID published under each
+such name, as it asked when the name was claimed (discover-features, over the
+DID's own endpoint), whether it is a community server. A name whose DID hasn't
+answered for `lapse_after_days` (30) in a row lapses: it is freed, as an admin's
+`free` does, and its log, `did.json` and whois are no longer served, which
+`did:web` and `did:webvh` resolvers take as the DID's end. A Storm that answers
+again before then is as it was. A day on which no such DID answers counts for
+none: the host is more likely cut off than every Storm gone. `user:` names don't
+lapse. `lapse_after_days = 0` turns this off.
+
 ## A holder that has gone quiet
 
 A holder that never changes its devices never writes again, so silence means
@@ -169,6 +188,8 @@ and one an admin may free.
 environment overrides `DID_HOST_BIND`, `DID_HOST_PUBLIC_URL`,
 `DID_HOST_DID_METHOD`, `DID_HOST_DOMAIN` and `DID_HOST_ADMINS`. Under `[host]`
 there are also `hold_seconds` (600: how long a name is held for whoever asked),
+`hold_cooldown_seconds` (86400: how long a name held and not published under
+can't be held again), `lapse_after_days` (30, above),
 `max_labels` (2), `require_portable` (true), `max_log_bytes` (256 KiB) and
 `max_whois_bytes` (256 KiB: a picture and banner, and the twelve linked
 accounts a profile shows at most, with room to spare), `max_whois_pictures` (12) and
