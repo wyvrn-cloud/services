@@ -559,3 +559,27 @@ async fn an_admin_takes_a_pack_down_and_sets_names_aside() {
     admin.advance("a2", "reset", json!({})).await;
     assert!(service.state.processor.reserved_names().contains(&"healthz".to_string()));
 }
+
+#[tokio::test]
+async fn the_service_holds_no_more_than_its_total_whoever_adds() {
+    // security review 2026-12 (re-review), SVC-R3: each maker had limits of their
+    // own, and anyone can be any number of makers.
+    let one = png(10, 10, 1).len();
+    let service = start_service(&format!("total_bytes = {}", one * 2)).await;
+    let (alice, bob) = (Maker::new(&service), Maker::new(&service));
+    alice.start("new-sticker-pack", "a-1").await;
+    alice.advance("a-1", "set_title", json!({ "title": "Cats" })).await;
+    let added = alice.advance("a-1", "add_sticker", json!({ "image": data_url(&png(10, 10, 1)), "emoji": "😺" })).await;
+    assert_eq!(added["body"]["artifacts"]["count"], 1, "{added}");
+    bob.start("new-sticker-pack", "b-1").await;
+    bob.advance("b-1", "set_title", json!({ "title": "Dogs" })).await;
+    let added = bob.advance("b-1", "add_sticker", json!({ "image": data_url(&png(10, 10, 2)), "emoji": "🐶" })).await;
+    assert_eq!(added["body"]["artifacts"]["count"], 1, "{added}");
+    // A third picture, from either of them, is past what the service holds.
+    assert!(refused_with(&bob.advance("b-1", "add_sticker", json!({ "image": data_url(&png(10, 10, 3)), "emoji": "🐶" })).await, "action_failed").contains("no room"));
+    // Room is made by removing one.
+    let sticker = added["body"]["artifacts"]["stickers"][0]["id"].as_str().unwrap().to_string();
+    bob.advance("b-1", "remove_sticker", json!({ "sticker": sticker })).await;
+    let added = bob.advance("b-1", "add_sticker", json!({ "image": data_url(&png(10, 10, 3)), "emoji": "🐶" })).await;
+    assert_eq!(added["body"]["artifacts"]["count"], 1, "{added}");
+}

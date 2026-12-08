@@ -11,7 +11,7 @@ use serde_json::{json, Map, Value};
 use crate::config::ServiceConfig;
 use crate::images::{self, Image};
 use crate::render;
-use crate::store::{draft_scope, pack_scope, Instance, Kind, Pack, Sticker, Store};
+use crate::store::{draft_scope, pack_scope, Added, Instance, Kind, Pack, Sticker, Store};
 use crate::templates::{self, EDIT_PACK, NEW_EMOJI_PACK};
 
 pub const PIURI: &str = "https://didcomm.org/workflow/1.0";
@@ -474,8 +474,13 @@ impl Processor {
                     }
                 };
                 let (image, bytes) = self.picture(input, kind)?;
-                if !self.store.add_sticker(&scope, &image, &bytes, emoji, shortcode).map_err(failed)? {
-                    return Err(mistake("That picture is in the pack already."));
+                match self.store.add_sticker(&scope, &image, &bytes, emoji, shortcode, self.config.total_bytes).map_err(failed)? {
+                    Added::Added => {}
+                    Added::There => return Err(mistake("That picture is in the pack already.")),
+                    Added::Full => {
+                        tracing::warn!(total_bytes = self.config.total_bytes, "a picture refused: the service holds as much as it may");
+                        return Err(mistake("This service has no room for more pictures just now. Please try again later."));
+                    }
                 }
                 touch(self)?;
             }

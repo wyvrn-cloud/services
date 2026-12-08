@@ -7,6 +7,16 @@ use wyvrn_service::params;
 
 use crate::images::Image;
 
+/// What came of adding a picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Added {
+    Added,
+    /// That picture is in the pack already.
+    There,
+    /// The service holds as much as it is allowed to in all (SVC-R3).
+    Full,
+}
+
 /// What a pack's pictures are for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -110,7 +120,7 @@ const SQLITE: &str = r#"CREATE TABLE IF NOT EXISTS packs (
         scope TEXT NOT NULL, position INTEGER NOT NULL, id TEXT NOT NULL, media_type TEXT NOT NULL,
         extension TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL, sha256 TEXT NOT NULL,
         animated INTEGER NOT NULL, emoji TEXT NOT NULL, shortcode TEXT, bytes BLOB NOT NULL,
-        PRIMARY KEY (scope, id));
+        size INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (scope, id));
      CREATE TABLE IF NOT EXISTS instances (
         id TEXT PRIMARY KEY, template TEXT NOT NULL, owner TEXT NOT NULL, state TEXT NOT NULL,
         status TEXT NOT NULL, context TEXT NOT NULL, updated INTEGER NOT NULL);
@@ -132,7 +142,7 @@ fn schema() -> Schema {
                 scope VARCHAR(300) NOT NULL, position BIGINT NOT NULL, id VARCHAR(255) NOT NULL, media_type VARCHAR(255) NOT NULL,
                 extension VARCHAR(32) NOT NULL, width BIGINT NOT NULL, height BIGINT NOT NULL, sha256 VARCHAR(128) NOT NULL,
                 animated BIGINT NOT NULL, emoji TEXT NOT NULL, shortcode VARCHAR(255), bytes LONGBLOB NOT NULL,
-                PRIMARY KEY (scope, id)) {MYSQL_TABLE};
+                size BIGINT NOT NULL DEFAULT 0, PRIMARY KEY (scope, id)) {MYSQL_TABLE};
              CREATE TABLE IF NOT EXISTS instances (
                 id VARCHAR(255) NOT NULL PRIMARY KEY, template VARCHAR(255) NOT NULL, owner {MYSQL_DID} NOT NULL, state VARCHAR(255) NOT NULL,
                 status VARCHAR(32) NOT NULL, context LONGTEXT NOT NULL, updated BIGINT NOT NULL,
@@ -147,7 +157,25 @@ fn schema() -> Schema {
 
 impl Store {
     pub fn open(location: &Location) -> anyhow::Result<Self> {
-        Ok(Self { db: Db::open(location, &schema(), "stickers")? })
+        let store = Self { db: Db::open(location, &schema(), "stickers")? };
+        store.add_columns()?;
+        Ok(store)
+    }
+
+    /// `size`, added to a store made before it and filled in from the bytes once
+    /// (neither SQLite nor MySQL 8 has `ADD COLUMN IF NOT EXISTS`, so "duplicate
+    /// column" is taken as its being there). Kept beside the bytes so that what
+    /// is held in all is summed without reading every picture (SVC-R3).
+    fn add_columns(&self) -> anyhow::Result<()> {
+        let mut db = self.db.lock();
+        match db.execute("ALTER TABLE stickers ADD COLUMN size BIGINT NOT NULL DEFAULT 0", params![]) {
+            Ok(_) => {
+                db.execute("UPDATE stickers SET size = length(bytes)", params![])?;
+                Ok(())
+            }
+            Err(error) if error.to_string().to_ascii_lowercase().contains("duplicate column") => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub fn in_memory() -> anyhow::Result<Self> {
@@ -250,17 +278,25 @@ impl Store {
         )?)
     }
 
-    /// Adds a picture to the end of `scope`. `false` if that picture is in it already.
-    pub fn add_sticker(&self, scope: &str, image: &Image, bytes: &[u8], emoji: &str, shortcode: Option<&str>) -> anyhow::Result<bool> {
+    /// Adds a picture to the end of `scope`, if the service holds no more than
+    /// `most` bytes of pictures with it (0: no limit). Asked and added under the one
+    /// lock, so that adds at once can't pass the limit together.
+    pub fn add_sticker(&self, scope: &str, image: &Image, bytes: &[u8], emoji: &str, shortcode: Option<&str>, most: u64) -> anyhow::Result<Added> {
         let mut db = self.db.lock();
+        if most > 0 {
+            let held: Option<i64> = db.query_value("SELECT SUM(size) FROM stickers", params![])?;
+            if held.unwrap_or(0).max(0) as u64 + bytes.len() as u64 > most {
+                return Ok(Added::Full);
+            }
+        }
         // Asked first: MySQL won't read a table in the values of an insert into it.
         let position: i64 = db.query_value("SELECT COALESCE(MAX(position), 0) + 1 FROM stickers WHERE scope = ?1", params![scope])?;
         let added = db.execute(
-            "INSERT OR IGNORE INTO stickers (scope, position, id, media_type, extension, width, height, sha256, animated, emoji, shortcode, bytes)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
-            params![scope, position, image.id(), image.media_type, image.extension, image.width, image.height, image.sha256, image.animated, emoji, shortcode, bytes],
+            "INSERT OR IGNORE INTO stickers (scope, position, id, media_type, extension, width, height, sha256, animated, emoji, shortcode, bytes, size)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            params![scope, position, image.id(), image.media_type, image.extension, image.width, image.height, image.sha256, image.animated, emoji, shortcode, bytes, bytes.len() as i64],
         )?;
-        Ok(added > 0)
+        Ok(if added > 0 { Added::Added } else { Added::There })
     }
 
     pub fn remove_sticker(&self, scope: &str, id: &str) -> anyhow::Result<bool> {

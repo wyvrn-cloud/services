@@ -97,6 +97,7 @@ Under `[service]` in the configuration:
 | `max_per_emoji_pack` | 120 | Custom emoji in one emoji pack. |
 | `max_packs_per_maker` | 50 | Sticker packs one maker may have. |
 | `max_emoji_packs_per_maker` | 50 | Emoji packs one maker may have. |
+| `total_bytes` | 5 GiB | Pictures held in all, everyone's packs and drafts together (0: no limit). `STICKERS_TOTAL_BYTES` overrides it. |
 | `draft_hours` | 24 | How long an unfinished pack is kept. |
 | `reserved_names` | the service's own routes, and names like `official` | Names no pack may take. |
 
