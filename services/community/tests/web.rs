@@ -112,11 +112,13 @@ struct Options<'a> {
     counted: bool,
     /// Files kept by the community (in a directory of their own).
     files: bool,
+    /// The community's own sticker and emoji packs (in memory).
+    packs: bool,
 }
 
 impl Default for Options<'_> {
     fn default() -> Self {
-        Self { name: "The Workshop", web_url: None, fresh: true, limit: 10_000, public: "chosen", voice: false, counted: false, files: false }
+        Self { name: "The Workshop", web_url: None, fresh: true, limit: 10_000, public: "chosen", voice: false, counted: false, files: false, packs: false }
     }
 }
 
@@ -147,6 +149,9 @@ async fn start(options: Options<'_>) -> Running {
     }
     let mut community = Community::new(store, config.community.clone(), Some(wyvrn_service::profile::Kept::scratch().unwrap())).unwrap().with_voice(config.voice.clone());
     community.web_url = web.as_ref().map(|w| w.url.to_string());
+    if options.packs {
+        community.expressions = Some(wyvrn_community::expressions::Expressions::scratch(&url, &config.community).unwrap());
+    }
     if options.files {
         community.files = Some(wyvrn_community::files::Files::scratch(&Default::default(), &url).unwrap());
     }
@@ -1292,4 +1297,36 @@ async fn a_channel_is_read_by_time_so_history_brought_in_after_its_posts_comes_b
     let (_, post) = server.text(&format!("ch/{general}/m/1")).await;
     assert_eq!(seqs_on(&post).last(), Some(&1), "{post}");
     assert!(seqs_on(&post).contains(&31));
+}
+
+#[tokio::test]
+async fn the_storms_own_emoji_named_in_a_post_are_drawn() {
+    use wyvrn_stickers::{images::Image, store::{pack_scope, Kind, Pack}};
+    let server = start(Options { packs: true, ..Options::default() }).await;
+    let (admin, _) = with_channels(&server).await;
+    let general = server.channel_id("general");
+    admin.community("update-channel", json!({ "channel": general, "web": { "public": true, "history": true } })).await;
+    // The Storm's emoji pack: `hug`, and `frostyhi`, which a Discord server's own
+    // emoji 555 became when it was imported.
+    let packs = &server.state.community.expressions.as_ref().unwrap().processor.store;
+    let pack = Pack { name: "storm-emoji".into(), kind: Kind::Emoji, title: "Ours".into(), owner: server.did.clone(), reuse: true, icon: None, version: 1, created: 1, updated: 1, removed: false };
+    assert!(packs.publish(&pack, "nothing").unwrap());
+    for (hash, code) in [("ab", "hug"), ("cd", "frostyhi")] {
+        let image = Image { media_type: "image/png", extension: "png", width: 64, height: 64, animated: false, sha256: hash.repeat(32) };
+        packs.add_sticker(&pack_scope("storm-emoji"), &image, b"a picture", "", Some(code), 0).unwrap();
+    }
+    let imported = json!({ "555": { "kind": "emoji", "discord_name": "FrostyHi", "pack": "storm-emoji", "file": format!("{}.png", "cd".repeat(16)) } });
+    Community::keep_discord_expressions(&server.state.community.store, &imported).unwrap();
+    // As a bridge writes one it couldn't find, and as Discord does.
+    say(&admin, &server, "general", ":hug:").await;
+    say(&admin, &server, "general", "hi <:FrostyHi:555> and <a:other:777>, `:hug:`").await;
+
+    let (_, page) = server.text(&format!("ch/{general}/general")).await;
+    assert!(page.contains("class=\"content giant-emoji few\"><p><img class=\"emoji\""), "{page}");
+    assert!(page.contains(&format!("x/{}.png?from=", "ab".repeat(16))), "{page}");
+    assert!(page.contains("alt=\":hug:\""), "{page}");
+    assert!(page.contains(&format!("x/{}.png?from=", "cd".repeat(16))), "{page}");
+    assert!(page.contains("alt=\":FrostyHi:\""), "{page}");
+    // One the Storm doesn't have is its name; in code, as written.
+    assert!(page.contains(" and :other:, <code>:hug:</code>"), "{page}");
 }

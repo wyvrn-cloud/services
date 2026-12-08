@@ -152,7 +152,14 @@ pub async fn open(config: &Config, stores: &Stores, opening: Opening) -> anyhow:
     community.signing_seed = signing_seed;
     community.assistant = opening.assistant.as_ref().map(Assistant::listing);
     if let Some(stickers) = &stores.stickers {
-        community.expressions = Some(crate::expressions::Expressions::open(stickers, &config.server.public_url, &config.community).context("the community's packs")?);
+        let expressions = crate::expressions::Expressions::open(stickers, &config.server.public_url, &config.community).context("the community's packs")?;
+        // Packs made as the DID it had before it moved are its own still.
+        match expressions.adopt(&agent.did()) {
+            Ok(0) => {}
+            Ok(former) => tracing::info!(former, "packs made as the community's former DID are its own DID's now"),
+            Err(error) => tracing::warn!(%error, "couldn't make the packs of the community's former DID its own"),
+        }
+        community.expressions = Some(expressions);
     }
     if let (Some(files), Some(location)) = (&config.files, &stores.files) {
         community.files = Some(crate::files::Files::open(files, location, &config.server.public_url).context("the files members attach")?);

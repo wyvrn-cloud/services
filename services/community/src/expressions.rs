@@ -62,6 +62,24 @@ impl Expressions {
     pub fn packs(&self, owner: &str) -> anyhow::Result<Vec<String>> {
         Ok(self.processor.store.packs(Some(owner))?.into_iter().filter(|pack| !pack.removed).map(|pack| self.processor.link(&pack.name)).collect())
     }
+
+    /// Every pack kept here made `own`'s, the DID the community writes from now:
+    /// each was made as the community, but as the DID it had then, so one that
+    /// moved (to a server of its own, `did:web:c.example:c:x` to `did:web:x.example`)
+    /// listed none of them in `community` and couldn't change them. How many
+    /// former DIDs' packs were.
+    pub fn adopt(&self, own: &str) -> anyhow::Result<usize> {
+        let mut former: Vec<String> = self.processor.store.packs(None)?.into_iter().map(|pack| pack.owner).filter(|owner| owner != own).collect();
+        former.sort();
+        former.dedup();
+        let mut adopted = 0;
+        for prior in former {
+            if self.processor.store.rotate(&prior, own)? {
+                adopted += 1;
+            }
+        }
+        Ok(adopted)
+    }
 }
 
 fn internal(error: impl std::fmt::Display) -> Response {
@@ -135,5 +153,23 @@ pub async fn draft_file(State(state): State<Arc<AppState>>, Path((instance, file
         Ok(Some((bytes, media_type))) => picture(bytes, &media_type, "private, no-store"),
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(error) => internal(error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use wyvrn_stickers::store::{Kind, Pack};
+
+    #[test]
+    fn a_community_that_moved_keeps_its_packs_under_its_new_did() {
+        let expressions = super::Expressions::scratch("https://x.example/", &Default::default()).unwrap();
+        let pack = |name: &str, owner: &str| Pack { name: name.into(), kind: Kind::Emoji, title: name.into(), owner: owner.into(), reuse: true, icon: None, version: 1, created: 1, updated: 1, removed: false };
+        for (name, owner) in [("emoji", "did:web:c.example:c:x"), ("more", "did:web:c.example:c:x"), ("ours", "did:web:x.example")] {
+            assert!(expressions.processor.store.publish(&pack(name, owner), "nothing").unwrap());
+        }
+        assert_eq!(expressions.packs("did:web:x.example").unwrap(), ["https://x.example/s/ours"]);
+        assert_eq!(expressions.adopt("did:web:x.example").unwrap(), 1);
+        assert_eq!(expressions.packs("did:web:x.example").unwrap().len(), 3);
+        assert_eq!(expressions.adopt("did:web:x.example").unwrap(), 0, "once");
     }
 }

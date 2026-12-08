@@ -186,6 +186,101 @@ pub fn markdown_with(text: &str, shown: &dyn Fn(&str, &str) -> Option<String>) -
     rendered
 }
 
+/// A custom emoji's shortcode: 2 to 32 letters, digits and `_` (stickers/1.0's,
+/// and Discord's names).
+fn shortcode(name: &str) -> bool {
+    (2..=32).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Where in `said` (text of a post, outside code and links) a custom emoji is
+/// named rather than drawn: Discord's `<:name:id>` (`<a:name:id>` animated), and
+/// `:name:` where `known` has a picture for it. Each with what it becomes: the
+/// emoji as stickers/1.0 writes one, `![name](picture)`, where `known` (by name,
+/// and by Discord id) has one, else `:name:`.
+fn named_emoji(said: &str, known: &dyn Fn(&str, Option<&str>) -> Option<String>) -> Vec<(usize, usize, String)> {
+    let bytes = said.as_bytes();
+    let mut found = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at] == b'<' {
+            let rest = &said[at + 1..];
+            if let Some(inner) = rest.strip_prefix("a:").or_else(|| rest.strip_prefix(':')) {
+                if let Some((name, id)) = inner.split_once('>').and_then(|(body, _)| body.split_once(':')) {
+                    if shortcode(name) && !id.is_empty() && id.len() <= 64 && !id.contains(|c: char| c.is_whitespace() || c == ':' || c == '<') {
+                        let end = at + 1 + (rest.len() - inner.len()) + name.len() + 1 + id.len() + 1;
+                        let shown = match known(name, Some(id)) {
+                            Some(picture) => format!("![{name}]({picture})"),
+                            None => format!(":{name}:"),
+                        };
+                        found.push((at, end, shown));
+                        at = end;
+                        continue;
+                    }
+                }
+            }
+        } else if bytes[at] == b':' && !said[..at].chars().next_back().is_some_and(char::is_alphanumeric) {
+            if let Some(name) = said[at + 1..].split(':').next().filter(|name| shortcode(name) && at + 1 + name.len() < said.len()) {
+                let end = at + 1 + name.len() + 1;
+                if !said[end..].chars().next().is_some_and(char::is_alphanumeric) {
+                    if let Some(picture) = known(name, None) {
+                        found.push((at, end, format!("![{name}]({picture})")));
+                        at = end;
+                        continue;
+                    }
+                }
+            }
+        }
+        at += 1;
+    }
+    found
+}
+
+/// `text` with the custom emoji named in it (above) written as stickers/1.0
+/// writes them, so that they are drawn: a post from Discord, or bridged from it,
+/// where the Storm has the emoji in its packs. Code, links and pictures are left
+/// as they are.
+pub fn with_named_emoji(text: &str, known: &dyn Fn(&str, Option<&str>) -> Option<String>) -> String {
+    if !text.contains(':') {
+        return text.to_string();
+    }
+    let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut inside = 0usize;
+    // A run of text, as the parser hands it over in pieces (it stops at `<`, `_`, ...).
+    let mut run: Option<std::ops::Range<usize>> = None;
+    let flush = |run: &mut Option<std::ops::Range<usize>>, out: &mut String, copied: &mut usize| {
+        if let Some(range) = run.take() {
+            for (start, end, shown) in named_emoji(&text[range.clone()], known) {
+                out.push_str(&text[*copied..range.start + start]);
+                out.push_str(&shown);
+                *copied = range.start + end;
+            }
+        }
+    };
+    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+        match event {
+            Event::Text(_) if inside == 0 => {
+                match run.as_mut() {
+                    Some(open) if open.end == range.start => open.end = range.end,
+                    _ => {
+                        flush(&mut run, &mut out, &mut copied);
+                        run = Some(range);
+                    }
+                }
+                continue;
+            }
+            Event::Start(Tag::Link { .. } | Tag::Image { .. } | Tag::CodeBlock(_)) => inside += 1,
+            Event::End(TagEnd::Link | TagEnd::Image | TagEnd::CodeBlock) => inside = inside.saturating_sub(1),
+            _ => {}
+        }
+        flush(&mut run, &mut out, &mut copied);
+    }
+    flush(&mut run, &mut out, &mut copied);
+    out.push_str(&text[copied..]);
+    out
+}
+
 /// The most emoji a post can be made of and still be drawn large, as the app has it.
 pub const GIANT_EMOJI_LIMIT: usize = 25;
 
@@ -389,6 +484,27 @@ mod tests {
         assert!(!rendered.contains("<img"));
         assert!(rendered.contains("<a href=\"https://cats.example/cat.png\" rel=\"nofollow ugc noopener noreferrer\">a cat</a>"));
         assert!(!rendered.contains("javascript"));
+    }
+
+    #[test]
+    fn custom_emoji_named_in_text_are_written_to_be_drawn() {
+        let pack = "https://storm.example/s/emoji";
+        let known = |name: &str, id: Option<&str>| match (name.to_ascii_lowercase().as_str(), id) {
+            (_, Some("555")) => Some(format!("{pack}/0123456789abcdef0123456789abcdef.png")),
+            ("hug", _) => Some(format!("{pack}/fedcba9876543210fedcba9876543210.png")),
+            _ => None,
+        };
+        let hug = format!("![hug]({pack}/fedcba9876543210fedcba9876543210.png)");
+        assert_eq!(with_named_emoji(":hug:", &known), hug);
+        assert_eq!(with_named_emoji("hi <:frostyhi:555> and <a:dance:666>", &known), format!("hi ![frostyhi]({pack}/0123456789abcdef0123456789abcdef.png) and :dance:"));
+        assert_eq!(with_named_emoji("<:Hug:CdNL4VjCADM=>", &known), hug.replace("[hug]", "[Hug]"));
+        assert_eq!(with_named_emoji(":hug::hug: :nope: a:hug: 12:30:45", &known), format!("{hug}{hug} :nope: a:hug: 12:30:45"));
+        // Code, links and pictures stay as they are.
+        assert_eq!(with_named_emoji("`:hug:` [:hug:](https://x.example)\n\n```\n:hug:\n```", &known), "`:hug:` [:hug:](https://x.example)\n\n```\n:hug:\n```");
+        assert_eq!(with_named_emoji("**:hug:** _x_", &known), format!("**{hug}** _x_"));
+        // And it is drawn, as a post of nothing but it is drawn large.
+        let custom = |address: &str| address.ends_with("fedcba9876543210fedcba9876543210.png");
+        assert_eq!(emoji_only_count(&with_named_emoji(":hug: :hug:", &known), &custom), 2);
     }
 
     #[test]

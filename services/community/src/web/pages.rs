@@ -513,6 +513,55 @@ fn carried_avatar(extra: &Value) -> Option<&Value> {
     ["imported", "bridged"].into_iter().map(|from| &extra[from]["author"]["avatar"]).find(|avatar| avatar["links"].is_array())
 }
 
+/// The Storm's own custom emoji, as the web draws those a post names: each
+/// shortcode's picture (the first pack to have it, as in the app; any case), and
+/// what a Discord server's own emoji became here, by their Discord ids
+/// (`import-expressions`, kept with `keep-discord-expressions`).
+#[derive(Default)]
+struct KnownEmoji {
+    by_name: HashMap<String, String>,
+    by_discord: HashMap<String, String>,
+}
+
+/// Each Storm's [`KnownEmoji`] (by its DID: a community host serves many), and
+/// when it was read: read again after a minute.
+static KNOWN_EMOJI: std::sync::Mutex<Option<HashMap<String, (i64, Arc<KnownEmoji>)>>> = std::sync::Mutex::new(None);
+
+fn known_emoji(state: &AppState) -> Arc<KnownEmoji> {
+    let community = &state.community;
+    let Some(expressions) = &community.expressions else { return Arc::default() };
+    let key = community.own.clone().unwrap_or_default();
+    let now = crate::gates::now();
+    if let Some((read, known)) = KNOWN_EMOJI.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(HashMap::new).get(&key) {
+        if (*read..*read + 60).contains(&now) {
+            return known.clone();
+        }
+    }
+    let mut known = KnownEmoji::default();
+    let packs = &expressions.processor.store;
+    let picture = |pack: &str, file: &str| format!("{}/{file}", expressions.processor.link(pack).trim_end_matches('/'));
+    for pack in packs.packs(None).unwrap_or_default().into_iter().filter(|p| !p.removed && p.kind == wyvrn_stickers::store::Kind::Emoji) {
+        for emoji in packs.stickers(&wyvrn_stickers::store::pack_scope(&pack.name)).unwrap_or_default() {
+            if let Some(code) = emoji.shortcode.as_deref() {
+                known.by_name.entry(code.to_ascii_lowercase()).or_insert_with(|| picture(&pack.name, &emoji.file()));
+            }
+        }
+    }
+    for mapped in community.store.discord_mapped("emoji").unwrap_or_default() {
+        if let Some((pack, file)) = mapped.local.as_deref().and_then(|local| local.split_once('/')) {
+            known.by_discord.insert(mapped.discord_id, picture(pack, file));
+        }
+    }
+    let known = Arc::new(known);
+    let mut kept = KNOWN_EMOJI.lock().unwrap_or_else(|p| p.into_inner());
+    let kept = kept.get_or_insert_with(HashMap::new);
+    if kept.len() > 1_000 {
+        kept.retain(|_, (read, _)| now < *read + 60);
+    }
+    kept.insert(key, (now, known.clone()));
+    known
+}
+
 /// A custom emoji written as Markdown (`![name](<pack>/<hash>.png)`): its name and address.
 fn custom_emoji(written: &str) -> Option<(String, String)> {
     let inner = written.strip_prefix("![")?;
@@ -589,6 +638,14 @@ fn post_view(state: &AppState, post: &Post, channel: &Channel, root: &str, focus
     }
     // (A private thread isn't linked, nor named, on the web.)
     let thread = post.grew.as_ref().filter(|t| !t.private);
+    // The Storm's own custom emoji a post names rather than draws (`:name:`, or
+    // Discord's `<:name:id>`), drawn.
+    let content = if post.content.contains(':') {
+        let known = known_emoji(state);
+        render::with_named_emoji(&post.content, &|name, id| id.and_then(|id| known.by_discord.get(id)).or_else(|| known.by_name.get(&name.to_ascii_lowercase())).cloned())
+    } else {
+        post.content.clone()
+    };
     PostView {
         id: post.id.clone(),
         seq: post.seq,
@@ -607,7 +664,7 @@ fn post_view(state: &AppState, post: &Post, channel: &Channel, root: &str, focus
         html: if super::outside::is_gif(&post.content) {
             super::outside::gif_html(&post.content)
         } else {
-            render::markdown_with(&post.content, &|address, _| {
+            render::markdown_with(&content, &|address, _| {
                 let file = url::Url::parse(address).ok()?.path_segments()?.next_back()?.to_string();
                 super::outside::pack_file(&file)?;
                 through_here(address)
@@ -648,7 +705,7 @@ fn post_view(state: &AppState, post: &Post, channel: &Channel, root: &str, focus
                 }
             })
             .collect(),
-        giant: render::giant_class(render::emoji_only_count(&post.content, &|address| {
+        giant: render::giant_class(render::emoji_only_count(&content, &|address| {
             url::Url::parse(address).ok().and_then(|u| u.path_segments()?.next_back().map(str::to_string)).is_some_and(|file| super::outside::pack_file(&file).is_some())
         })),
         reactions: post
