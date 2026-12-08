@@ -192,11 +192,29 @@ pub fn public_choice(store: &Store) -> String {
 /// everyone may see -- each for as long as they may.
 pub fn public_channels(community: &crate::community::Community) -> anyhow::Result<std::collections::HashMap<String, i64>> {
     let mut public = community.store.web_channels()?;
+    let channels = community.store.channels()?;
+    // (A voice channel chosen is in the same list: it is `public_voice`'s.)
+    public.retain(|id, _| !channels.iter().any(|c| c.id == *id && c.voice.is_some()));
     if public_choice(&community.store) == "everyone" {
-        for channel in community.store.channels()? {
+        for channel in channels {
             if !channel.closed && channel.voice.is_none() && community.everyone_sees(&channel)? {
                 public.entry(channel.id).or_insert(0);
             }
+        }
+    }
+    Ok(public)
+}
+
+/// The voice channels on the web for anyone (their names, and who is in them as
+/// `web.voice` allows): those an admin chose (the `web` workflow), and with
+/// `everyone`, every open one everyone may see -- each as long as everyone may.
+pub fn public_voice(community: &crate::community::Community) -> anyhow::Result<std::collections::HashSet<String>> {
+    let chosen = community.store.web_channels()?;
+    let everyone = public_choice(&community.store) == "everyone";
+    let mut public = std::collections::HashSet::new();
+    for channel in community.store.channels()? {
+        if !channel.closed && channel.voice.is_some() && (everyone || chosen.contains_key(&channel.id)) && community.everyone_sees(&channel)? {
+            public.insert(channel.id);
         }
     }
     Ok(public)

@@ -200,7 +200,26 @@ impl Community {
         items.push(json!({ "type": "text", "text": format!("The Storm's page is at {url}. Whether it is on, and who sees who is in voice, are in the Storm's settings; this is how it looks, and the websites members sign in to with it.") }));
         let colour_input = |id: &str, label: &str, value: &str| json!({ "type": "text-input", "form-id": id, "format": "color", "label": label, "value": value });
         let fonts: Vec<Value> = FONTS.iter().map(|(id, label, _)| json!({ "value": id, "label": label })).collect();
-        items.push(json!({ "type": "form", "children": [
+        // Which voice channels are on the web, with who is in them as the Storm's
+        // settings say (`web.voice`), as text channels are made public.
+        let chosen = self.store.web_channels()?;
+        let everyone = super::public_choice(&self.store) == "everyone";
+        let mut voice = vec![
+            json!({ "type": "title", "text": "Voice channels on the web" }),
+            json!({ "type": "text", "text": if everyone {
+                "Every voice channel everyone may see is shown, as every such text channel is public. Those ticked stay shown if that changes."
+            } else {
+                "Ticked, a voice channel is shown on the Storm's page to anyone, with who is in it as the Storm's settings allow. Members signed in see every voice channel they may."
+            } }),
+        ];
+        for room in self.store.channels()?.into_iter().filter(|c| c.voice.is_some() && !c.closed) {
+            let hidden = if self.everyone_sees(&room)? { "" } else { " (only some members may see it: not shown)" };
+            voice.push(json!({ "type": "check-box", "form-id": format!("voice:{}", room.id), "label": format!("🔊 {}{hidden}", room.name), "value": chosen.contains_key(&room.id) }));
+        }
+        if voice.len() == 2 {
+            voice.push(json!({ "type": "text", "text": "The Storm has no voice channels." }));
+        }
+        let mut children = json!([
             { "type": "title", "text": "Light" },
             colour_input("accent_light", "Accent (#rrggbb)", &theme.accent_light),
             colour_input("background_light", "Background", &theme.background_light),
@@ -220,8 +239,13 @@ impl Community {
             { "type": "check-box", "form-id": "indieauth", "label": "Websites may be known by their address, IndieAuth (shown as unverified)", "value": self.store.setting(super::INDIEAUTH)?.as_deref() == Some("1") },
             { "type": "title", "text": "Pictures from other sites" },
             { "type": "check-box", "form-id": "outside_pictures", "label": "Show pictures linked from other sites (an image's address, a GIF from Tenor or Giphy) in public posts, fetched through the Storm, so visitors' browsers still contact only this site", "value": super::outside_pictures(&self.store) },
-            button("Save", "save", json!({})),
-        ] }));
+        ])
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+        children.extend(voice);
+        children.push(button("Save", "save", json!({})));
+        items.push(json!({ "type": "form", "children": children }));
         // The widget, for a website to show the community (`widget`, framable by any site).
         items.push(json!({ "type": "title", "text": "The widget" }));
         items.push(json!({ "type": "text", "text": "A website can show the Storm's name, who is here and its public channels, with a way to enter it, by putting this in its page. Add ?channel=<a public channel's id> after widget to show that channel's newest posts." }));
@@ -284,7 +308,20 @@ impl Community {
                 if let Some(on) = outside {
                     self.store.set_setting(super::OUTSIDE, if on { "1" } else { "0" }).map_err(failed)?;
                 }
-                self.audit(now, &flow.owner, "community.web", None, Some(json!({ "theme": theme, "css_bytes": css.len(), "dynamic": ticked(&input["dynamic"]), "indieauth": ticked(&input["indieauth"]), "outside_pictures": outside })));
+                // The voice channels on the web: each the form names, as ticked (one
+                // it doesn't name, a form from before, or a channel made since, as it was).
+                let chosen = self.store.web_channels().map_err(failed)?;
+                let mut voice = Vec::new();
+                for room in self.store.channels().map_err(failed)?.into_iter().filter(|c| c.voice.is_some() && !c.closed) {
+                    let Some(on) = input.get(format!("voice:{}", room.id)).map(ticked) else { continue };
+                    if on != chosen.contains_key(&room.id) {
+                        self.store.set_web_channel(&room.id, on.then_some(0)).map_err(failed)?;
+                    }
+                    if on {
+                        voice.push(room.id);
+                    }
+                }
+                self.audit(now, &flow.owner, "community.web", None, Some(json!({ "theme": theme, "css_bytes": css.len(), "dynamic": ticked(&input["dynamic"]), "indieauth": ticked(&input["indieauth"]), "outside_pictures": outside, "voice_channels": voice })));
                 flow.data["note"] = json!("Saved.");
                 // Members' `community` says whether pictures from elsewhere show.
                 Ok(changed)

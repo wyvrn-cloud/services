@@ -363,6 +363,22 @@ async fn a_channels_live_page_hears_who_comes_into_voice_and_goes() {
     admin.community("update-channel", json!({ "channel": general, "web": { "public": true } })).await;
     let made = admin.community("create-channel", json!({ "name": "Lounge", "kind": "voice" })).await;
     let lounge = made["body"]["created"].as_str().expect("a voice channel").to_string();
+    admin.community("create-channel", json!({ "name": "Backroom", "kind": "voice" })).await;
+
+    // Not on the web until an admin puts it there, in the `web` workflow, where
+    // it is ticked or not; one not named in what is saved stays as it was.
+    let (_, page) = server.text(&format!("ch/{general}/general")).await;
+    assert!(!page.contains("Lounge"), "{page}");
+    let id = uuid::Uuid::new_v4().to_string();
+    let started = admin.ask(&format!("{W}start"), json!({ "template_id": "web", "instance_id": id })).await;
+    assert!(started.to_string().contains(&format!("\"voice:{lounge}\"")), "{started}");
+    assert!(started.to_string().contains("Backroom"), "{started}");
+    let saved = admin.ask(&format!("{W}advance"), json!({ "instance_id": id, "event": "save", "input": { format!("voice:{lounge}"): true, "css": "" } })).await;
+    assert_eq!(saved["body"]["state"], "form", "{saved}");
+    let (_, page) = server.text(&format!("ch/{general}/general")).await;
+    assert!(page.contains("Lounge") && !page.contains("Backroom"), "{page}");
+    let widget: Value = server.get("widget.json").await.json().await.unwrap();
+    assert_eq!(widget["in_voice"], 0);
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
 
     // Counts, to anyone (the default): nobody, then one.
@@ -371,14 +387,22 @@ async fn a_channels_live_page_hears_who_comes_into_voice_and_goes() {
     let joined = member.ask("https://wyvrn.app/community-voice/1.0/join", json!({ "channel": lounge })).await;
     assert!(joined["body"]["participant"].is_string(), "{joined}");
     assert_eq!(next_event(&mut live, "voice").await, r#"[["Lounge",1,[]]]"#);
+    let widget: Value = server.get("widget.json").await.json().await.unwrap();
+    assert_eq!(widget["in_voice"], 1);
 
-    // Names, to a member signed in; and gone again.
+    // Names, to a member signed in, who sees every voice channel; and gone again.
     admin.community("set-web", json!({ "voice": "names" })).await;
     let (cookie, _) = server.session(&admin.did());
     let mut theirs = server.http.get(format!("{}ch/{general}/live", server.url)).header(header::COOKIE, cookie).send().await.unwrap();
-    assert_eq!(next_event(&mut theirs, "voice").await, r#"[["Lounge",1,["Bob"]]]"#);
+    assert_eq!(next_event(&mut theirs, "voice").await, r#"[["Backroom",0,[]],["Lounge",1,["Bob"]]]"#);
     member.tell("https://wyvrn.app/community-voice/1.0/leave", json!({ "channel": lounge })).await;
-    assert_eq!(next_event(&mut theirs, "voice").await, r#"[["Lounge",0,[]]]"#);
+    assert_eq!(next_event(&mut theirs, "voice").await, r#"[["Backroom",0,[]],["Lounge",0,[]]]"#);
+
+    // Taken off again: unticked.
+    let saved = admin.ask(&format!("{W}advance"), json!({ "instance_id": id, "event": "save", "input": { format!("voice:{lounge}"): false, "css": "" } })).await;
+    assert_eq!(saved["body"]["state"], "form", "{saved}");
+    let (_, page) = server.text(&format!("ch/{general}/general")).await;
+    assert!(!page.contains("Lounge"), "{page}");
 }
 
 #[tokio::test]

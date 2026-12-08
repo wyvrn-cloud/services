@@ -414,6 +414,7 @@ fn groups(state: &AppState, viewer: &Viewer, root: &str, current: Option<&str>) 
     let readable = readable(state, viewer)?;
     let public = crate::web::public_channels(&state.community)?;
     let voice_choice = voice_choice(store);
+    let public_voice = crate::web::public_voice(&state.community)?;
     let rooms = state.rooms.in_rooms();
     let mut by_category: Vec<Group> = Vec::new();
     let mut place: HashMap<Option<String>, usize> = HashMap::new();
@@ -425,7 +426,9 @@ fn groups(state: &AppState, viewer: &Viewer, root: &str, current: Option<&str>) 
             by_category.len() - 1
         });
         if channel.voice.is_some() {
-            if !web_sees(state, viewer, &channel) {
+            // To anyone, those an admin put on the web; to a member, those they see.
+            let shown = if viewer.signed_in() { web_sees(state, viewer, &channel) } else { public_voice.contains(&channel.id) };
+            if !shown {
                 continue;
             }
             let present = rooms.get(&channel.id).cloned().unwrap_or_default();
@@ -1875,15 +1878,11 @@ fn widget_body(state: &AppState, web: &Web, asked: &WidgetAsked) -> anyhow::Resu
     let mut channels: Vec<Channel> = state.community.store.channels()?.into_iter().filter(|c| readable.contains_key(&c.id)).collect();
     channels.sort_by_key(|c| c.created_at);
     let online = state.community.seen_online()?.len();
-    // Only voice channels everyone may see are counted (WYV-89): who is in a
-    // private one is that channel's members' to know.
-    let in_voice: usize = state
-        .rooms
-        .in_rooms()
-        .into_iter()
-        .filter(|(channel, _)| state.community.store.channel(channel).ok().flatten().is_some_and(|c| state.community.everyone_sees(&c).unwrap_or(false)))
-        .map(|(_, dids)| dids.len())
-        .sum();
+    // Only voice channels on the web for anyone are counted (WYV-89): who is in
+    // a private one is that channel's members' to know, and one an admin didn't
+    // put on the web isn't told of.
+    let public_voice = crate::web::public_voice(&state.community)?;
+    let in_voice: usize = state.rooms.in_rooms().into_iter().filter(|(channel, _)| public_voice.contains(channel)).map(|(_, dids)| dids.len()).sum();
     let chosen = asked.channel.as_deref().and_then(|id| channels.iter().find(|c| c.id == id)).or_else(|| channels.first());
     let mut recent = Vec::new();
     if let Some(channel) = chosen {
