@@ -365,6 +365,27 @@ fn push_line(text: &mut String, line: &str) {
     text.push_str(line);
 }
 
+/// The lines of a copy of a Discord message that the bridge added under what was
+/// said (links to its files, its stickers), to keep when it is edited. Only those:
+/// a link or an emoji the person wrote, edited away, goes. Discord sends an edit
+/// with the message's files and stickers; where it leaves them out, the lines that
+/// look like the bridge's are kept, as before.
+fn added_lines<'a>(old: &'a str, message: &Value, sticker_lines: &[String], content: &str) -> Vec<&'a str> {
+    let said = message["content"].as_str().unwrap_or_default();
+    let path = |url: &str| url.split('?').next().unwrap_or_default().to_string();
+    let files: Option<Vec<String>> = message["attachments"].as_array().map(|files| files.iter().filter_map(|f| f["url"].as_str()).map(path).collect());
+    old.lines()
+        .filter(|line| !content.contains(*line) && !said.contains(*line))
+        .filter(|line| match (&files, message.get("sticker_items")) {
+            (Some(files), _) if line.starts_with("https://") => files.contains(&path(line)),
+            (_, Some(_)) if line.starts_with("[sticker: ") || line.starts_with("![") => sticker_lines.iter().any(|s| s == line),
+            (None, _) if line.starts_with("https://") => true,
+            (_, None) => line.starts_with("[sticker: ") || line.starts_with("!["),
+            _ => false,
+        })
+        .collect()
+}
+
 /// The lines the bridge adds under a post's text on Discord: what of it isn't there.
 fn footer(unsent_files: usize) -> String {
     match unsent_files {
@@ -1484,10 +1505,8 @@ impl Bridge {
         let mut content = render_discord(message, &role_names, &known.emoji);
         // (Its files and stickers stay as they were; links to files that weren't
         // kept, and the names of stickers that weren't, too.)
-        // (Not a link the message itself has, as a GIF's page put by its picture.)
-        let said = message["content"].as_str().unwrap_or_default();
-        let kept: Vec<&str> = copy.content.as_deref().unwrap_or_default().lines().filter(|l| (l.starts_with("https://") || l.starts_with("[sticker: ") || l.starts_with("![")) && !content.contains(*l) && !said.contains(*l)).collect();
-        for line in kept {
+        let (_, sticker_lines) = self.stickers_from_discord(message, &known, false);
+        for line in added_lines(copy.content.as_deref().unwrap_or_default(), message, &sticker_lines, &content) {
             push_line(&mut content, line);
         }
         if content.is_empty() || Some(&content) == copy.content.as_ref() {
@@ -1577,6 +1596,24 @@ fn still_fresh(asked: i64, at: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_edit_keeps_only_the_lines_the_bridge_added() {
+        let file = "https://cdn.discordapp.com/attachments/1/2/big.mp4?ex=aa&hm=bb";
+        let old = format!("https://old.example/page\n{file}\n![Wave](https://media.example/s.png)\n![think](https://c.example/e.png)");
+        // The person's link changed; the file and the sticker are still there (with a new signature).
+        let edited = json!({
+            "content": "https://new.example/page",
+            "attachments": [{ "url": "https://cdn.discordapp.com/attachments/1/2/big.mp4?ex=cc&hm=dd" }],
+            "sticker_items": [{ "id": "5", "name": "Wave" }],
+        });
+        let stickers = vec!["![Wave](https://media.example/s.png)".to_string()];
+        let kept = added_lines(&old, &edited, &stickers, "https://new.example/page");
+        assert_eq!(kept, vec![file, "![Wave](https://media.example/s.png)"]);
+        // Without the files and stickers in the edit, lines that look added are kept.
+        let partial = json!({ "content": "https://new.example/page" });
+        assert_eq!(added_lines(&old, &partial, &[], "https://new.example/page").len(), 4);
+    }
 
     #[test]
     fn a_member_is_asked_again_after_a_while() {
