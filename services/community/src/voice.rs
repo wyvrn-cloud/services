@@ -25,6 +25,11 @@ pub const JOINED: &str = "https://wyvrn.app/community-voice/1.0/joined";
 pub const LEAVE: &str = "https://wyvrn.app/community-voice/1.0/leave";
 pub const STATE: &str = "https://wyvrn.app/community-voice/1.0/state";
 pub const KEYS: &str = "https://wyvrn.app/community-voice/1.0/keys";
+/// Asking others in the room for the key they seal with now, for frames that
+/// can't be opened (one handed out was lost, or came before its asker was ready).
+pub const KEY_REQUEST: &str = "https://wyvrn.app/community-voice/1.0/key-request";
+/// How often one participant may ask another for their key.
+const KEY_ASK_SECONDS: i64 = 5;
 /// A still of a screen being shared, sealed with its sharer's own key, for the
 /// others in the room to see before they choose to watch it.
 pub const STILL: &str = "https://wyvrn.app/community-voice/1.0/still";
@@ -103,6 +108,9 @@ pub struct Participant {
     /// What they are watching (`<participant>/<kind>`), as their `state` last said:
     /// so a sharer can be told how many watch (community-voice/1.0's `watching`).
     pub watching: Vec<String>,
+    /// When it last asked each other participant for their key (`key-request`),
+    /// by their id: once in [`KEY_ASK_SECONDS`].
+    pub key_asked: BTreeMap<String, i64>,
 }
 
 /// The most a `state`'s `watching` may name.
@@ -758,6 +766,7 @@ impl Rooms {
                                 speaker: false,
                                 hand: None,
                                 watching: Vec::new(),
+                                key_asked: BTreeMap::new(),
                             };
                             room.participants.insert(p.id.clone(), p.clone());
                             p
@@ -889,6 +898,43 @@ impl Rooms {
                             json!({ "type": KEYS, "id": uuid::Uuid::new_v4().to_string(), "body": { "channel": channel, "from": from, "to": to, "kid": entry["kid"], "jwe": entry["jwe"] } }),
                         ));
                     }
+                }
+                Ok(outcome)
+            }
+
+            // Passed on to each named, at most once in KEY_ASK_SECONDS from one asker
+            // to one other: each answers with `keys`, as it gives a key to anyone.
+            KEY_REQUEST => {
+                let channel = body["channel"].as_str().unwrap_or_default();
+                let mut inner = self.lock();
+                let Some(room) = inner.rooms.get_mut(channel) else {
+                    drop(inner);
+                    return refuse(message, "e.p.msg.not-in-room", "You aren't in that voice channel.");
+                };
+                let Some(from) = room.of(sender, named) else {
+                    drop(inner);
+                    return refuse(message, "e.p.msg.not-in-room", "You aren't in that voice channel.");
+                };
+                let mut asked = Vec::new();
+                for of in body["of"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                    if of != from && !asked.iter().any(|(id, _)| id == of) {
+                        if let Some(p) = room.participants.get(of) {
+                            asked.push((p.id.clone(), p.did.clone()));
+                        }
+                    }
+                }
+                let asker = room.participants.get_mut(&from).expect("the asker is in the room");
+                asker.key_asked.retain(|_, at| now - *at < KEY_ASK_SECONDS);
+                let mut outcome = VoiceOutcome::default();
+                for (id, did) in asked {
+                    if asker.key_asked.contains_key(&id) {
+                        continue;
+                    }
+                    asker.key_asked.insert(id.clone(), now);
+                    outcome.notices.push((
+                        did,
+                        json!({ "type": KEY_REQUEST, "id": uuid::Uuid::new_v4().to_string(), "body": { "channel": channel, "from": from, "to": id } }),
+                    ));
                 }
                 Ok(outcome)
             }

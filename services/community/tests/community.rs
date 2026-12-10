@@ -1428,6 +1428,19 @@ async fn keys_are_passed_on_as_they_are_to_those_in_the_room_and_invitations_rin
     let key = bob.next_of(&format!("{V}keys")).await;
     assert_eq!((key["body"]["from"].as_str(), key["body"]["kid"].as_str(), &key["body"]["jwe"]), (Some(a_id.as_str()), Some("a1"), &jwe));
 
+    // Bob can't open Alice's frames: he asks for her key, and she is asked, once
+    // however often he asks within a few seconds; nobody is asked for someone
+    // not in the room, or for the asker himself.
+    tell(&bob, "key-request", json!({ "channel": lounge, "of": [a_id, b_id, "p-nobody"] })).await;
+    let asked = alice.next_of(&format!("{V}key-request")).await;
+    assert_eq!((asked["body"]["from"].as_str(), asked["body"]["to"].as_str()), (Some(b_id.as_str()), Some(a_id.as_str())), "{asked}");
+    tell(&bob, "key-request", json!({ "channel": lounge, "of": [a_id] })).await;
+    while let Ok(Some(got)) = tokio::time::timeout(Duration::from_millis(400), alice.inbox.lock().await.recv()).await {
+        assert_ne!(got["type"], format!("{V}key-request"), "asked twice within a few seconds");
+    }
+    let refused = tell(&carol, "key-request", json!({ "channel": lounge, "of": [a_id] })).await.unwrap();
+    assert_eq!(refused["body"]["code"], "e.p.msg.not-in-room", "{refused}");
+
     // A still of a screen: only from someone sharing one, and passed on to the
     // others in the room as it was (sealed with the sharer's own key).
     let refused = tell(&alice, "still", json!({ "channel": lounge, "picture": "c2VhbGVk" })).await.unwrap();
