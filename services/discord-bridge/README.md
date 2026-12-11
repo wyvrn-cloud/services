@@ -33,6 +33,21 @@ channel, whatever is said on either side is said on the other:
   one of each emoji the Wyvrn side has. A thread here grows a thread from the
   Discord copy of its first post; a forum post is a Discord forum post.
 
+**Events** cross both ways once a Discord server is linked (no pairing needed):
+an event made, changed or cancelled in the Storm is made, changed or cancelled
+among the server's scheduled events, and one made on Discord (by anyone but the
+bot) is made in the Storm, the bridge its organizer, with what is changed or
+cancelled there after. An event in a Storm voice channel is one in the Discord
+voice channel matching it; on a stage or anywhere else it is "somewhere else"
+there, naming the place. A repeat Discord can say the same way (every day, or
+every N weeks on one day, in a zone whose clocks don't change, with no end) is
+Discord's repeat; any other shows on Discord as its next occurrence only, a new
+Discord event for each as the last ends. Covers cross both ways. Going and
+interested are each side's own. Discord cancels a voice event nobody started by
+itself, some hours after its start: that cancels nothing in the Storm, so
+someone starts it on Discord. Every five minutes the bridge also looks at both
+sides for an event the other lacks.
+
 A text channel pairs with a Discord text or announcement channel, and a forum
 with a Discord forum or media channel. Roles and channels are matched as a
 Discord import matched them (the Storm tells the bridge, and nobody else,
@@ -48,6 +63,9 @@ which post is which message.
    its token and turn on **Message Content Intent**.
 2. Run the bridge with the token as `DISCORD_BOT_TOKEN` (never in the config file).
    It registers one command, `/wyvrn link`, for members who may manage a server.
+   The invite link asks for what it needs, events included (Create Events,
+   Manage Events, and Connect for a voice channel's event); a server the bot
+   joined before events crossed has to give it those three, or add it again.
 
 ## Getting it into a Storm
 
@@ -84,3 +102,6 @@ every Storm it is in its profile each time it starts.
 
 - Polls are asked on both sides, but their votes are counted apart.
 - When Discord deletes the copy of a Wyvrn post, the post stays.
+- An event's change on Discord to a repeating event's times doesn't cross (Discord
+  moves its own on as each occurrence passes); its name, description, place and
+  cover do.

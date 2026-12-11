@@ -106,6 +106,17 @@ async fn serve(config: Config) -> anyhow::Result<()> {
     } else {
         tracing::warn!("no DISCORD_BOT_TOKEN: nothing is bridged");
     }
+    // Events, each side's looked at for what the other lacks, every few minutes.
+    if bridge.discord.is_some() {
+        let bridge = bridge.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            loop {
+                bridge.events_tick().await;
+                tokio::time::sleep(std::time::Duration::from_secs(wyvrn_discord_bridge::events::TICK)).await;
+            }
+        });
+    }
     // Its name, description and picture, to the communities it is in already.
     tokio::spawn({
         let bridge = bridge.clone();

@@ -25,6 +25,10 @@ tokio = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
+# Events: their times, and whether a repeat is the same on Discord (which has no
+# time zone) as in the event's own zone.
+chrono = { workspace = true }
+chrono-tz = "0.10"
 # Files bridged both ways: sealed as Wyvrn apps seal theirs, and put at the
 # community's files host (files/1.0's hash).
 aes-gcm = "0.10"

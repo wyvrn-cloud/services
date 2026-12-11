@@ -74,6 +74,7 @@ impl Service for BridgeService {
             let done = match message_type.strip_prefix(C) {
                 Some("message") => bridge.wyvrn_post(&sender, &body).await,
                 Some("changed") => bridge.wyvrn_changed(&sender, &body).await,
+                Some("event") => bridge.wyvrn_event(&sender, &body["event"], false).await,
                 Some("community") => {
                     bridge.took_community(&sender, &body);
                     Ok(())

@@ -12,8 +12,10 @@ use serde_json::{json, Value};
 /// The permissions the bot asks for when it is added to a server: View Channels,
 /// Send Messages, Send Messages in Threads, Create Public Threads, Read Message
 /// History, Add Reactions, Manage Webhooks, Attach Files, Embed Links (a reply
-/// is shown as one) and Mention Everyone (for a Wyvrn post that may).
-pub const PERMISSIONS: u64 = (1 << 10) | (1 << 11) | (1 << 38) | (1 << 35) | (1 << 16) | (1 << 6) | (1 << 29) | (1 << 15) | (1 << 14) | (1 << 17);
+/// is shown as one) and Mention Everyone (for a Wyvrn post that may); and for
+/// events, Create Events, Manage Events (to change one made on Discord as it is
+/// changed on Wyvrn) and Connect (an event in a voice channel needs it there).
+pub const PERMISSIONS: u64 = (1 << 10) | (1 << 11) | (1 << 38) | (1 << 35) | (1 << 16) | (1 << 6) | (1 << 29) | (1 << 15) | (1 << 14) | (1 << 17) | (1 << 44) | (1 << 33) | (1 << 20);
 /// Administrator, and Mention Everyone: who may ping `@everyone`, `@here` and a
 /// role that isn't mentionable.
 pub const ADMINISTRATOR: u64 = 1 << 3;
@@ -22,8 +24,8 @@ pub const MENTION_EVERYONE: u64 = 1 << 17;
 pub const MANAGE_GUILD: u64 = 1 << 5;
 /// What the gateway sends the bot: servers and their channels, their own emoji,
 /// messages and reactions in them, and what messages say (a privileged intent, turned on for
-/// the bot in Discord's developer portal).
-pub const INTENTS: u64 = (1 << 0) | (1 << 3) | (1 << 9) | (1 << 10) | (1 << 15);
+/// the bot in Discord's developer portal); and scheduled events.
+pub const INTENTS: u64 = (1 << 0) | (1 << 3) | (1 << 9) | (1 << 10) | (1 << 15) | (1 << 16);
 /// Channels a pair may be made with: text and announcement channels, which pair
 /// with a Wyvrn text channel, and forum and media channels, which pair with a
 /// Wyvrn forum.
@@ -233,6 +235,25 @@ impl Discord {
         made["id"].as_str().map(str::to_string).ok_or(Failed { status: None, said: "a thread without an id".into() })
     }
 
+    /// A server's scheduled events.
+    pub async fn scheduled_events(&self, guild: &str) -> Result<Vec<Value>, Failed> {
+        Ok(self.bot(Method::GET, &format!("/guilds/{guild}/scheduled-events"), None).await?.as_array().cloned().unwrap_or_default())
+    }
+
+    /// A scheduled event made: as Discord now has it.
+    pub async fn create_scheduled_event(&self, guild: &str, body: &Value) -> Result<Value, Failed> {
+        self.bot(Method::POST, &format!("/guilds/{guild}/scheduled-events"), Some(body)).await
+    }
+
+    /// A scheduled event changed: as Discord now has it.
+    pub async fn modify_scheduled_event(&self, guild: &str, event: &str, body: &Value) -> Result<Value, Failed> {
+        self.bot(Method::PATCH, &format!("/guilds/{guild}/scheduled-events/{event}"), Some(body)).await
+    }
+
+    pub async fn delete_scheduled_event(&self, guild: &str, event: &str) -> Result<(), Failed> {
+        self.call(Method::DELETE, &format!("/guilds/{guild}/scheduled-events/{event}"), None, true).await.map(|_| ())
+    }
+
     /// `/wyvrn link code:<code>`, the bot's one command, for whoever may manage a server.
     pub async fn register_commands(&self, application: &str) -> Result<(), Failed> {
         let commands = json!([{
@@ -272,7 +293,7 @@ mod tests {
 
     #[test]
     fn the_invite_asks_for_what_the_bridge_does_and_no_more() {
-        assert_eq!(PERMISSIONS, 1024 + 2048 + 274877906944 + 34359738368 + 65536 + 64 + 536870912 + 32768 + 16384 + 131072);
-        assert!(Discord::invite_url("123").contains("permissions=309774765120"));
+        assert_eq!(PERMISSIONS, 1024 + 2048 + 274877906944 + 34359738368 + 65536 + 64 + 536870912 + 32768 + 16384 + 131072 + 17592186044416 + 8589934592 + 1048576);
+        assert!(Discord::invite_url("123").contains("permissions=17910551792704"));
     }
 }

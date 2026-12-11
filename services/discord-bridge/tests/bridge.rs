@@ -72,6 +72,22 @@ async fn fake_discord(State(fake): State<Arc<FakeDiscord>>, method: Method, uri:
     Json(match (method.as_str(), path.as_str()) {
         ("GET", "/guilds/g1/channels") => json!([{ "id": "900", "type": 0, "name": "general" }, { "id": "901", "type": 2, "name": "Voice" }, forum]),
         ("GET", "/guilds/g1/roles") => roles,
+        ("GET", "/guilds/g1/scheduled-events") => json!([]),
+        // An event as Discord has it once made or changed: what it was told, the bot its maker.
+        ("POST", "/guilds/g1/scheduled-events") => {
+            let mut made = said.clone();
+            made["id"] = json!(id);
+            made["guild_id"] = json!("g1");
+            made["creator_id"] = json!("777");
+            made["status"] = json!(1);
+            made
+        }
+        ("PATCH", p) if p.starts_with("/guilds/g1/scheduled-events/") => {
+            let mut changed = said.clone();
+            changed["id"] = json!(p.rsplit('/').next().unwrap_or_default());
+            changed["guild_id"] = json!("g1");
+            changed
+        }
         ("GET", p) if p.starts_with("/guilds/") => json!({ "id": "g1", "name": "Pillow Fort", "premium_tier": 0 }),
         ("GET", "/channels/910") => forum,
         ("GET", p) if p.starts_with("/channels/") => json!({ "id": "x", "type": 0 }),
@@ -520,4 +536,84 @@ async fn files_pictures_replies_pings_polls_and_forums_cross_and_matching_channe
         }
     };
     assert_eq!(answer["thread"], "discord-2001", "{answer}");
+}
+
+/// The community's events as the admin is shown them, waited for until `found`.
+async fn events_where(world: &World, found: impl Fn(&[Value]) -> bool) -> Vec<Value> {
+    for _ in 0..100 {
+        let listed = world.admin.ask(&format!("{C}events-request"), json!({})).await;
+        let events = listed["body"]["events"].as_array().cloned().unwrap_or_default();
+        if found(&events) {
+            return events;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the events never came to be as wanted")
+}
+
+#[tokio::test]
+async fn events_cross_both_ways_and_the_bridge_s_own_do_not_come_back() {
+    let world = World::start(false, |_| {}).await;
+    world.tell_bridge().await;
+    // Made before the server was linked: brought over when the bridge looks.
+    world.admin.ask(&format!("{C}create-event"), json!({ "title": "Early bird", "start": "2030-01-02T03:00:00Z", "timezone": "UTC" })).await;
+    world.linked().await;
+    world.bridge.events_tick().await;
+    let (_, _, early) = world.call_where(|(method, _, said)| method == "POST" && said["name"] == "Early bird").await;
+    assert_eq!(early["entity_metadata"]["location"], "Wyvrn");
+    assert_eq!(early["scheduled_end_time"], "2030-01-02T04:00:00Z");
+    // Looked at again, it is made no second time.
+    world.bridge.events_tick().await;
+    assert_eq!(world.calls().iter().filter(|(method, _, said)| method == "POST" && said["name"] == "Early bird").count(), 1);
+
+    // Monthly on the 5th, which Discord can't say: its next occurrence alone.
+    world.admin.ask(&format!("{C}create-event"), json!({ "title": "Club meeting", "start": "2030-01-05T03:00:00Z", "timezone": "UTC", "recurrence": { "rrule": "FREQ=MONTHLY" } })).await;
+    let (_, _, monthly) = world.call_where(|(method, _, said)| method == "POST" && said["name"] == "Club meeting").await;
+    assert!(monthly.get("recurrence_rule").is_none());
+    assert_eq!(monthly["scheduled_start_time"], "2030-01-05T03:00:00Z");
+
+    // Made on Wyvrn, somewhere else: an external event on Discord.
+    let made = world.admin.ask(&format!("{C}create-event"), json!({ "title": "Game night", "description": "Bring snacks", "start": "2030-01-04T03:00:00Z", "end": "2030-01-04T05:00:00Z", "timezone": "UTC", "location": "The park" })).await;
+    let event_id = made["body"]["event"]["event_id"].as_str().unwrap().to_string();
+    let (_, _, created) = world.call_where(|(method, uri, said)| method == "POST" && uri.ends_with("/guilds/g1/scheduled-events") && said["name"] == "Game night").await;
+    assert_eq!(created["name"], "Game night");
+    assert_eq!(created["entity_type"], 3);
+    assert_eq!(created["entity_metadata"]["location"], "The park");
+    assert_eq!(created["scheduled_start_time"], "2030-01-04T03:00:00Z");
+    assert_eq!(created["description"], "Bring snacks");
+    let discord_id = world.bridge.store.event_of(&world.community_did, &event_id).unwrap().expect("paired").discord_event;
+
+    // Its own event coming back from the gateway makes nothing.
+    world.event("GUILD_SCHEDULED_EVENT_CREATE", json!({ "id": discord_id, "guild_id": "g1", "creator_id": "777", "name": "Game night", "scheduled_start_time": "2030-01-04T03:00:00+00:00", "scheduled_end_time": "2030-01-04T05:00:00+00:00", "entity_type": 3, "entity_metadata": { "location": "The park" }, "status": 1 })).await;
+    assert_eq!(events_where(&world, |e| e.len() >= 3).await.len(), 3);
+
+    // Renamed on Wyvrn: changed on Discord.
+    world.admin.ask(&format!("{C}update-event"), json!({ "event_id": event_id, "title": "Board game night" })).await;
+    let (_, _, renamed) = world.call_where(|(method, uri, said)| method == "PATCH" && uri.ends_with(&discord_id) && said["name"] == "Board game night").await;
+    assert_eq!(renamed["entity_metadata"]["location"], "The park");
+
+    // Renamed on Discord: changed on Wyvrn; its echo of the bridge's own change isn't.
+    world.event("GUILD_SCHEDULED_EVENT_UPDATE", json!({ "id": discord_id, "guild_id": "g1", "creator_id": "777", "name": "Board game night", "description": "Bring snacks", "scheduled_start_time": "2030-01-04T03:00:00+00:00", "scheduled_end_time": "2030-01-04T05:00:00+00:00", "entity_type": 3, "entity_metadata": { "location": "The park" }, "status": 1 })).await;
+    world.event("GUILD_SCHEDULED_EVENT_UPDATE", json!({ "id": discord_id, "guild_id": "g1", "creator_id": "777", "name": "Chess night", "description": "Bring snacks", "scheduled_start_time": "2030-01-04T03:00:00+00:00", "scheduled_end_time": "2030-01-04T05:00:00+00:00", "entity_type": 3, "entity_metadata": { "location": "The park" }, "status": 1 })).await;
+    let events = events_where(&world, |e| e.iter().any(|e| e["title"] == "Chess night")).await;
+    let chess = events.iter().find(|e| e["title"] == "Chess night").unwrap();
+    assert_eq!(chess["location"], "The park");
+    assert_eq!(chess["description"], "Bring snacks");
+
+    // Cancelled on Wyvrn: cancelled on Discord.
+    world.admin.ask(&format!("{C}cancel-event"), json!({ "event_id": event_id })).await;
+    world.call_where(|(method, uri, said)| method == "PATCH" && uri.ends_with(&discord_id) && said["status"] == 4).await;
+
+    // Made on Discord, in its voice channel: made on Wyvrn, somewhere it names.
+    world.event("GUILD_SCHEDULED_EVENT_CREATE", json!({ "id": "d-2", "guild_id": "g1", "creator_id": "42", "name": "Movie night", "scheduled_start_time": "2030-02-01T03:00:00+00:00", "entity_type": 2, "channel_id": "901", "status": 1, "recurrence_rule": { "start": "2030-02-01T03:00:00+00:00", "frequency": 2, "interval": 1, "by_weekday": [4] } })).await;
+    let events = events_where(&world, |e| e.iter().any(|e| e["title"] == "Movie night")).await;
+    let movie = events.iter().find(|e| e["title"] == "Movie night").unwrap();
+    assert_eq!(movie["location"], "Voice on Discord");
+    assert_eq!(movie["recurrence"]["rrule"], "FREQ=WEEKLY;BYDAY=FR");
+    assert_eq!(movie["start"], "2030-02-01T03:00:00Z");
+    assert_eq!(movie["organizer"], world.bot_id.as_str());
+
+    // Cancelled there before it starts: cancelled here.
+    world.event("GUILD_SCHEDULED_EVENT_UPDATE", json!({ "id": "d-2", "guild_id": "g1", "creator_id": "42", "name": "Movie night", "scheduled_start_time": "2030-02-01T03:00:00+00:00", "entity_type": 2, "channel_id": "901", "status": 4 })).await;
+    events_where(&world, |e| e.iter().any(|e| e["title"] == "Movie night" && e["status"] == "cancelled")).await;
 }

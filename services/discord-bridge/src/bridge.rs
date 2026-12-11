@@ -527,11 +527,11 @@ impl Bridge {
         self
     }
 
-    fn discord(&self) -> anyhow::Result<&Discord> {
+    pub(crate) fn discord(&self) -> anyhow::Result<&Discord> {
         self.discord.as_ref().ok_or_else(|| anyhow::anyhow!("this bridge has no Discord bot token"))
     }
 
-    fn me(&self) -> Option<String> {
+    pub(crate) fn me(&self) -> Option<String> {
         self.me.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
@@ -676,7 +676,7 @@ impl Bridge {
     }
 
     /// The biggest file the community keeps; none where it keeps none.
-    fn max_file(&self, community: &str) -> Option<u64> {
+    pub(crate) fn max_file(&self, community: &str) -> Option<u64> {
         lock(&self.communities).get(community).and_then(|c| c["files"]["max_file_bytes"].as_u64())
     }
 
@@ -926,7 +926,7 @@ impl Bridge {
 
     /// A post's files to attach on Discord, up to `most` bytes in all; and how many
     /// of its files weren't.
-    async fn files_for_discord(&self, _community: &str, post: &Value, most: u64) -> (Vec<Outgoing>, usize) {
+    pub(crate) async fn files_for_discord(&self, _community: &str, post: &Value, most: u64) -> (Vec<Outgoing>, usize) {
         let items = post["media"].as_array().cloned().unwrap_or_default();
         let attachments = post["attachments"].as_array().cloned().unwrap_or_default();
         let (mut sent, mut left, mut total) = (Vec::new(), 0, 0u64);
@@ -1244,6 +1244,9 @@ impl Bridge {
             "MESSAGE_REACTION_ADD" => self.discord_reaction(data, true).await?,
             "MESSAGE_REACTION_REMOVE" => self.discord_reaction(data, false).await?,
             "INTERACTION_CREATE" => self.interaction(data).await?,
+            "GUILD_SCHEDULED_EVENT_CREATE" => self.discord_event_made(data).await?,
+            "GUILD_SCHEDULED_EVENT_UPDATE" => self.discord_event_changed(data).await?,
+            "GUILD_SCHEDULED_EVENT_DELETE" => self.discord_event_gone(data).await?,
             _ => {}
         }
         Ok(())

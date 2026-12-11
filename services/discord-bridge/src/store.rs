@@ -19,6 +19,7 @@ CREATE INDEX IF NOT EXISTS threads_discord ON threads (discord_thread);
 CREATE TABLE IF NOT EXISTS reactions (community TEXT NOT NULL, post TEXT NOT NULL, user_id TEXT NOT NULL, emoji TEXT NOT NULL, PRIMARY KEY (community, post, user_id, emoji));
 CREATE TABLE IF NOT EXISTS own_reactions (community TEXT NOT NULL, post TEXT NOT NULL, emoji TEXT NOT NULL, PRIMARY KEY (community, post, emoji));
 CREATE TABLE IF NOT EXISTS avatars (community TEXT NOT NULL, user_id TEXT NOT NULL, hash TEXT NOT NULL, avatar TEXT NOT NULL, PRIMARY KEY (community, user_id));
+CREATE TABLE IF NOT EXISTS events (community TEXT NOT NULL, event_id TEXT NOT NULL, guild TEXT NOT NULL, discord_event TEXT NOT NULL UNIQUE, from_discord INTEGER NOT NULL, mode TEXT NOT NULL, occurrence_end INTEGER NOT NULL, seen TEXT NOT NULL, wyvrn_image TEXT, discord_image TEXT, cancelled INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (community, event_id));
 ";
 
 fn schema() -> Schema {
@@ -33,7 +34,8 @@ CREATE TABLE IF NOT EXISTS copies (community {MYSQL_DID} NOT NULL, post VARCHAR(
 CREATE TABLE IF NOT EXISTS threads (community {MYSQL_DID} NOT NULL, root VARCHAR(64) NOT NULL, discord_thread VARCHAR(32) NOT NULL, PRIMARY KEY (community(200), root), KEY threads_discord (discord_thread)) {MYSQL_TABLE};
 CREATE TABLE IF NOT EXISTS reactions (community {MYSQL_DID} NOT NULL, post VARCHAR(64) NOT NULL, user_id VARCHAR(32) NOT NULL, emoji VARCHAR(64) NOT NULL, PRIMARY KEY (community(200), post, user_id, emoji)) {MYSQL_TABLE};
 CREATE TABLE IF NOT EXISTS own_reactions (community {MYSQL_DID} NOT NULL, post VARCHAR(64) NOT NULL, emoji VARCHAR(64) NOT NULL, PRIMARY KEY (community(200), post, emoji)) {MYSQL_TABLE};
-CREATE TABLE IF NOT EXISTS avatars (community {MYSQL_DID} NOT NULL, user_id VARCHAR(32) NOT NULL, hash VARCHAR(64) NOT NULL, avatar TEXT NOT NULL, PRIMARY KEY (community(200), user_id)) {MYSQL_TABLE};"
+CREATE TABLE IF NOT EXISTS avatars (community {MYSQL_DID} NOT NULL, user_id VARCHAR(32) NOT NULL, hash VARCHAR(64) NOT NULL, avatar TEXT NOT NULL, PRIMARY KEY (community(200), user_id)) {MYSQL_TABLE};
+CREATE TABLE IF NOT EXISTS events (community {MYSQL_DID} NOT NULL, event_id VARCHAR(64) NOT NULL, guild VARCHAR(32) NOT NULL, discord_event VARCHAR(32) NOT NULL UNIQUE, from_discord TINYINT NOT NULL, mode VARCHAR(8) NOT NULL, occurrence_end BIGINT NOT NULL, seen MEDIUMTEXT NOT NULL, wyvrn_image VARCHAR(128), discord_image VARCHAR(64), cancelled TINYINT NOT NULL, at BIGINT NOT NULL, PRIMARY KEY (community(200), event_id)) {MYSQL_TABLE};"
         )
     });
     Schema { sqlite: SQLITE, mysql }
@@ -63,6 +65,28 @@ pub struct Copy {
     pub content: Option<String>,
 }
 
+/// A Wyvrn event and the Discord event that is it on the other side.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventPair {
+    pub community: String,
+    pub event_id: String,
+    pub guild: String,
+    pub discord_event: String,
+    /// Made on Discord first (the Wyvrn event is the copy).
+    pub from_discord: bool,
+    /// How it is on Discord (`crate::events::Mode`): `once`, `repeat` or `next`.
+    pub mode: String,
+    /// Where the occurrence on Discord ends (seconds): for `next`, when to move on.
+    pub occurrence_end: i64,
+    /// The Discord event as the bridge last saw it (`crate::events::fingerprint`),
+    /// to tell a change from the echo of its own.
+    pub seen: String,
+    /// The cover's hash on Wyvrn, and on Discord, as last carried over.
+    pub wyvrn_image: Option<String>,
+    pub discord_image: Option<String>,
+    pub cancelled: bool,
+}
+
 pub struct Store {
     db: Db,
 }
@@ -75,6 +99,23 @@ fn copy_from(row: &wyvrn_service::db::Row) -> wyvrn_service::db::Result<Copy> {
     Ok(Copy { community: row.get(0)?, post: row.get(1)?, discord_channel: row.get(2)?, discord_message: row.get(3)?, from_discord: row.get::<i64>(4)? != 0, content: row.get(5)? })
 }
 
+fn event_from(row: &wyvrn_service::db::Row) -> wyvrn_service::db::Result<EventPair> {
+    Ok(EventPair {
+        community: row.get(0)?,
+        event_id: row.get(1)?,
+        guild: row.get(2)?,
+        discord_event: row.get(3)?,
+        from_discord: row.get::<i64>(4)? != 0,
+        mode: row.get(5)?,
+        occurrence_end: row.get(6)?,
+        seen: row.get(7)?,
+        wyvrn_image: row.get(8)?,
+        discord_image: row.get(9)?,
+        cancelled: row.get::<i64>(10)? != 0,
+    })
+}
+
+const EVENT: &str = "SELECT community, event_id, guild, discord_event, from_discord, mode, occurrence_end, seen, wyvrn_image, discord_image, cancelled FROM events";
 const PAIR: &str = "SELECT community, channel, discord_channel, webhook_id, webhook_token FROM pairs";
 const COPY: &str = "SELECT community, post, discord_channel, discord_message, from_discord, content FROM copies";
 
@@ -147,7 +188,18 @@ impl Store {
         let mut db = self.db.lock();
         db.execute("DELETE FROM links WHERE community = ?1", params![community])?;
         db.execute("DELETE FROM pairs WHERE community = ?1", params![community])?;
+        db.execute("DELETE FROM events WHERE community = ?1", params![community])?;
         Ok(pairs)
+    }
+
+    /// Every community linked to a Discord server: `(community, guild)`.
+    pub fn links(&self) -> anyhow::Result<Vec<(String, String)>> {
+        Ok(self.db.lock().query("SELECT community, guild FROM links ORDER BY at", params![], |row| Ok((row.get(0)?, row.get(1)?)))?)
+    }
+
+    /// The community a Discord server is linked to.
+    pub fn community_of_guild(&self, guild: &str) -> anyhow::Result<Option<String>> {
+        Ok(self.db.lock().query_row("SELECT community FROM links WHERE guild = ?1 ORDER BY at DESC", params![guild], |row| row.get(0))?)
     }
 
     // Pairs.
@@ -262,6 +314,29 @@ impl Store {
 }
 
 impl Store {
+    pub fn set_event(&self, event: &EventPair, now: i64) -> anyhow::Result<()> {
+        let mut db = self.db.lock();
+        db.execute("DELETE FROM events WHERE (community = ?1 AND event_id = ?2) OR discord_event = ?3", params![event.community, event.event_id, event.discord_event])?;
+        db.execute(
+            "INSERT INTO events (community, event_id, guild, discord_event, from_discord, mode, occurrence_end, seen, wyvrn_image, discord_image, cancelled, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![event.community, event.event_id, event.guild, event.discord_event, event.from_discord as i64, event.mode, event.occurrence_end, event.seen, event.wyvrn_image, event.discord_image, event.cancelled as i64, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn event_of(&self, community: &str, event_id: &str) -> anyhow::Result<Option<EventPair>> {
+        Ok(self.db.lock().query_row(&format!("{EVENT} WHERE community = ?1 AND event_id = ?2"), params![community, event_id], event_from)?)
+    }
+
+    pub fn event_on_discord(&self, discord_event: &str) -> anyhow::Result<Option<EventPair>> {
+        Ok(self.db.lock().query_row(&format!("{EVENT} WHERE discord_event = ?1"), params![discord_event], event_from)?)
+    }
+
+    pub fn forget_event(&self, discord_event: &str) -> anyhow::Result<()> {
+        self.db.lock().execute("DELETE FROM events WHERE discord_event = ?1", params![discord_event])?;
+        Ok(())
+    }
+
     /// A Discord account's picture as put at a community's files host, while it is
     /// still the picture whose hash is `hash` (Discord's).
     pub fn avatar_of(&self, community: &str, user: &str, hash: &str) -> anyhow::Result<Option<Value>> {
@@ -310,7 +385,17 @@ mod tests {
         assert_eq!(store.discord_count("c", "p", "👍").unwrap(), 2);
         assert!(store.react("c", "p", "u1", "👍", false).unwrap().is_empty());
         store.link("c", "g", Some("Guild"), 1).unwrap();
+        assert_eq!(store.links().unwrap(), vec![("c".to_string(), "g".to_string())]);
+        assert_eq!(store.community_of_guild("g").unwrap().as_deref(), Some("c"));
+        let event = EventPair { community: "c".into(), event_id: "evt-1".into(), guild: "g".into(), discord_event: "30".into(), from_discord: false, mode: "next".into(), occurrence_end: 9, seen: "{}".into(), wyvrn_image: Some("h".into()), discord_image: None, cancelled: false };
+        store.set_event(&event, 1).unwrap();
+        assert_eq!(store.event_on_discord("30").unwrap(), Some(event.clone()));
+        // Moved on to another Discord event: the one row, under the new id.
+        store.set_event(&EventPair { discord_event: "31".into(), ..event.clone() }, 2).unwrap();
+        assert!(store.event_on_discord("30").unwrap().is_none());
+        assert_eq!(store.event_of("c", "evt-1").unwrap().map(|e| e.discord_event).as_deref(), Some("31"));
         assert_eq!(store.unlink("c").unwrap(), vec![pair]);
+        assert!(store.event_of("c", "evt-1").unwrap().is_none());
         assert!(store.pair_on_discord("10").unwrap().is_none());
     }
 }
