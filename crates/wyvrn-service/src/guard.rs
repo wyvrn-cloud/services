@@ -66,6 +66,15 @@ pub fn is_public(ip: IpAddr) -> bool {
     }
 }
 
+/// Whether a host whose name gives `addresses` may be gone to: if any of them is
+/// public. A name may also answer with addresses that aren't: a server's own name,
+/// looked up on that server, gives its Docker bridges' too (seen on storm, where it
+/// kept the Discord bridge from its own Storm's files). The client connects only to
+/// the public ones ([`Guard`]'s resolver), so one is enough.
+fn reachable(addresses: &[IpAddr]) -> bool {
+    addresses.iter().copied().any(is_public)
+}
+
 #[derive(Clone, Default)]
 pub struct Guard {
     /// Hosts and addresses the operator allows although they are private, lowercased.
@@ -104,7 +113,7 @@ impl Guard {
             Ok(ip) => vec![ip],
             Err(_) => tokio::net::lookup_host((host.as_str(), 0)).await.map_err(|_| format!("{host} couldn't be found"))?.map(|address| address.ip()).collect(),
         };
-        if addresses.is_empty() || !addresses.iter().copied().all(is_public) {
+        if !reachable(&addresses) {
             return Err(format!("{host} is on a private network or this machine"));
         }
         Ok(url)
@@ -186,5 +195,17 @@ mod tests {
         assert!(guard.check("http://10.0.0.5:8080/", &["http", "https"]).await.is_ok());
         assert!(guard.check("ws://mediator:8080/ws", &["ws", "wss"]).await.is_ok());
         assert!(guard.check("wss://[::1]/", &["ws", "wss"]).await.is_err());
+    }
+
+    /// A name that answers with public and private addresses may be gone to (the
+    /// resolver then connects to the public ones); one with none public may not.
+    #[tokio::test]
+    async fn a_name_with_any_public_address_may_be_gone_to() {
+        let ips = |list: &[&str]| list.iter().map(|a| a.parse().unwrap()).collect::<Vec<IpAddr>>();
+        assert!(reachable(&ips(&["172.17.0.1", "172.18.0.1", "45.33.13.235"])));
+        assert!(reachable(&ips(&["fe80::1", "2600:3c00::2000:80ff:fee7:51be"])));
+        assert!(!reachable(&ips(&["172.17.0.1", "fe80::1", "127.0.0.1"])));
+        assert!(!reachable(&[]));
+        assert!(Guard::default().check("http://localhost/", &["http"]).await.is_err(), "only private addresses");
     }
 }
