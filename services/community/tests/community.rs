@@ -6649,3 +6649,47 @@ async fn a_pages_blame_is_worked_out_once_for_each_change_and_a_few_at_once() {
     assert_eq!(server.state.community.wiki_blames.lock().unwrap().get(&page).map(|(seq, lines)| (*seq, lines.len())), Some((1, 1)));
     assert_eq!(writer.community("wiki-blame-request", json!({ "page": page })).await["body"], blamed["body"]);
 }
+
+#[tokio::test]
+async fn a_post_held_for_later_is_listed_changed_and_posted_when_its_time_comes() {
+    let server = start_server("").await;
+    let admin = Peer::start(&server).await;
+    let member = Peer::start(&server).await;
+    server.admit(&[&admin, &member]);
+    let channel = open_channel(&admin, "general").await;
+    for peer in [&admin, &member] {
+        peer.community("join", json!({})).await;
+    }
+    let now = wyvrn_service::now();
+    // Held: answered with what the member holds, nothing posted yet.
+    let held = member.community("post", json!({ "channel": channel, "content": "later!", "send_at": now + 3600 })).await;
+    assert_eq!(kind(&held), "scheduled", "{held}");
+    let id = held["body"]["id"].as_str().unwrap().to_string();
+    assert_eq!(held["body"]["posts"][0]["content"], "later!");
+    assert_eq!(server.state.community.store.channel(&channel).unwrap().unwrap().latest_seq, 0);
+    // Too soon, a file, or nothing: refused.
+    for (body, code) in [
+        (json!({ "channel": channel, "content": "x", "send_at": now + 5 }), "e.p.msg.invalid-time"),
+        (json!({ "channel": channel, "content": "x", "send_at": now + 3600, "poll": { "question": "q" } }), "e.p.req.not-schedulable"),
+        (json!({ "channel": channel, "content": " ", "send_at": now + 3600 }), "e.p.msg.empty"),
+    ] {
+        assert_eq!(member.community("post", body).await["body"]["code"], code);
+    }
+    // Only its author sees it, and changes it.
+    assert_eq!(admin.community("scheduled-request", json!({})).await["body"]["posts"], json!([]));
+    assert_eq!(admin.community("edit-scheduled", json!({ "id": id, "content": "mine now" })).await["body"]["code"], "e.p.msg.unknown-post");
+    let edited = member.community("edit-scheduled", json!({ "id": id, "content": "later, edited", "send_at": now + 120 })).await;
+    assert_eq!((edited["body"]["posts"][0]["content"].clone(), edited["body"]["posts"][0]["send_at"].clone()), (json!("later, edited"), json!(now + 120)));
+    // Another, cancelled.
+    let other = member.community("post", json!({ "channel": channel, "content": "never", "send_at": now + 7200 })).await;
+    let other_id = other["body"]["id"].as_str().unwrap().to_string();
+    let cancelled = member.community("cancel-scheduled", json!({ "id": other_id })).await;
+    assert_eq!(cancelled["body"]["posts"].as_array().unwrap().len(), 1, "{cancelled}");
+    // Its time comes: posted as the member's, under its id, and they are told what they still hold.
+    wyvrn_community::server::post_due_scheduled(&server.state, now + 121);
+    let posted = server.state.community.store.post_by_id(&id).unwrap().expect("posted");
+    assert_eq!((posted.content.as_str(), posted.author_did.as_str()), ("later, edited", member.did().as_str()));
+    assert!(server.state.community.store.scheduled_of(&member.did(), None).unwrap().is_empty());
+    let told = member.next_of(&format!("{C}scheduled")).await;
+    assert_eq!(told["body"]["posts"], json!([]), "{told}");
+}

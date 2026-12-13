@@ -50,6 +50,7 @@ pub mod questions;
 pub mod roles;
 pub mod roster;
 pub mod sealing;
+pub mod scheduled;
 pub mod serve;
 pub mod server;
 pub mod store;

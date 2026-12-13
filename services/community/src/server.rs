@@ -1633,6 +1633,7 @@ pub async fn run_polls(state: Arc<AppState>) {
 /// Then counts the time those still in them spent there, for insights.
 pub fn sweep_once(state: &Arc<AppState>) {
     let at = now();
+    post_due_scheduled(state, at);
     let presence = state.rooms.sweep(&state.community, at);
     voice_send(state, &VoiceOutcome { live: presence, ..VoiceOutcome::default() });
     let seconds = state.rooms.uncounted(at);
@@ -1642,6 +1643,20 @@ pub fn sweep_once(state: &Arc<AppState>) {
                 tracing::warn!("counting time in voice: {e:#}");
             }
         }
+    }
+}
+
+/// Posts held for later whose time has come (scheduled.rs), each as its author's,
+/// and tells each author what they still hold.
+pub fn post_due_scheduled(state: &Arc<AppState>, at: i64) {
+    match state.community.post_due_scheduled(at) {
+        Ok(done) => {
+            for (author, outcome, scheduled) in done {
+                let _ = carry_out(state, &author, outcome);
+                send_later(state, author, scheduled);
+            }
+        }
+        Err(error) => tracing::warn!("posting what was held for later: {error:#}"),
     }
 }
 

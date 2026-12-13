@@ -1310,6 +1310,16 @@ const SQLITE: &str = "CREATE TABLE IF NOT EXISTS members (
     -- Posts brought in from elsewhere (a Discord server's history): each run's
     -- numbers in a channel. Read by time among the rest, never sent out as new,
     -- and not a hole for an app to fill.
+    -- Posts held to be posted later (community/1.0's Posting later): the whole
+    -- `post` message, posted as its author's when `send_at` comes.
+    CREATE TABLE IF NOT EXISTS scheduled_posts (
+        id TEXT PRIMARY KEY,
+        author TEXT NOT NULL,
+        channel TEXT NOT NULL,
+        message TEXT NOT NULL,
+        send_at INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS imported_ranges (
         channel TEXT NOT NULL,
         from_seq INTEGER NOT NULL,
@@ -1713,7 +1723,9 @@ const SQLITE: &str = "CREATE TABLE IF NOT EXISTS members (
     CREATE INDEX IF NOT EXISTS wiki_versions_by_seq ON wiki_versions (page, seq);
     CREATE INDEX IF NOT EXISTS announce_followers_by_channel ON announce_followers (channel);
     CREATE INDEX IF NOT EXISTS announce_queue_by_due ON announce_queue (next_at);
-    CREATE INDEX IF NOT EXISTS event_queue_by_due ON event_queue (next_at)";
+    CREATE INDEX IF NOT EXISTS event_queue_by_due ON event_queue (next_at);
+    CREATE INDEX IF NOT EXISTS scheduled_posts_by_due ON scheduled_posts (send_at);
+    CREATE INDEX IF NOT EXISTS scheduled_posts_by_author ON scheduled_posts (author, send_at)";
 
 fn schema() -> Schema {
     static MYSQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -2130,6 +2142,14 @@ fn schema() -> Schema {
                 post VARCHAR(255) NOT NULL PRIMARY KEY,
                 extra MEDIUMTEXT NOT NULL
             ) {MYSQL_TABLE};
+            CREATE TABLE IF NOT EXISTS scheduled_posts (
+                id VARCHAR(64) NOT NULL PRIMARY KEY,
+                author {MYSQL_DID} NOT NULL,
+                channel VARCHAR(255) NOT NULL,
+                message MEDIUMTEXT NOT NULL,
+                send_at BIGINT NOT NULL,
+                created_at BIGINT NOT NULL
+            ) {MYSQL_TABLE};
             CREATE TABLE IF NOT EXISTS imported_ranges (
                 channel VARCHAR(255) NOT NULL,
                 from_seq BIGINT NOT NULL,
@@ -2510,6 +2530,8 @@ fn schema() -> Schema {
             CREATE INDEX IF NOT EXISTS announce_followers_by_channel ON announce_followers (channel);
             CREATE INDEX IF NOT EXISTS announce_queue_by_due ON announce_queue (next_at);
             CREATE INDEX IF NOT EXISTS event_queue_by_due ON event_queue (next_at);
+            CREATE INDEX IF NOT EXISTS scheduled_posts_by_due ON scheduled_posts (send_at);
+            CREATE INDEX IF NOT EXISTS scheduled_posts_by_author ON scheduled_posts (author(255), send_at);
             -- Signing secrets are kept sealed (WYV-32), longer than the 128 these
             -- once had: widened on a store from before, and nothing done after.
             ALTER TABLE event_hooks MODIFY secret TEXT NOT NULL;
@@ -5217,6 +5239,54 @@ impl Store {
 
     pub fn post_sent(&self, id: &str) -> Result<Option<i64>> {
         Ok(self.db.lock().query("SELECT sent_at FROM post_sent WHERE post = ?1", params![id], |row| row.get(0))?.into_iter().next())
+    }
+
+    /// Holds `message` (a `post`) to be posted as `author`'s at `send_at`
+    /// (community/1.0's "Posting later"), or changes one held under `id`.
+    pub fn hold_scheduled(&self, id: &str, author: &str, channel: &str, message: &Value, send_at: i64, created_at: i64) -> Result<()> {
+        self.db.lock().execute(
+            "INSERT OR REPLACE INTO scheduled_posts (id, author, channel, message, send_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![id, author, channel, message.to_string(), send_at, created_at],
+        )?;
+        Ok(())
+    }
+
+    /// What `author` holds to be posted later (of `channel`, where named), soonest
+    /// first: `(id, channel, message, send_at, created_at)`.
+    pub fn scheduled_of(&self, author: &str, channel: Option<&str>) -> Result<Vec<(String, String, Value, i64, i64)>> {
+        let mut db = self.db.lock();
+        let rows: Vec<(String, String, String, i64, i64)> = match channel {
+            Some(channel) => db.query(
+                "SELECT id, channel, message, send_at, created_at FROM scheduled_posts WHERE author = ?1 AND channel = ?2 ORDER BY send_at, id",
+                params![author, channel],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )?,
+            None => db.query(
+                "SELECT id, channel, message, send_at, created_at FROM scheduled_posts WHERE author = ?1 ORDER BY send_at, id",
+                params![author],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )?,
+        };
+        Ok(rows.into_iter().map(|(id, channel, message, send_at, created_at)| (id, channel, serde_json::from_str(&message).unwrap_or(Value::Null), send_at, created_at)).collect())
+    }
+
+    /// Lets go of what is held under `id` for `author`. Whether there was one.
+    pub fn drop_scheduled(&self, id: &str, author: &str) -> Result<bool> {
+        Ok(self.db.lock().execute("DELETE FROM scheduled_posts WHERE id = ?1 AND author = ?2", params![id, author])? > 0)
+    }
+
+    /// Takes everything due by `now` out of what is held: `(author, message)` each.
+    pub fn take_due_scheduled(&self, now: i64) -> Result<Vec<(String, String, Value)>> {
+        let mut db = self.db.lock();
+        let due: Vec<(String, String, String)> = db.query(
+            "SELECT id, author, message FROM scheduled_posts WHERE send_at <= ?1 ORDER BY send_at, id LIMIT 200",
+            params![now],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        for (id, _, _) in &due {
+            db.execute("DELETE FROM scheduled_posts WHERE id = ?1", params![id])?;
+        }
+        Ok(due.into_iter().map(|(id, author, message)| (id, author, serde_json::from_str(&message).unwrap_or(Value::Null))).collect())
     }
 
     pub fn set_post_extra(&self, id: &str, extra: &Value) -> Result<()> {

@@ -2199,7 +2199,12 @@ impl Community {
                 refuse(message, "e.p.msg.rules-not-accepted", "Accept this Storm's rules before posting.")
             }
 
+            // To be posted later (scheduled.rs).
+            POST if message["body"].get("send_at").is_some_and(|at| !at.is_null()) => self.schedule_post(&member, message, now),
             POST => self.post(&member, message, now, true),
+            crate::scheduled::SCHEDULED_REQUEST | crate::scheduled::EDIT_SCHEDULED | crate::scheduled::CANCEL_SCHEDULED => {
+                Ok(self.handle_scheduled(&member, message_type, message, now)?.unwrap_or_default())
+            }
             crate::announcements::PUBLISH => self.publish(&member, message, now),
             crate::announcements::FOLLOW_CODE_REQUEST => self.follow_code(&member, message, now),
             crate::announcements::FOLLOW => self.follow(&member, message, now),
