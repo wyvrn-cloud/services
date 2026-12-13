@@ -35,6 +35,11 @@ async fn start_endpoint() -> String {
                     }
                 })
             }),
+        )
+        // Takes only `moq-lite-06` of what it is offered, as a voice relay takes its wire format.
+        .route(
+            "/proto",
+            get(|upgrade: WebSocketUpgrade| async move { upgrade.protocols(["moq-lite-06"]).on_upgrade(|_socket| async move {}) }),
         );
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     format!("127.0.0.1:{}", address.port())
@@ -119,6 +124,22 @@ async fn a_granted_client_posts_through_the_relay_and_opens_a_socket_through_it(
 
     let released = socket.request(&message("release", json!({}))).await.unwrap();
     assert_eq!(released.message_type(), format!("{PIURI}/released"));
+}
+
+#[tokio::test]
+async fn a_socket_opened_through_the_relay_offers_its_subprotocols_and_says_the_one_chosen() {
+    let endpoint = start_endpoint().await;
+    let relay = start_relay(Carries::All).await;
+    let alice = client();
+    let mut socket = alice.connect_websocket(&relay).await.unwrap();
+    socket.request(&message("request", json!({}))).await.unwrap();
+    let open = message("open", json!({ "endpoint": format!("ws://{endpoint}/proto"), "protocols": ["webtransport", "moq-lite-06", ""] }));
+    let opened = socket.request(&open).await.unwrap();
+    assert_eq!(opened.message["body"]["protocol"], "moq-lite-06", "{}", opened.message);
+    // Offering none, none is said.
+    let plain = message("open", json!({ "endpoint": format!("ws://{endpoint}/ws") }));
+    let opened = socket.request(&plain).await.unwrap();
+    assert!(opened.message["body"].get("protocol").is_none(), "{}", opened.message);
 }
 
 #[tokio::test]

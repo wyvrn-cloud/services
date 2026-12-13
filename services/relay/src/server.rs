@@ -223,6 +223,8 @@ async fn open(state: &Arc<AppState>, received: &Received, sender: &str, tunnels:
     }
     let id = received.message["id"].as_str().ok_or_else(|| Refusal::malformed("open needs an id"))?.to_string();
     let socket = state.relay.open(sender, &received.message).await?;
+    // The subprotocol the far end chose, said back in `opened`.
+    let chosen = socket.protocol().map(str::to_string);
     let (upstream, mut downstream) = socket.split();
     let (to, from) = (sender.to_string(), addressed(received));
     let (reader_state, thid, largest) = (state.clone(), id.clone(), state.relay.config.max_bytes);
@@ -265,7 +267,7 @@ async fn open(state: &Arc<AppState>, received: &Received, sender: &str, tunnels:
         tell(json!({ "id": uuid::Uuid::new_v4().to_string(), "type": CLOSE, "thid": thid, "body": {} })).await;
     });
     tunnels.insert(id, Tunnel { upstream: Arc::new(Mutex::new(upstream)), reading });
-    Ok(received.reply(OPENED, json!({})))
+    Ok(received.reply(OPENED, chosen.map_or_else(|| json!({}), |protocol| json!({ "protocol": protocol }))))
 }
 
 /// A frame the client sends on a connection it opened. Answered only with a

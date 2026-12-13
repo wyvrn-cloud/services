@@ -284,8 +284,26 @@ impl Relay {
         let mut config = tungstenite::protocol::WebSocketConfig::default();
         config.max_message_size = Some(self.config.max_bytes);
         config.max_frame_size = Some(self.config.max_bytes);
-        let response =
-            self.sockets.get(url).upgrade().web_socket_config(config).send().await.map_err(|e| Refusal::unreachable(format!("{endpoint}: {e}")))?;
+        // The subprotocols the client would offer itself (a voice channel's media
+        // over WebSocket negotiates its wire format this way).
+        let protocols: Vec<String> = message["body"]["protocols"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|p| !p.is_empty() && p.len() <= 128 && p.chars().all(|c| c.is_ascii_graphic() && c != ','))
+            .take(32)
+            .map(str::to_string)
+            .collect();
+        let response = self
+            .sockets
+            .get(url)
+            .upgrade()
+            .protocols(protocols)
+            .web_socket_config(config)
+            .send()
+            .await
+            .map_err(|e| Refusal::unreachable(format!("{endpoint}: {e}")))?;
         response.into_websocket().await.map_err(|e| Refusal::unreachable(format!("{endpoint}: {e}")))
     }
 
