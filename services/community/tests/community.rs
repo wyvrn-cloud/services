@@ -1340,6 +1340,38 @@ async fn who_watches_a_share_is_said_in_presence_so_its_sharer_can_count_them() 
 }
 
 #[tokio::test]
+async fn who_isnt_fully_there_is_said_in_presence_and_one_whose_connection_went_is_away() {
+    let server = voice_server().await;
+    let (admin, member) = (Peer::start(&server).await, Peer::start(&server).await);
+    server.admit(&[&admin, &member]);
+    let made = admin.community("create-channel", json!({ "name": "lounge", "kind": "voice", "voice": {} })).await;
+    let lounge = made["body"]["created"].as_str().unwrap().to_string();
+    let admins = voice(&admin, "join", json!({ "channel": lounge })).await["body"]["participant"].as_str().unwrap().to_string();
+    let mut watcher = Live::open(&admin, &server).await;
+    watcher.send(&admin, "watch-presence", json!({})).await;
+    watcher.next_of(&admin, "presence").await;
+    // The member joins over a live connection of its own.
+    let mut theirs = Live::open(&member, &server).await;
+    theirs.send(&member, "join", json!({ "channel": lounge })).await;
+    let joined = watcher.next_of(&admin, "presence").await;
+    let id = joined["body"]["channels"][0]["participants"].as_array().unwrap().iter().find(|p| p["participant"] != admins.as_str()).unwrap()["participant"].as_str().unwrap().to_string();
+    let entry = |presence: &Value| presence["body"]["channels"][0]["participants"].as_array().unwrap().iter().find(|p| p["participant"] == id.as_str()).cloned().unwrap();
+    // Reconnecting, unable to hear the admin, on a poor connection: said, ill-formed values left out.
+    let body = json!({ "channel": lounge, "muted": false, "deafened": false, "sharing": {}, "link": "reconnecting", "unheard": [admins, admins, ""], "network": "poor" });
+    assert!(tell(&member, "state", body).await.is_none());
+    let told = entry(&watcher.next_of(&admin, "presence").await);
+    assert_eq!((told["link"].clone(), told["unheard"].clone(), told["network"].clone()), (json!("reconnecting"), json!([admins]), json!("poor")), "{told}");
+    // Unknown values and absent fields leave them as they were.
+    assert!(tell(&member, "state", json!({ "channel": lounge, "muted": true, "deafened": false, "sharing": {}, "link": "sideways" })).await.is_none());
+    let kept = entry(&watcher.next_of(&admin, "presence").await);
+    assert_eq!((kept["link"].clone(), kept["network"].clone()), (json!("reconnecting"), json!("poor")), "{kept}");
+    // Its live connection gone, it is kept a moment, and away meanwhile.
+    drop(theirs);
+    let away = entry(&watcher.next_of(&admin, "presence").await);
+    assert_eq!(away["away"], true, "{away}");
+}
+
+#[tokio::test]
 async fn on_a_stage_the_audience_listens_raises_hands_and_moderators_choose_who_speaks() {
     let server = voice_server().await;
     let (admin, member) = (Peer::start(&server).await, Peer::start(&server).await);

@@ -108,6 +108,13 @@ pub struct Participant {
     /// What they are watching (`<participant>/<kind>`), as their `state` last said:
     /// so a sharer can be told how many watch (community-voice/1.0's `watching`).
     pub watching: Vec<String>,
+    /// How its connection to the room's media stands, as its `state` last said
+    /// (`connecting`, `connected`, `reconnecting`; empty: never said).
+    pub link: String,
+    /// The participants whose sound it can't play, as its `state` last said.
+    pub unheard: Vec<String>,
+    /// `good` or `poor`, as its `state` last said (empty: never said).
+    pub network: String,
     /// When it last asked each other participant for their key (`key-request`),
     /// by their id: once in [`KEY_ASK_SECONDS`].
     pub key_asked: BTreeMap<String, i64>,
@@ -115,6 +122,24 @@ pub struct Participant {
 
 /// The most a `state`'s `watching` may name.
 const MOST_WATCHED: usize = 32;
+
+/// `state`'s `unheard`, kept only where well formed: participant ids, each once,
+/// at most [`MOST_WATCHED`].
+fn unheard_from(value: &Value) -> Option<Vec<String>> {
+    let list = value.as_array()?;
+    let mut out: Vec<String> = Vec::new();
+    for item in list.iter().filter_map(Value::as_str) {
+        if !item.is_empty() && item.len() <= 100 && !out.iter().any(|held| held == item) && out.len() < MOST_WATCHED {
+            out.push(item.to_string());
+        }
+    }
+    Some(out)
+}
+
+/// One of `allowed`, or `None` for anything else (kept as it was).
+fn one_of(value: &Value, allowed: &[&str]) -> Option<String> {
+    value.as_str().filter(|said| allowed.contains(said)).map(str::to_string)
+}
 
 /// `state`'s `watching`, kept only where well formed: `<participant>/<kind>`, a
 /// kind that can be shared, each once, at most [`MOST_WATCHED`].
@@ -430,17 +455,19 @@ impl Rooms {
     /// connection their device has spoken over, if one is open; otherwise they stay
     /// [`LIVE_GRACE`] for it to come back (`join` again), and are taken out by
     /// [`Rooms::sweep`] after. The same for a participant of its holder that joined
-    /// otherwise, if the holder holds no other. Nobody has left yet: no presence.
-    pub fn close_live(&self, id: u64, now: i64) {
+    /// otherwise, if the holder holds no other. Nobody has left yet, but those kept
+    /// are `away` meanwhile: the rooms they are in are returned, for their presence.
+    pub fn close_live(&self, id: u64, now: i64) -> Vec<String> {
         let mut inner = self.lock();
-        let Some(live) = inner.live.remove(&id) else { return };
+        let Some(live) = inner.live.remove(&id) else { return Vec::new() };
         let holds_another = inner.live.values().any(|other| other.did == live.did);
         // Each device's other open connection: its newest, where it has several.
         let mut others: Vec<(u64, &Live)> = inner.live.iter().filter(|(_, other)| other.did == live.did).map(|(id, other)| (*id, other)).collect();
         others.sort_by_key(|(id, _)| *id);
         let moved_to: HashMap<String, u64> = others.iter().flat_map(|(id, other)| other.devices.iter().map(move |device| (device.clone(), *id))).collect();
         let Inner { rooms, .. } = &mut *inner;
-        for room in rooms.values_mut() {
+        let mut away = Vec::new();
+        for (channel, room) in rooms.iter_mut() {
             for p in room.participants.values_mut() {
                 let joined_otherwise = p.live.is_none() && p.orphaned.is_none() && p.did == live.did && !holds_another;
                 if p.live != Some(id) && !joined_otherwise {
@@ -451,10 +478,19 @@ impl Rooms {
                     _ => {
                         p.live = None;
                         p.orphaned = Some(now);
+                        if !away.contains(channel) {
+                            away.push(channel.clone());
+                        }
                     }
                 }
             }
         }
+        away
+    }
+
+    /// `channel`'s presence, for every live connection watching that may see it.
+    pub fn presence_now(&self, community: &Community, channel: &str) -> Vec<(u64, Value)> {
+        self.presence_for_watchers(community, channel)
     }
 
     /// Who is in `channel`, as `presence` says them.
@@ -492,6 +528,19 @@ impl Rooms {
                 }
                 if !p.watching.is_empty() {
                     entry["watching"] = json!(p.watching);
+                }
+                // Who isn't fully there, for anyone shown the room (community-voice/1.0).
+                if !p.link.is_empty() {
+                    entry["link"] = json!(p.link);
+                }
+                if !p.unheard.is_empty() {
+                    entry["unheard"] = json!(p.unheard);
+                }
+                if !p.network.is_empty() {
+                    entry["network"] = json!(p.network);
+                }
+                if p.orphaned.is_some() {
+                    entry["away"] = json!(true);
                 }
                 entry
             })
@@ -766,6 +815,9 @@ impl Rooms {
                                 speaker: false,
                                 hand: None,
                                 watching: Vec::new(),
+                                link: String::new(),
+                                unheard: Vec::new(),
+                                network: String::new(),
                                 key_asked: BTreeMap::new(),
                             };
                             room.participants.insert(p.id.clone(), p.clone());
@@ -860,7 +912,20 @@ impl Rooms {
                     };
                     // What they watch, where they say (an app from before says nothing: as it was).
                     let watching = body.get("watching").and_then(watching_from).unwrap_or_else(|| p.watching.clone());
-                    let changed = p.muted != muted || p.deafened != deafened || p.sharing != sharing || p.hand != hand || p.watching != watching;
+                    let link = one_of(&body["link"], &["connecting", "connected", "reconnecting"]).unwrap_or_else(|| p.link.clone());
+                    let unheard = body.get("unheard").and_then(unheard_from).unwrap_or_else(|| p.unheard.clone());
+                    let network = one_of(&body["network"], &["good", "poor"]).unwrap_or_else(|| p.network.clone());
+                    let changed = p.muted != muted
+                        || p.deafened != deafened
+                        || p.sharing != sharing
+                        || p.hand != hand
+                        || p.watching != watching
+                        || p.link != link
+                        || p.unheard != unheard
+                        || p.network != network;
+                    p.link = link;
+                    p.unheard = unheard;
+                    p.network = network;
                     p.muted = muted;
                     p.deafened = deafened;
                     p.sharing = sharing;

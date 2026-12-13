@@ -1553,7 +1553,14 @@ async fn live_connection(state: Arc<AppState>, socket: WebSocket, client: Option
     }
     // Out of their rooms only if their device doesn't come back within the grace
     // (voice::LIVE_GRACE), which the sweep sees to.
-    state.rooms.close_live(id, now());
+    // Those kept are shown `away` meanwhile (community-voice/1.0).
+    for channel in state.rooms.close_live(id, now()) {
+        for (to, message) in state.rooms.presence_now(&state.community, &channel) {
+            if let Some(out) = state.live_sender(to) {
+                let _ = out.try_send(message);
+            }
+        }
+    }
     packing.abort();
     writing.abort();
 }
