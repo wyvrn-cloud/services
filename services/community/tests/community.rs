@@ -6693,3 +6693,39 @@ async fn a_post_held_for_later_is_listed_changed_and_posted_when_its_time_comes(
     let told = member.next_of(&format!("{C}scheduled")).await;
     assert_eq!(told["body"]["posts"], json!([]), "{told}");
 }
+
+#[tokio::test]
+async fn a_post_held_for_later_may_carry_files_kept_at_a_host() {
+    let server = start_server("").await;
+    let admin = Peer::start(&server).await;
+    let member = Peer::start(&server).await;
+    server.admit(&[&admin, &member]);
+    let channel = open_channel(&admin, "general").await;
+    for peer in [&admin, &member] {
+        peer.community("join", json!({})).await;
+    }
+    let now = wyvrn_service::now();
+    let file = json!({ "id": "f1", "media_type": "image/png", "data": { "links": ["https://files.example/f/x"], "hash": "Qm1" } });
+    // A file by reference, with no words: held, and listed with it.
+    let held = member.community("post", json!({ "channel": channel, "content": "", "send_at": now + 3600, "media": [{ "attachment": "f1" }], "attachments": [file] })).await;
+    assert_eq!(kind(&held), "scheduled", "{held}");
+    let id = held["body"]["id"].as_str().unwrap().to_string();
+    assert_eq!(held["body"]["posts"][0]["media"], json!([{ "attachment": "f1" }]), "{held}");
+    assert_eq!(held["body"]["posts"][0]["attachments"][0]["id"], "f1");
+    // Its words can still be changed, and emptied, since it has a file.
+    let edited = member.community("edit-scheduled", json!({ "id": id, "content": " " })).await;
+    assert_eq!(kind(&edited), "scheduled", "{edited}");
+    // A file carried in the message itself, or media naming nothing: refused.
+    let inline = json!({ "channel": channel, "content": "", "send_at": now + 3600, "media": [{ "attachment": "f1" }], "attachments": [{ "id": "f1", "data": { "base64": "AAAA" } }] });
+    assert_eq!(member.community("post", inline).await["body"]["code"], "e.p.msg.invalid-media");
+    let unnamed = json!({ "channel": channel, "content": "x", "send_at": now + 3600, "media": [{ "attachment": "nope" }], "attachments": [file] });
+    assert_eq!(member.community("post", unnamed).await["body"]["code"], "e.p.msg.invalid-media");
+    // Posted when its time comes, with its file.
+    wyvrn_community::server::post_due_scheduled(&server.state, now + 3601);
+    let posted = server.state.community.store.post_by_id(&id).unwrap().expect("posted");
+    assert_eq!(posted.author_did, member.did());
+    let with_media = server.state.community.store.post_extras_with_media_after("", 10).unwrap();
+    let (_, extra) = with_media.iter().find(|(post, _)| *post == id).expect("its file");
+    let extra: serde_json::Value = serde_json::from_str(extra).unwrap();
+    assert_eq!(extra["media"], json!([{ "attachment": "f1" }]), "{extra}");
+}

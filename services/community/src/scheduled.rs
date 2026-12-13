@@ -31,11 +31,14 @@ impl Community {
         if send_at < now + SOONEST || send_at > now + FURTHEST {
             return refuse(message, "e.p.msg.invalid-time", "Pick a time from a minute to a year from now.");
         }
-        if ["media", "attachments", "poll", "question", "bridged"].iter().any(|field| body.get(*field).is_some_and(|v| !v.is_null())) || message.get("attachments").is_some_and(|v| !v.is_null()) {
-            return refuse(message, "e.p.req.not-schedulable", "Only words can be posted later.");
+        // Words, and files kept at a host (`media`, by reference, as any post's
+        // are): nothing carried in the message itself, which isn't kept.
+        if ["poll", "question", "bridged"].iter().any(|field| body.get(*field).is_some_and(|v| !v.is_null())) || message.get("attachments").is_some_and(|v| !v.is_null()) {
+            return refuse(message, "e.p.req.not-schedulable", "Only words and files can be posted later.");
         }
+        let has_media = body.get("media").is_some_and(|v| !v.is_null());
         let content = body["content"].as_str().unwrap_or_default().trim();
-        if content.is_empty() {
+        if content.is_empty() && !has_media {
             return refuse(message, "e.p.msg.empty", "There is nothing to post.");
         }
         if content.chars().count() > self.config.max_post_length {
@@ -53,6 +56,16 @@ impl Community {
         let permission = if towards_thread { "send_in_threads" } else { "post" };
         if !self.may_in(sender, &channel, permission)? {
             return refuse(message, "e.p.trust.not-authorized", "You can't post in this channel.");
+        }
+        if has_media {
+            if !self.may_in(sender, &channel, "attach_files")? {
+                return refuse(message, "e.p.trust.not-authorized", "You can't attach files in this channel.");
+            }
+            // Its files checked as a post's are now, so a mistake is told while
+            // its author is there; and again when it is posted.
+            if let Err((code, comment)) = crate::posting::read_extra(body, &channel, towards_thread, now) {
+                return refuse(message, code, &comment);
+            }
         }
         if self.store.scheduled_of(sender, None)?.len() >= MOST_HELD {
             return refuse(message, "e.p.req.too-many", "You have as many posts waiting as can be held.");
@@ -98,7 +111,7 @@ impl Community {
                     };
                     if let Some(content) = body.get("content").and_then(Value::as_str) {
                         let content = content.trim();
-                        if content.is_empty() {
+                        if content.is_empty() && post["body"].get("media").is_none_or(Value::is_null) {
                             return refuse(message, "e.p.msg.empty", "There is nothing to post.").map(Some);
                         }
                         if content.chars().count() > self.config.max_post_length {
@@ -123,7 +136,7 @@ impl Community {
             .map(|(id, channel, post, send_at, created_at)| {
                 let body = &post["body"];
                 let mut entry = json!({ "id": id, "channel": channel, "content": body["content"], "send_at": send_at, "created_at": created_at });
-                for field in ["reply_to", "thread", "mentions"] {
+                for field in ["reply_to", "thread", "mentions", "media", "attachments"] {
                     if let Some(value) = body.get(field).filter(|v| !v.is_null()) {
                         entry[field] = value.clone();
                     }
