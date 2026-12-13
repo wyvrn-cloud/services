@@ -25,8 +25,12 @@ use wyvrn_service::{address, http::receive, now, Incoming, Service};
 use crate::config::Config;
 use crate::relay::{attached, Refusal, Relay, CLOSE, FRAME, OPEN, OPENED, PIURI, PROBLEM_REPORT, RELEASE, RELEASED, REQUEST, SEND, SENT, GRANT};
 
-/// How many connections one client socket may have open through the relay.
-const MAX_TUNNELS: usize = 4;
+/// How many connections one client socket may have open through the relay: its
+/// mediator's live connection, a live connection to each Storm it keeps (five by
+/// default on a computer), a voice channel's media, and room for one dialled
+/// again before the last has closed. (It was 4: a device in a voice channel
+/// through the relay ran out, 2026-12-12.) The machine-wide caps still hold (WYV-80).
+const MAX_TUNNELS: usize = 16;
 /// How long one connection through the relay lasts at most, and how long it is
 /// kept with nothing coming from the far end (security review WYV-80).
 const TUNNEL_LIFETIME: std::time::Duration = std::time::Duration::from_secs(4 * 3600);

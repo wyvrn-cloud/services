@@ -44,13 +44,27 @@ pub struct RelayConfig {
     /// The proxies whose X-Forwarded-For is believed, for the per-address socket
     /// cap (security review WYV-80); empty: the Docker networks' gateways.
     pub trusted_proxies: Vec<String>,
+    /// How many sends and sockets one client may have a minute (WYV-23).
+    /// Through a relay that carries `all`, an account's start-up (asking every
+    /// contact what it supports, its Storms' live connections) can be more than
+    /// the default in its first seconds (2026-12-12).
+    pub per_minute: u32,
 }
 
 impl Default for RelayConfig {
     fn default() -> Self {
         // Closed unless said otherwise (WYV-23): `open = true` (RELAY_OPEN) for a
         // relay anyone may use.
-        Self { carries: Carries::All, open: false, clients: Vec::new(), allow: Vec::new(), max_bytes: 16 * 1024 * 1024, timeout_seconds: 30, trusted_proxies: Vec::new() }
+        Self {
+            carries: Carries::All,
+            open: false,
+            clients: Vec::new(),
+            allow: Vec::new(),
+            max_bytes: 16 * 1024 * 1024,
+            timeout_seconds: 30,
+            trusted_proxies: Vec::new(),
+            per_minute: 120,
+        }
     }
 }
 
@@ -99,6 +113,9 @@ impl Config {
         }
         if let Some(allow) = env("RELAY_ALLOW") {
             self.relay.allow = list(allow);
+        }
+        if let Some(per) = env("RELAY_PER_MINUTE") {
+            self.relay.per_minute = per.trim().parse().map_err(|e| anyhow::anyhow!("RELAY_PER_MINUTE is {per:?}: {e}"))?;
         }
         if let Some(max) = env("RELAY_MAX_BYTES") {
             self.relay.max_bytes = max.trim().parse().map_err(|e| anyhow::anyhow!("RELAY_MAX_BYTES is {max:?}: {e}"))?;

@@ -76,5 +76,7 @@ Without Docker: `cargo run` in this directory (it reads `config/default.toml`).
 `config/default.toml`, or the file `--config` or `$RELAY_CONFIG` names. The
 environment overrides: `RELAY_BIND`, `RELAY_PUBLIC_URL`, `RELAY_DID_METHOD`,
 `RELAY_CARRIES`, `RELAY_OPEN`, `RELAY_CLIENTS`, `RELAY_ALLOW`, `RELAY_MAX_BYTES`
-(the largest message, and the largest frame; 16 MiB), and `RELAY_DATABASE_URL`
+(the largest message, and the largest frame; 16 MiB), `RELAY_PER_MINUTE` (sends
+and sockets one client may have a minute; 120: an account's start-up through a
+relay that carries `all` can want more), and `RELAY_DATABASE_URL`
 for its grants and keys in MySQL or MariaDB instead of the volume.

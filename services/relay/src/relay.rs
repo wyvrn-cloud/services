@@ -145,10 +145,14 @@ impl Relay {
             .build()?;
         // No redirects for sockets either: one followed would go wherever it said,
         // past the guard's check of the address asked for (security review WYV-23).
+        // HTTP/1.1 only: a WebSocket is asked for with an HTTP/1.1 upgrade, and
+        // a server that offers HTTP/2 (Caddy, in front of a Storm) takes that and
+        // the upgrade fails ("websocket upgrade failed", 2026-12-12).
         let sockets = reqwest::Client::builder()
             .dns_resolver(resolver)
             .connect_timeout(Duration::from_secs(config.timeout_seconds))
             .redirect(reqwest::redirect::Policy::none())
+            .http1_only()
             .build()?;
         let proxies = if config.trusted_proxies.is_empty() {
             wyvrn_service::client_address::Proxies::parse(&wyvrn_service::client_address::docker_gateways())?
@@ -199,9 +203,9 @@ impl Relay {
         }
     }
 
-    /// At most `PER_MINUTE` sends and sockets a minute from one client (WYV-23).
+    /// At most `per_minute` (120 unless set) sends and sockets a minute from one client (WYV-23).
     fn within_rate(&self, did: &str) -> Result<(), Refusal> {
-        const PER_MINUTE: u32 = 120;
+        let per_minute = self.config.per_minute.max(1);
         let minute = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64 / 60);
         let mut used = self.used.lock().unwrap_or_else(|p| p.into_inner());
         if used.len() > 10_000 {
@@ -212,7 +216,7 @@ impl Relay {
             *entry = (minute, 0);
         }
         entry.1 += 1;
-        if entry.1 > PER_MINUTE {
+        if entry.1 > per_minute {
             return Err(Refusal::new("e.p.req.rate-limited", "more than this relay carries a minute: wait a moment"));
         }
         Ok(())
