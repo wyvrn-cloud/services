@@ -508,6 +508,7 @@ async fn relay_page(state: &Arc<AppState>, sender: &str, message: &Value) -> any
                 state.pages.touch(&instance, at);
             }
             let mut said = body.clone();
+            crate::bot_pages::without_remote_media(&mut said);
             if kind != "problem-report" {
                 said["instance_id"] = json!(instance);
             }
