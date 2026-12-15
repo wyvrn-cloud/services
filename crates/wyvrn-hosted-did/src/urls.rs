@@ -26,8 +26,11 @@ impl Location {
         let mut parts = rest.split(':');
         // A port is written `%3A` in the host, since `:` separates the parts.
         let host = parts.next()?.replace("%3A", ":").replace("%3a", ":");
+        if !host_allowed(&host) {
+            return None;
+        }
         let path: Vec<String> = parts.map(str::to_string).collect();
-        (!host.is_empty() && path.iter().all(|segment| !segment.is_empty())).then_some(Self { scid, host, path })
+        path.iter().all(|segment| segment_allowed(segment)).then_some(Self { scid, host, path })
     }
 
     /// Whether another DID is at the same host and path: a `did:web` and the
@@ -84,6 +87,31 @@ impl Location {
     }
 }
 
+/// Whether `host` (its port, if any, decoded) is a domain name as did:web has it:
+/// dot-separated labels of letters, digits and `-` (RFC 1035, 1123), never an IP
+/// address, then perhaps `:` and a port. Anything else (`@`, `\`, `%`, a space)
+/// could make the address it is fetched from another host than it reads as:
+/// `id.example@evil.example` went to evil.example (security review 2026-12, HOST-7).
+fn host_allowed(host: &str) -> bool {
+    let (name, port) = match host.split_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (host, None),
+    };
+    if port.is_some_and(|port| port.is_empty() || port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().is_err()) {
+        return false;
+    }
+    let label = |label: &str| !label.is_empty() && label.len() <= 63 && !label.starts_with('-') && !label.ends_with('-') && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    // "It MUST NOT include IP addresses" (did:web): a dotted IPv4 address is
+    // labels of digits; an IPv6 one has brackets and colons, already refused.
+    !name.is_empty() && name.len() <= 253 && name.split('.').all(label) && name.parse::<std::net::Ipv4Addr>().is_err()
+}
+
+/// Whether a path segment can only be read as one: nothing empty, no `.` or
+/// `..` (which would go up a level), and no space, `\` or control character.
+fn segment_allowed(segment: &str) -> bool {
+    !segment.is_empty() && segment != "." && segment != ".." && !segment.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,11 +136,33 @@ mod tests {
         assert_eq!(root.web_document(), "https://example.com/.well-known/did.json");
         assert_eq!(Location::of("did:webvh:QmScid:example.com").unwrap().log(), "https://example.com/.well-known/did.jsonl");
         assert_eq!(root.whois(), "https://example.com/whois.vp");
+        assert_eq!(Location::of("did:web:localhost%3A8081:news").unwrap().host, "localhost:8081");
+        assert_eq!(Location::of("did:web:my-host.example:a@b").unwrap().path, vec!["a@b"]);
     }
 
     #[test]
     fn what_is_not_a_web_did_has_no_place() {
         for not in ["did:peer:4zQm", "did:web:", "did:webvh:QmScid", "did:web:a.example:", "did:web:a.example::b", "did:web:a.example/x", "did:web:a.example#key", "did:web:a.example?x=1"] {
+            assert!(Location::of(not).is_none(), "{not}");
+        }
+        // A host is a domain name, and nothing that could send a fetch elsewhere (HOST-7).
+        for not in [
+            "did:web:id.wyvrn.app@evil.example:user:bob",
+            "did:webvh:QmScid:id.example%40evil.example:alice",
+            "did:web:id.example\\evil.example",
+            "did:web:id.example%2Fevil",
+            "did:web:id example",
+            "did:web:-id.example",
+            "did:web:id..example",
+            "did:web:127.0.0.1",
+            "did:web:10.0.0.5%3A8443:a",
+            "did:web:%5B%3A%3A1%5D",
+            "did:web:id.example%3A",
+            "did:web:id.example%3A99999",
+            "did:web:id.example%3Aabc",
+            "did:web:id.example:..:x",
+            "did:web:id.example:a%20b:c d",
+        ] {
             assert!(Location::of(not).is_none(), "{not}");
         }
     }
