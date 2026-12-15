@@ -148,3 +148,26 @@ async fn a_link_carrying_an_invite_says_who_it_is_from() {
     assert_eq!(get(&state, "/dl?_oob=bm90IGFuIGludml0ZQ").await.0, StatusCode::OK);
     assert_eq!(get(&state, "/dl").await.0, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn one_client_sets_off_only_so_many_lookups_a_minute() {
+    // Security review 2026-12, SVC-4: every address not remembered was fetched for
+    // whoever asked, as fast as they asked.
+    let hosts = Arc::new(Hosts::default());
+    let state = server::AppState::new(Config { lookups_per_minute: 2, ..config() }, hosts.clone());
+    let proxies = Arc::new(wyvrn_service::client_address::Proxies::default());
+    let router = server::router(state).layer(axum::middleware::from_fn_with_state(proxies, wyvrn_service::fetch_budget::note_client));
+    let ask = |n: u32, from: [u8; 4]| {
+        let mut request = Request::builder().uri(format!("/card/a/did:web:id.example:nobody{n}.png")).body(Body::empty()).unwrap();
+        request.extensions_mut().insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((from, 4000))));
+        router.clone().oneshot(request)
+    };
+    assert_eq!(ask(1, [192, 0, 2, 1]).await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(ask(2, [192, 0, 2, 1]).await.unwrap().status(), StatusCode::NOT_FOUND);
+    let asked = hosts.asked.load(Ordering::SeqCst);
+    assert_eq!(ask(3, [192, 0, 2, 1]).await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(hosts.asked.load(Ordering::SeqCst), asked, "nothing fetched for it");
+    // What is remembered costs nothing, and another client has its own minute.
+    assert_eq!(ask(1, [192, 0, 2, 1]).await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(ask(3, [192, 0, 2, 2]).await.unwrap().status(), StatusCode::NOT_FOUND);
+}
