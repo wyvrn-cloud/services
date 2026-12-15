@@ -22,7 +22,7 @@ wyvrn-community [--config <path>] keep-discord-expressions <imported.json>
                                                        emoji and stickers here, for a bridge to write them as these
 wyvrn-community [--config <path>] import-discord <folder> <channel>...|--all [--map <discord-id>=<channel>]
                      [--text-only] [--no-threads] [--expressions <folder>] [--refresh-embeds] [--refresh-files]
-                     [--refresh-mentions] [--dry-run]
+                     [--refresh-mentions] [--skip-webhooks <id>[,<id>...]] [--dry-run]
                                                        a Discord channel's history and its threads (by its id or name; a
                                                        forum's by name; --all: every file in the folder) into the channel
                                                        here of the same category and name (or as --map says), read among its
@@ -30,7 +30,9 @@ wyvrn-community [--config <path>] import-discord <folder> <channel>...|--all [--
                                                        server; nobody notified; again, only what isn't there yet. Each file
                                                        is read as it goes, so a big channel needs no more memory than a
                                                        small one. The --refresh-* flags write the posts already imported
-                                                       again (see wyvrn-community-host's help). --dry-run says what it would do.
+                                                       again (see wyvrn-community-host's help). --skip-webhooks passes over
+                                                       what those webhooks said (a Discord bridge's, as wyvrn-discord-bridge
+                                                       webhooks lists them: what it reposted there). --dry-run says what it would do.
                                                        Safe while the server runs.
 wyvrn-community [--config <path>] import <folder>      bring the community in <folder> (an export's data/: identity.json,
                                                        community.sqlite, stickers.sqlite, files/) into where this server keeps

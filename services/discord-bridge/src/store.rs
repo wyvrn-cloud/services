@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS own_reactions (community TEXT NOT NULL, post TEXT NOT
 CREATE TABLE IF NOT EXISTS avatars (community TEXT NOT NULL, user_id TEXT NOT NULL, hash TEXT NOT NULL, avatar TEXT NOT NULL, PRIMARY KEY (community, user_id));
 CREATE TABLE IF NOT EXISTS events (community TEXT NOT NULL, event_id TEXT NOT NULL, guild TEXT NOT NULL, discord_event TEXT NOT NULL UNIQUE, from_discord INTEGER NOT NULL, mode TEXT NOT NULL, occurrence_end INTEGER NOT NULL, seen TEXT NOT NULL, wyvrn_image TEXT, discord_image TEXT, cancelled INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (community, event_id));
 CREATE TABLE IF NOT EXISTS open_pages (instance TEXT PRIMARY KEY, community TEXT NOT NULL, opener TEXT, note TEXT, at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS old_webhooks (community TEXT NOT NULL, webhook_id TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (community, webhook_id));
 ";
 
 fn schema() -> Schema {
@@ -37,7 +38,8 @@ CREATE TABLE IF NOT EXISTS reactions (community {MYSQL_DID} NOT NULL, post VARCH
 CREATE TABLE IF NOT EXISTS own_reactions (community {MYSQL_DID} NOT NULL, post VARCHAR(64) NOT NULL, emoji VARCHAR(64) NOT NULL, PRIMARY KEY (community(200), post, emoji)) {MYSQL_TABLE};
 CREATE TABLE IF NOT EXISTS avatars (community {MYSQL_DID} NOT NULL, user_id VARCHAR(32) NOT NULL, hash VARCHAR(64) NOT NULL, avatar TEXT NOT NULL, PRIMARY KEY (community(200), user_id)) {MYSQL_TABLE};
 CREATE TABLE IF NOT EXISTS events (community {MYSQL_DID} NOT NULL, event_id VARCHAR(64) NOT NULL, guild VARCHAR(32) NOT NULL, discord_event VARCHAR(32) NOT NULL UNIQUE, from_discord TINYINT NOT NULL, mode VARCHAR(8) NOT NULL, occurrence_end BIGINT NOT NULL, seen MEDIUMTEXT NOT NULL, wyvrn_image VARCHAR(128), discord_image VARCHAR(64), cancelled TINYINT NOT NULL, at BIGINT NOT NULL, PRIMARY KEY (community(200), event_id)) {MYSQL_TABLE};
-CREATE TABLE IF NOT EXISTS open_pages (instance VARCHAR(128) NOT NULL PRIMARY KEY, community {MYSQL_DID} NOT NULL, opener {MYSQL_DID}, note TEXT, at BIGINT NOT NULL, KEY open_pages_at (at)) {MYSQL_TABLE};"
+CREATE TABLE IF NOT EXISTS open_pages (instance VARCHAR(128) NOT NULL PRIMARY KEY, community {MYSQL_DID} NOT NULL, opener {MYSQL_DID}, note TEXT, at BIGINT NOT NULL, KEY open_pages_at (at)) {MYSQL_TABLE};
+CREATE TABLE IF NOT EXISTS old_webhooks (community {MYSQL_DID} NOT NULL, webhook_id VARCHAR(32) NOT NULL, at BIGINT NOT NULL, PRIMARY KEY (community(200), webhook_id)) {MYSQL_TABLE};"
         )
     });
     Schema { sqlite: SQLITE, mysql }
@@ -187,6 +189,9 @@ impl Store {
     /// Unlinked: its pairs go with it.
     pub fn unlink(&self, community: &str) -> anyhow::Result<Vec<Pair>> {
         let pairs = self.pairs(community)?;
+        for pair in &pairs {
+            self.keep_old_webhook(pair)?;
+        }
         let mut db = self.db.lock();
         db.execute("DELETE FROM links WHERE community = ?1", params![community])?;
         db.execute("DELETE FROM pairs WHERE community = ?1", params![community])?;
@@ -216,6 +221,9 @@ impl Store {
 
     pub fn unpair(&self, community: &str, channel: &str) -> anyhow::Result<Option<Pair>> {
         let pair = self.pair_of(community, channel)?;
+        if let Some(pair) = &pair {
+            self.keep_old_webhook(pair)?;
+        }
         self.db.lock().execute("DELETE FROM pairs WHERE community = ?1 AND channel = ?2", params![community, channel])?;
         Ok(pair)
     }
@@ -230,6 +238,27 @@ impl Store {
 
     pub fn pair_on_discord(&self, discord_channel: &str) -> anyhow::Result<Option<Pair>> {
         Ok(self.db.lock().query_row(&format!("{PAIR} WHERE discord_channel = ?1"), params![discord_channel], pair_from)?)
+    }
+
+    /// A webhook the bridge no longer posts by: what it posted is still a copy, to
+    /// an import of the server's history ([`Self::webhooks_ever`]).
+    fn keep_old_webhook(&self, pair: &Pair) -> anyhow::Result<()> {
+        let mut db = self.db.lock();
+        db.execute("DELETE FROM old_webhooks WHERE community = ?1 AND webhook_id = ?2", params![pair.community, pair.webhook_id])?;
+        db.execute("INSERT INTO old_webhooks (community, webhook_id, at) VALUES (?1, ?2, ?3)", params![pair.community, pair.webhook_id, wyvrn_service::now()])?;
+        Ok(())
+    }
+
+    /// Every webhook the bridge has posted by for a community, paired now or once:
+    /// what an import of the Discord server's history passes over.
+    pub fn webhooks_ever(&self, community: &str) -> anyhow::Result<Vec<String>> {
+        let mut ids: Vec<String> = self.pairs(community)?.into_iter().map(|p| p.webhook_id).collect();
+        for old in self.db.lock().query("SELECT webhook_id FROM old_webhooks WHERE community = ?1 ORDER BY at", params![community], |row| row.get::<String>(0))? {
+            if !ids.contains(&old) {
+                ids.push(old);
+            }
+        }
+        Ok(ids)
     }
 
     /// Whether a webhook is one of the bridge's own: what it posts is a copy.
@@ -435,7 +464,14 @@ mod tests {
         store.set_event(&EventPair { discord_event: "31".into(), ..event.clone() }, 2).unwrap();
         assert!(store.event_on_discord("30").unwrap().is_none());
         assert_eq!(store.event_of("c", "evt-1").unwrap().map(|e| e.discord_event).as_deref(), Some("31"));
+        store.pair(&Pair { channel: "art".into(), discord_channel: "11".into(), webhook_id: "w2".into(), ..pair.clone() }, 2).unwrap();
+        store.unpair("c", "art").unwrap();
+        assert_eq!(store.webhooks_ever("c").unwrap(), vec!["w".to_string(), "w2".to_string()]);
         assert_eq!(store.unlink("c").unwrap(), vec![pair]);
+        // Gone, and still the bridge's to an import.
+        let mut ever = store.webhooks_ever("c").unwrap();
+        ever.sort();
+        assert_eq!(ever, vec!["w".to_string(), "w2".to_string()]);
         assert!(store.event_of("c", "evt-1").unwrap().is_none());
         assert!(store.pair_on_discord("10").unwrap().is_none());
     }

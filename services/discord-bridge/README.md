@@ -92,6 +92,14 @@ which post is which message.
 
    An open page stays open while the bridge restarts (a week unused closes it).
 
+## Importing the Discord server's history after pairing
+
+What the bridge brought from Discord is skipped by an import already. What it
+reposted on Discord from the Storm (through its webhooks) would come in again
+as a bot's: `wyvrn-discord-bridge webhooks <community DID>` prints the
+`--skip-webhooks <ids>` to give `import-discord`, every webhook it has posted by
+there, paired now or once.
+
 ## Settings
 
 `config/default.toml`, and the environment over it: `BRIDGE_BIND`,
