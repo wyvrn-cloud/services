@@ -58,7 +58,9 @@ pub fn client() -> reqwest::Client {
 /// could otherwise have the bridge fetch from its own network and post the answer
 /// on Discord for them to read (security review 2026-12, HOST-4). That includes a
 /// community's own files: anyone can be a community to the bridge, and say where
-/// its files are (security review 2026-12 (re-review), HOST-R1).
+/// its files are (security review 2026-12 (re-review), HOST-R1). Discord's own
+/// addresses (a message's attachments, someone's picture, an event's cover) are
+/// fetched so too: they come in Discord's events, and nothing private is there.
 pub struct Guarded {
     guard: wyvrn_service::guard::Guard,
     client: reqwest::Client,

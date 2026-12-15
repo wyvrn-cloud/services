@@ -301,6 +301,45 @@ impl Messages for Source {
     }
 }
 
+/// An export without what some authors said: the bridge's own webhooks (a
+/// Discord export gives a webhook's message its webhook's id as the author's), so
+/// that what a bridge reposted on Discord from here isn't brought in again as a
+/// bot's. How many were passed over is counted each time it is read.
+pub struct Without<M> {
+    pub export: M,
+    pub authors: HashSet<String>,
+    skipped: std::cell::Cell<usize>,
+}
+
+impl<M: Messages> Without<M> {
+    pub fn new(export: M, authors: HashSet<String>) -> Self {
+        Self { export, authors, skipped: std::cell::Cell::new(0) }
+    }
+
+    /// How many messages were passed over since this was last asked.
+    pub fn skipped(&self) -> usize {
+        self.skipped.replace(0)
+    }
+}
+
+impl<M: Messages> Messages for Without<M> {
+    fn guild(&self) -> &Named {
+        self.export.guild()
+    }
+    fn channel(&self) -> &ExportChannel {
+        self.export.channel()
+    }
+    fn each(&self, f: &mut dyn FnMut(Message) -> anyhow::Result<()>) -> anyhow::Result<()> {
+        self.export.each(&mut |m| {
+            if self.authors.contains(&m.author.id) {
+                self.skipped.set(self.skipped.get() + 1);
+                return Ok(());
+            }
+            f(m)
+        })
+    }
+}
+
 /// The messages of the export file at `path`, each given to `f` as it is read:
 /// the file's `messages` array taken one element at a time, everything else in it
 /// passed over.
@@ -1679,6 +1718,16 @@ impl Writer<'_, '_> {
             }
             if seq >= first {
                 db.execute("INSERT INTO imported_ranges (channel, from_seq, to_seq, at) VALUES (?1, ?2, ?3, ?4)", params![channel.id, first, seq, ctx.now])?;
+                // The serials they were given: a stretch a delivery pass jumps, where
+                // nothing else took one among them.
+                let given: Option<(Option<i64>, Option<i64>, i64)> = db.query_row(
+                    "SELECT MIN(serial), MAX(serial), COUNT(*) FROM posts WHERE channel = ?1 AND seq BETWEEN ?2 AND ?3",
+                    params![channel.id, first, seq],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+                if let Some((Some(low), Some(high), count)) = given {
+                    crate::store::keep_imported_serials(&mut db, low, high, count, ctx.now)?;
+                }
             }
             Ok(())
         })?;
@@ -2021,6 +2070,28 @@ mod tests {
     }
 
     #[test]
+    fn what_the_bridge_reposted_on_discord_is_not_brought_in_again() {
+        let store = Store::in_memory().unwrap();
+        store.add_channel("fan", "fanart", "", "did:example:owner", 100).unwrap();
+        let said = message("10", "2020-01-01T00:00:00+00:00", "art!");
+        // Said here, reposted on Discord by the bridge's webhook (its id the author's).
+        let mut reposted = message("11", "2020-01-02T00:00:00+00:00", "said on Wyvrn");
+        reposted.author = User { id: "8001".into(), name: "Bea".into(), is_bot: true, ..Default::default() };
+        let mut other_bot = message("12", "2020-01-03T00:00:00+00:00", "a bot's");
+        other_bot.author = User { id: "8002".into(), name: "Helper".into(), is_bot: true, ..Default::default() };
+        let export = Export { guild: Named { id: "1".into(), name: "G".into() }, channel: ExportChannel { id: "900".into(), name: "fanart".into(), ..Default::default() }, messages: vec![said, reposted, other_bot] };
+        let without = Without::new(export, HashSet::from(["8001".to_string()]));
+        let channel = store.channel("fan").unwrap().unwrap();
+        let dir = std::env::temp_dir();
+        let planned = plan_one(&store, &dir, &without, &channel, false).unwrap();
+        assert_eq!((planned.posts, without.skipped(), without.skipped()), (2, 1, 0));
+        let written = write(&store, &without, &channel, &ctx(&dir), |_, _| {}).unwrap();
+        assert_eq!(written.posts, 2);
+        let ids: Vec<String> = imported_here(&store, "fan").unwrap().into_iter().collect();
+        assert!(ids.contains(&format!("{POST_PREFIX}10")) && ids.contains(&format!("{POST_PREFIX}12")) && !ids.contains(&format!("{POST_PREFIX}11")), "{ids:?}");
+    }
+
+    #[test]
     fn history_is_read_by_time_among_the_posts_there_and_never_sent_as_new() {
         let store = Store::in_memory().unwrap();
         store.add_channel("fan", "fanart", "", "did:example:owner", 100).unwrap();
@@ -2056,6 +2127,9 @@ mod tests {
         assert_eq!(store.imported_ranges().unwrap()["fan"], vec![(2, 4)]);
         // Nothing of it is sent out as new.
         assert_eq!(ids(store.posts_after(0, i64::MAX, 10).unwrap()), ["live-1"]);
+        // Their serials, after live-1's, a stretch a delivery pass jumps.
+        let jumped: Vec<(i64, i64)> = store.db.lock().query("SELECT from_serial, to_serial FROM imported_serials", params![], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        assert_eq!(jumped, vec![(2, 4)]);
         let art = store.post_by_id("discord-10").unwrap().unwrap();
         assert!(art.pinned);
         assert_eq!(art.rev, 0);

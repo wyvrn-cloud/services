@@ -7,14 +7,14 @@
 //! Each channel's file is read as it goes ([`history::Source`]), so a channel of
 //! any size takes the memory of one chunk of its posts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 
 use crate::discord_history::{self as history, Context as Setting, Target};
 use crate::files::Files;
-use crate::store::Store;
+use crate::store::{retried, Store, RETRY_WAIT};
 
 /// What `import-discord` was asked.
 pub struct Asked {
@@ -39,6 +39,10 @@ pub struct Asked {
     pub refresh_files: bool,
     /// Their text and whom they call on written again (`--refresh-mentions`).
     pub refresh_mentions: bool,
+    /// Authors passed over (`--skip-webhooks <id>[,<id>...]`): a Discord bridge's
+    /// webhooks, whose messages are what it reposted there from here
+    /// (`wyvrn-discord-bridge webhooks` lists them).
+    pub skip_authors: HashSet<String>,
 }
 
 impl Asked {
@@ -56,6 +60,7 @@ impl Asked {
             refresh_embeds: false,
             refresh_files: false,
             refresh_mentions: false,
+            skip_authors: HashSet::new(),
         };
         let mut args = args.iter();
         while let Some(arg) = args.next() {
@@ -67,6 +72,13 @@ impl Asked {
                 "--refresh-embeds" => asked.refresh_embeds = true,
                 "--refresh-files" => asked.refresh_files = true,
                 "--refresh-mentions" => asked.refresh_mentions = true,
+                "--skip-webhooks" => {
+                    let given = args.next().context("--skip-webhooks needs <id>[,<id>...]")?;
+                    for id in given.split(',').map(str::trim).filter(|id| !id.is_empty()) {
+                        anyhow::ensure!(id.chars().all(|c| c.is_ascii_digit()), "--skip-webhooks: {id} isn't a Discord id");
+                        asked.skip_authors.insert(id.to_string());
+                    }
+                }
                 "--expressions" => asked.expressions = Some(args.next().context("--expressions needs a folder")?.into()),
                 "--map" => {
                     let given = args.next().context("--map needs <discord-id>=<channel>")?;
@@ -173,8 +185,12 @@ pub fn run(store: &Store, files: Option<&Files>, public_url: &str, name: &str, a
     for target in &targets {
         println!("  {}", shown(target));
         let Ok(channel) = &target.channel else { continue };
-        let export = history::Source::open(&target.file)?;
+        let export = history::Without::new(history::Source::open(&target.file)?, asked.skip_authors.clone());
         let planned = history::plan_one(store, &asked.folder, &export, channel, asked.media)?;
+        let skipped = export.skipped();
+        if skipped > 0 {
+            println!("    {skipped} messages by the bridge's webhooks passed over (what it reposted there from here)");
+        }
         println!(
             "    {} posts to bring in, {} already here, {} system messages left out; {} files ({}){}",
             planned.posts,
@@ -234,10 +250,12 @@ pub fn run(store: &Store, files: Option<&Files>, public_url: &str, name: &str, a
         }
     }
     // The channels' imported posts are in what members are told of the community.
-    for (discord_id, posts) in store.claim_again(now)? {
+    // (Done again where MariaDB says a row changed since it was read: the running
+    // server writes meanwhile.)
+    for (discord_id, posts) in retried(RETRY_WAIT, || store.claim_again(now))? {
         println!("  {posts} posts by Discord account {discord_id} made the member's who claimed it");
     }
-    store.ask_to_tell_members()?;
+    retried(RETRY_WAIT, || store.ask_to_tell_members())?;
     println!("members are told the community as it now stands within a minute; they read the posts the next time they open those channels and scroll back, and nobody is notified");
     Ok(())
 }
@@ -291,10 +309,10 @@ fn refresh(
         }
     }
     if !asked.dry_run {
-        for (discord_id, posts) in store.claim_again(now)? {
+        for (discord_id, posts) in retried(RETRY_WAIT, || store.claim_again(now))? {
             println!("  {posts} posts by Discord account {discord_id} made the member's who claimed it");
         }
-        store.ask_to_tell_members()?;
+        retried(RETRY_WAIT, || store.ask_to_tell_members())?;
         println!("members are told the community as it now stands within a minute, and their apps take up the changed posts as they do an edit");
     }
     Ok(())

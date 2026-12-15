@@ -11,8 +11,11 @@
 //! - **From Discord**: an event made there by anyone but the bot is made in the
 //!   community (the bot its organizer), and what is changed there after is
 //!   changed here; one cancelled before it starts, or deleted, is cancelled.
+//!   A repeating one's times changed there (not Discord moving it on to its
+//!   next occurrence) change the Wyvrn event's, and its rule with them.
 //!   Discord cancels a voice event nobody started by itself, a while after its
-//!   start: that isn't carried over.
+//!   start: that isn't carried over, but a repeating one is made there again
+//!   from its next occurrence, so that it doesn't stop showing on Discord.
 //! - **Every few minutes** ([`Bridge::events_tick`]) each side's events are looked
 //!   at for one the other lacks (made before the link, or while the bridge was
 //!   down), and a [`Mode::Next`] event moves on to its next occurrence.
@@ -321,6 +324,49 @@ pub fn wyvrn_fields(event: &Value, seen: Option<&Value>, times: bool) -> Value {
     body
 }
 
+/// How far apart a Discord repeat's occurrences are, where the bridge can say
+/// (every N days or N weeks, on one day).
+fn period(rule: &Value) -> Option<Duration> {
+    let interval = rule["interval"].as_i64().unwrap_or(1).max(1);
+    let days = rule["by_weekday"].as_array().map_or(0, Vec::len);
+    match (rule["frequency"].as_i64()?, days) {
+        (3, 0) => Some(Duration::days(interval)),
+        (2, 0 | 1) => Some(Duration::weeks(interval)),
+        _ => None,
+    }
+}
+
+/// Whether a repeating Discord event's times differ from what was seen other
+/// than by Discord moving it on to a later occurrence (whole periods later, as
+/// long): someone changed them there.
+pub fn times_changed(seen: &Value, event: &Value) -> bool {
+    let now = fingerprint(event);
+    let times = |f: &Value| parse_time(&f["start"]).map(|start| (start, parse_time(&f["end"])));
+    let (Some((was, was_end)), Some((is, is_end))) = (times(seen), times(&now)) else { return false };
+    if was == is && was_end == is_end {
+        return false;
+    }
+    let lasts = |start: DateTime<Utc>, end: Option<DateTime<Utc>>| end.map(|end| end - start);
+    if lasts(was, was_end) != lasts(is, is_end) {
+        return true;
+    }
+    match period(&event["recurrence_rule"]) {
+        Some(every) if is > was => (is - was).num_seconds() % every.num_seconds() != 0,
+        _ => true,
+    }
+}
+
+/// The first occurrence of a repeat ending after `now`, from one at `(start, end)`.
+pub fn next_occurrence((start, end): (DateTime<Utc>, DateTime<Utc>), rule: &Value, now: DateTime<Utc>) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    let every = period(rule)?;
+    let (mut start, mut end) = (start, end);
+    while end <= now || start <= now {
+        start += every;
+        end += every;
+    }
+    Some((start, end))
+}
+
 /// Whether a Discord event's place differs from what was seen.
 fn place_changed(seen: &Value, event: &Value) -> bool {
     let now = fingerprint(event);
@@ -486,7 +532,7 @@ impl Bridge {
         let (id, hash) = (event["id"].as_str()?, event["image"].as_str()?);
         let url = format!("{}/guild-events/{id}/{hash}.png", self.cdn);
         let most = self.max_file(community)?;
-        let (bytes, _) = crate::files::fetch(&self.http, &url, most).await.ok()??;
+        let (bytes, _) = crate::files::fetch_public(&self.guarded, &url, most).await.ok()??;
         let kept = self.keep_file(community, "cover.png", "image/png", &bytes, None).await.map_err(|error| tracing::warn!(%error, "keeping an event's cover from Discord")).ok()?;
         Some(json!({ "media": [kept.item], "attachments": [kept.attachment] }))
     }
@@ -546,6 +592,10 @@ impl Bridge {
             let before_start = parse_time(&event["scheduled_start_time"]).is_some_and(|start| start.timestamp() > now());
             if before_start {
                 self.cancel_here(&held, event).await?;
+            } else if Mode::from(&held.mode) == Mode::Repeat {
+                // Cancelled by Discord itself (nobody started it): made there again
+                // from its next occurrence, else it stops showing there.
+                self.made_again(&held).await?;
             }
             return Ok(());
         }
@@ -553,7 +603,18 @@ impl Bridge {
             return Ok(());
         }
         let mode = Mode::from(&held.mode);
-        let mut body = wyvrn_fields(event, Some(&seen), mode == Mode::Once);
+        let times = match mode {
+            Mode::Once => true,
+            Mode::Repeat => times_changed(&seen, event),
+            Mode::Next => false,
+        };
+        let mut body = wyvrn_fields(event, Some(&seen), times);
+        if mode == Mode::Repeat && times && body.get("start").is_some() && body.get("recurrence").is_none() {
+            // Its rule said again from its new start (a weekly one's day is the start's).
+            if let Some(rrule) = wyvrn_rule(event) {
+                body["recurrence"] = json!({ "rrule": rrule });
+            }
+        }
         if mode == Mode::Next {
             // Its rule is the Wyvrn event's: Discord's has none.
             body.as_object_mut().map(|b| b.remove("recurrence"));
@@ -583,6 +644,39 @@ impl Bridge {
         }
         let occurrence_end = parse_time(&event["scheduled_end_time"]).map_or(held.occurrence_end, |t| t.timestamp());
         self.store.set_event(&EventPair { seen: now_seen.to_string(), discord_image: event["image"].as_str().map(str::to_string), wyvrn_image, occurrence_end: if mode == Mode::Next { held.occurrence_end } else { occurrence_end }, ..held }, now())?;
+        Ok(())
+    }
+
+    /// A Wyvrn event repeating on Discord as Discord's own repeat, whose Discord
+    /// event Discord cancelled: that one taken away, and the event made there
+    /// again from its next occurrence.
+    async fn made_again(&self, held: &EventPair) -> anyhow::Result<()> {
+        let listed = self.ask(&held.community, &format!("{C}events-request"), json!({})).await?;
+        let Some(event) = listed["events"].as_array().into_iter().flatten().find(|e| e["event_id"] == held.event_id.as_str()).cloned() else { return Ok(()) };
+        if matches!(event["status"].as_str(), Some("cancelled" | "completed")) {
+            return Ok(());
+        }
+        let (Mode::Repeat, Some(repeat)) = mode_of(&event) else { return Ok(()) };
+        let Some((start, end)) = occurrence(&event).and_then(|at| next_occurrence(at, &repeat, Utc::now())) else { return Ok(()) };
+        let discord = self.discord()?;
+        if let Err(error) = discord.delete_scheduled_event(&held.guild, &held.discord_event).await {
+            tracing::info!(%error, "couldn't take away an event Discord cancelled");
+        }
+        let place = self.place_on_discord(&held.community, &held.guild, &event).await;
+        let mut body = discord_body(&event, &place, Some(&repeat), (start, end), false);
+        if body["description"].is_null() {
+            body.as_object_mut().map(|b| b.remove("description"));
+        }
+        if let Some(cover) = self.cover_for_discord(&held.community, &event).await {
+            body["image"] = json!(cover);
+        }
+        let made = discord.create_scheduled_event(&held.guild, &body).await?;
+        let Some(discord_event) = made["id"].as_str() else { anyhow::bail!("Discord gave an event without an id") };
+        tracing::info!(community = %held.community, event = %held.event_id, "made again on Discord after Discord cancelled it");
+        self.store.set_event(
+            &EventPair { discord_event: discord_event.to_string(), occurrence_end: end.timestamp(), seen: fingerprint(&made).to_string(), discord_image: made["image"].as_str().map(str::to_string), ..held.clone() },
+            now(),
+        )?;
         Ok(())
     }
 
@@ -738,5 +832,37 @@ mod tests {
         assert!(place_changed(&seen, &renamed));
         let new = wyvrn_fields(&discord, None, true);
         assert_eq!(new, json!({ "title": "Game night", "description": "Snacks", "start": "2027-01-08T03:00:00Z", "end": "2027-01-08T05:00:00Z", "timezone": "UTC" }));
+    }
+
+    #[test]
+    fn a_repeat_moved_on_by_discord_is_no_change_but_new_times_are() {
+        let weekly = json!({ "frequency": 2, "interval": 1, "by_weekday": [4] });
+        let at = |start: &str, end: &str| json!({ "name": "Game night", "scheduled_start_time": start, "scheduled_end_time": end, "entity_type": 3, "recurrence_rule": weekly });
+        let seen = fingerprint(&at("2027-01-08T03:00:00+00:00", "2027-01-08T05:00:00+00:00"));
+        // Discord moved on a week, or two: the same times.
+        assert!(!times_changed(&seen, &at("2027-01-15T03:00:00+00:00", "2027-01-15T05:00:00+00:00")));
+        assert!(!times_changed(&seen, &at("2027-01-22T03:00:00+00:00", "2027-01-22T05:00:00+00:00")));
+        // An hour later, longer, a day later: changed there.
+        assert!(times_changed(&seen, &at("2027-01-15T04:00:00+00:00", "2027-01-15T06:00:00+00:00")));
+        assert!(times_changed(&seen, &at("2027-01-08T03:00:00+00:00", "2027-01-08T06:00:00+00:00")));
+        let moved = at("2027-01-09T03:00:00+00:00", "2027-01-09T05:00:00+00:00");
+        assert!(times_changed(&seen, &moved));
+        assert!(!times_changed(&seen, &at("2027-01-08T03:00:00+00:00", "2027-01-08T05:00:00+00:00")));
+        // What crosses: the new times, and the rule on the new start's day.
+        let mut moved = moved;
+        moved["recurrence_rule"]["by_weekday"] = json!([5]);
+        let fields = wyvrn_fields(&moved, Some(&seen), true);
+        assert_eq!((fields["start"].as_str(), fields["recurrence"]["rrule"].as_str()), (Some("2027-01-09T03:00:00Z"), Some("FREQ=WEEKLY;BYDAY=SA")), "{fields}");
+    }
+
+    #[test]
+    fn a_repeat_discord_cancelled_is_made_again_from_its_next_occurrence() {
+        let t = |s: &str| parse_time(&json!(s)).unwrap();
+        let at = (t("2027-01-08T03:00:00Z"), t("2027-01-08T05:00:00Z"));
+        // Cancelled during the occurrence: the next one, a week on.
+        assert_eq!(next_occurrence(at, &json!({ "frequency": 2, "interval": 1, "by_weekday": [4] }), t("2027-01-08T03:30:00Z")), Some((t("2027-01-15T03:00:00Z"), t("2027-01-15T05:00:00Z"))));
+        assert_eq!(next_occurrence(at, &json!({ "frequency": 2, "interval": 2, "by_weekday": [4] }), t("2027-01-30T00:00:00Z")), Some((t("2027-02-05T03:00:00Z"), t("2027-02-05T05:00:00Z"))));
+        assert_eq!(next_occurrence(at, &json!({ "frequency": 3, "interval": 1 }), t("2027-01-08T04:00:00Z")), Some((t("2027-01-09T03:00:00Z"), t("2027-01-09T05:00:00Z"))));
+        assert_eq!(next_occurrence(at, &json!({ "frequency": 1, "interval": 1 }), t("2027-01-08T04:00:00Z")), None);
     }
 }

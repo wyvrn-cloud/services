@@ -16,7 +16,7 @@ use wyvrn_service::now;
 
 use crate::bridge::{fits, same_name, Bridge};
 use crate::discord::{Discord, PAIRABLE};
-use crate::store::Pair;
+use crate::store::{OpenPage, Pair};
 
 /// The page's id, as the profile lists it.
 pub const PAGE: &str = "discord";
@@ -24,16 +24,10 @@ pub const P: &str = "https://didcomm.org/workflow/1.0/";
 /// What opening it takes, in the community.
 const MAY: &[&str] = &["manage_community", "administrator"];
 
-/// One page open: whose community, and what to say on it next.
-#[derive(Debug, Clone)]
-struct Open {
-    community: String,
-    note: Option<(bool, String)>,
-}
-
 #[derive(Default)]
 pub struct Pages {
-    open: Mutex<HashMap<String, Open>>,
+    // The pages open (whose community, who opened it, what to say on it next)
+    // are kept in the store, so that a restart doesn't close them.
     /// Pairing going on in the background, by community: how far it has got (or
     /// how it ended), said on the page until it is next drawn after it ended.
     pairing: Arc<Mutex<HashMap<String, Pairing>>>,
@@ -91,19 +85,22 @@ impl Pages {
                 if body["template_id"] != PAGE {
                     return problem("template_not_found", "This bot has no such page.");
                 }
-                self.open.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(instance.clone(), Open { community: community.to_string(), note: None });
+                let opener = body["opener"]["member"].as_str().map(str::to_string);
+                if let Err(error) = bridge.store.set_open_page(&instance, &OpenPage { community: community.to_string(), opener, note: None }, now()) {
+                    tracing::warn!(%error, "keeping an open page");
+                    return problem("guard_failed", "The page couldn't be opened. Try again.");
+                }
             }
             "status" | "advance" | "cancel" => {}
             _ => return problem("guard_failed", "That can't be done here."),
         }
-        let Some(mut open) = self.open.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&instance).cloned() else {
+        let Some(mut open) = bridge.store.open_page(&instance, now()).ok().flatten().filter(|open| open.community == community) else {
             return problem("instance_not_found", "This page was closed. Open it again.");
         };
-        if open.community != community {
-            return problem("instance_not_found", "This page was closed. Open it again.");
-        }
         if kind == "cancel" || (kind == "advance" && body["event"] == "done") {
-            self.open.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&instance);
+            if let Err(error) = bridge.store.close_page(&instance) {
+                tracing::warn!(%error, "closing a page");
+            }
             return (format!("{P}complete"), json!({ "instance_id": instance, "state": "done", "status": "completed", "allowed_events": [], "ui": [{ "type": "pass", "text": "Done." }], "ui_profile": "receiver", "artifacts": {}, "action_menu": {} }));
         }
         if kind == "advance" {
@@ -115,7 +112,9 @@ impl Pages {
             .filter(|(_, said)| !said.is_empty());
         }
         let (ui, events) = self.drawn(bridge, community, open.note.take()).await;
-        self.open.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(instance.clone(), open);
+        if let Err(error) = bridge.store.set_open_page(&instance, &open, now()) {
+            tracing::warn!(%error, "keeping an open page");
+        }
         (format!("{P}status"), json!({ "instance_id": instance, "state": "main", "status": "active", "allowed_events": events, "ui": ui, "ui_profile": "receiver", "artifacts": { "template": PAGE }, "action_menu": {} }))
     }
 

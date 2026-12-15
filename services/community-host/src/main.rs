@@ -53,7 +53,7 @@ wyvrn-community-host [--config <path>] discord-survey <folder> [<channel>...] [-
                                                                   disk space. Counts only, as Markdown.
 wyvrn-community-host [--config <path>] import-discord <name> <folder> <channel>...|--all [--map <discord-id>=<channel>]
                      [--text-only] [--no-threads] [--expressions <folder>] [--refresh-embeds] [--refresh-files]
-                     [--refresh-mentions] [--dry-run]
+                     [--refresh-mentions] [--skip-webhooks <id>[,<id>...]] [--dry-run]
                                                                   a Discord channel's history and its threads
                                                                   (by its id or name; a forum's by name) into the channel
                                                                   here of the same category and name (or as
@@ -70,6 +70,10 @@ wyvrn-community-host [--config <path>] import-discord <name> <folder> <channel>.
                                                                   writes their text and whom they call on
                                                                   (people, roles, everyone) again. Any of the
                                                                   three together; safe to run again.
+                                                                  --skip-webhooks passes over what those
+                                                                  webhooks said: a Discord bridge's (as
+                                                                  wyvrn-discord-bridge webhooks lists them),
+                                                                  what it reposted there from here.
                                                                   --dry-run says what it would do.
 wyvrn-community-host [--config <path>] import-discord-roles <name> <folder> [--dry-run]
                                                                   a Discord server's roles and member

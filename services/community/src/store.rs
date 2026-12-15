@@ -325,6 +325,49 @@ pub const COUNT_SECTION: &str = "section";
 pub const TELL_MEMBERS: &str = "tell_members";
 /// Between a forum's id and a section's in a section count's `subject`.
 const SECTION_MARK: char = '\u{1f}';
+
+/// Whether an error is MariaDB's "Record has changed since last read" (1020):
+/// under its snapshot isolation (11.x), a row another connection wrote since
+/// this one's transaction began. Done again, it goes through.
+pub fn is_changed_since_read(error: &dyn std::fmt::Display) -> bool {
+    let text = error.to_string();
+    text.contains("1020") || text.contains("Record has changed since last read")
+}
+
+/// `work`, done again while it fails as [`is_changed_since_read`] says (five
+/// tries in all, waiting longer each time from `wait`): for a command that
+/// writes while the running server does (an import's end, a move).
+pub fn retried<T, E: std::fmt::Display>(wait: std::time::Duration, mut work: impl FnMut() -> std::result::Result<T, E>) -> std::result::Result<T, E> {
+    const TRIES: u32 = 5;
+    let mut tried = 1;
+    loop {
+        match work() {
+            Err(error) if tried < TRIES && is_changed_since_read(&error) => {
+                std::thread::sleep((wait * 2u32.pow(tried - 1)).min(std::time::Duration::from_secs(1)));
+                tried += 1;
+            }
+            done => return done,
+        }
+    }
+}
+
+/// Imported posts given the serials `from..=to`, `count` of them: kept as a
+/// stretch [`Store::posts_after`] jumps, where they are all it holds (as many
+/// posts as serials: nothing written meanwhile took one between them), joined to
+/// the stretch just before it where there is one. Else nothing is kept, and the
+/// stretch is looked through as any is.
+pub fn keep_imported_serials(db: &mut Session<'_>, from: i64, to: i64, count: i64, at: i64) -> Result<()> {
+    if count <= 0 || to - from + 1 != count {
+        return Ok(());
+    }
+    if db.execute("UPDATE imported_serials SET to_serial = ?1 WHERE to_serial = ?2", params![to, from - 1])? == 0 {
+        db.execute("INSERT INTO imported_serials (from_serial, to_serial, at) VALUES (?1, ?2, ?3)", params![from, to, at])?;
+    }
+    Ok(())
+}
+
+/// How long [`retried`] first waits.
+pub const RETRY_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 /// A post in a forum that counts towards its author's posts.
 const IN_FORUMS: &str = "channel IN (SELECT channel FROM channel_forum) AND channel NOT IN (SELECT channel FROM gallery_channels) \
     AND channel NOT IN (SELECT channel FROM channel_trash)";
@@ -1327,6 +1370,13 @@ const SQLITE: &str = "CREATE TABLE IF NOT EXISTS members (
         at INTEGER NOT NULL,
         PRIMARY KEY (channel, from_seq)
     );
+    -- Stretches of posts' serials that hold imported posts and nothing else
+    -- (Store::posts_after jumps them).
+    CREATE TABLE IF NOT EXISTS imported_serials (
+        from_serial INTEGER PRIMARY KEY,
+        to_serial INTEGER NOT NULL,
+        at INTEGER NOT NULL
+    );
     -- Private threads (community/1.0's `private`), and who is in each: only they,
     -- and whoever may manage threads in its channel, read it.
     CREATE TABLE IF NOT EXISTS private_threads (
@@ -2156,6 +2206,12 @@ fn schema() -> Schema {
                 to_seq BIGINT NOT NULL,
                 at BIGINT NOT NULL,
                 PRIMARY KEY (channel, from_seq)
+            ) {MYSQL_TABLE};
+            CREATE TABLE IF NOT EXISTS imported_serials (
+                from_serial BIGINT NOT NULL PRIMARY KEY,
+                to_serial BIGINT NOT NULL,
+                at BIGINT NOT NULL,
+                KEY imported_serials_to (to_serial)
             ) {MYSQL_TABLE};
             CREATE TABLE IF NOT EXISTS member_accounts (
                 did {MYSQL_DID} NOT NULL,
@@ -4464,12 +4520,32 @@ impl Store {
     /// to send, and someone who is never moved past it is looked for anew in all of
     /// it at every pass (storm, 2026-12-04: 990,000 imported posts, 20 s a pass,
     /// the database held all the while).
+    ///
+    /// A stretch of serials that holds imported posts and nothing else
+    /// (`imported_serials`, [`keep_imported_serials`]) isn't looked through at all:
+    /// the first pass after an import would otherwise read every post it brought.
     pub fn posts_after(&self, serial: i64, upto: i64, limit: usize) -> Result<Vec<Post>> {
-        let posts = self.db.lock().query(
-            &format!("SELECT {POST_COLUMNS} FROM posts WHERE serial > ?1 AND serial <= ?2 AND {NOT_IMPORTED} ORDER BY serial LIMIT ?3"),
-            params![serial, upto, limit as i64],
-            post_from,
-        )?;
+        let mut posts = Vec::new();
+        let mut from = serial;
+        while from < upto && posts.len() < limit {
+            let mut db = self.db.lock();
+            // In an imported stretch: on past it. (They don't overlap: the nearest
+            // one starting at or before the next serial is the only one it can be in.)
+            let nearest: Option<(i64, i64)> = db.query_row("SELECT from_serial, to_serial FROM imported_serials WHERE from_serial <= ?1 ORDER BY from_serial DESC LIMIT 1", params![from + 1], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            if let Some((_, to)) = nearest.filter(|(_, to)| *to > from) {
+                from = to;
+                continue;
+            }
+            // Up to the next imported stretch, looked through as before.
+            let next: Option<i64> = db.query_value("SELECT MIN(from_serial) FROM imported_serials WHERE from_serial > ?1", params![from + 1])?;
+            let until = next.map_or(upto, |next| (next - 1).min(upto));
+            posts.extend(db.query(
+                &format!("SELECT {POST_COLUMNS} FROM posts WHERE serial > ?1 AND serial <= ?2 AND {NOT_IMPORTED} ORDER BY serial LIMIT ?3"),
+                params![from, until, (limit - posts.len()) as i64],
+                post_from,
+            )?);
+            from = until;
+        }
         self.all_filled(posts)
     }
 
@@ -5821,5 +5897,65 @@ mod chunked_search {
         assert_eq!(ids(store.search(&words, None, None, None, Some(serials[2]), 10).unwrap()), newest_first[1..]);
         assert_eq!(ids(store.search(&words, Some("c"), None, Some(&["c".to_string()]), Some(serials[1]), 10).unwrap()), newest_first[2..]);
         assert!(store.search(&["nowhere".to_string()], None, None, None, None, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_delivery_pass_jumps_what_was_imported_and_nothing_else() {
+        let store = Store::in_memory().unwrap();
+        store.add_channel("c", "general", "", "did:example:owner", 1).unwrap();
+        store.admit("did:example:bea", Role::Member, 1).unwrap();
+        let bea = store.member("did:example:bea").unwrap().unwrap();
+        let ids = |posts: Vec<Post>| posts.into_iter().map(|p| p.id).collect::<Vec<_>>();
+        // Serials 1 to 8: live, three imported, live, two imported, live.
+        for (n, id) in ["a", "i1", "i2", "i3", "e", "i4", "i5", "h"].iter().enumerate() {
+            store.add_post("c", id, "hi", &bea, None, None, 10 + n as i64).unwrap();
+        }
+        {
+            let mut db = store.db.lock();
+            for (from, to) in [(2, 4), (6, 7)] {
+                db.execute("INSERT INTO imported_ranges (channel, from_seq, to_seq, at) VALUES ('c', ?1, ?2, 1)", params![from, to]).unwrap();
+                keep_imported_serials(&mut db, from, to, to - from + 1, 1).unwrap();
+            }
+            // Fewer posts than serials (someone else's among them): not jumped.
+            keep_imported_serials(&mut db, 20, 25, 3, 1).unwrap();
+        }
+        let stretches: Vec<(i64, i64)> = store.db.lock().query("SELECT from_serial, to_serial FROM imported_serials ORDER BY from_serial", params![], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        assert_eq!(stretches, vec![(2, 4), (6, 7)]);
+        assert_eq!(ids(store.posts_after(0, i64::MAX, 10).unwrap()), ["a", "e", "h"]);
+        assert_eq!(ids(store.posts_after(0, i64::MAX, 2).unwrap()), ["a", "e"]);
+        assert_eq!(ids(store.posts_after(1, 7, 10).unwrap()), ["e"]);
+        assert_eq!(ids(store.posts_after(3, i64::MAX, 10).unwrap()), ["e", "h"]);
+        assert!(store.posts_after(5, 7, 10).unwrap().is_empty());
+        assert!(store.posts_after(8, 8, 10).unwrap().is_empty());
+        // Imported again right after a stretch: one stretch.
+        let mut db = store.db.lock();
+        keep_imported_serials(&mut db, 8, 9, 2, 1).unwrap();
+        let joined: Option<i64> = db.query_row("SELECT to_serial FROM imported_serials WHERE from_serial = 6", params![], |row| row.get(0)).unwrap();
+        assert_eq!(joined, Some(9));
+    }
+
+    #[test]
+    fn a_write_mariadb_says_changed_since_read_is_tried_again() {
+        let changed = "ERROR 1020 (HY000): Record has changed since last read in table 'settings'";
+        let mut tries = 0;
+        let done: std::result::Result<i32, String> = retried(std::time::Duration::ZERO, || {
+            tries += 1;
+            if tries < 3 { Err(changed.to_string()) } else { Ok(7) }
+        });
+        assert_eq!((done, tries), (Ok(7), 3));
+        // Another error isn't tried again; nor is this one past five tries.
+        let mut tries = 0;
+        let other: std::result::Result<(), String> = retried(std::time::Duration::ZERO, || {
+            tries += 1;
+            Err("no such table".to_string())
+        });
+        assert_eq!((other, tries), (Err("no such table".to_string()), 1));
+        let mut tries = 0;
+        let stuck: std::result::Result<(), anyhow::Error> = retried(std::time::Duration::ZERO, || {
+            tries += 1;
+            Err(anyhow::anyhow!("Record has changed since last read in table 'settings'"))
+        });
+        assert!(stuck.is_err());
+        assert_eq!(tries, 5);
     }
 }

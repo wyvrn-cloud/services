@@ -16,7 +16,9 @@ channel, whatever is said on either side is said on the other:
   pings cross where Discord pinged them: `@everyone`/`@here` when Discord says it
   did, a role when it may be mentioned or the author may ping any. A Discord
   user who is a member here (an account they claimed, or linked and verified) is
-  pinged as that member. The Discord server's own emoji are the Storm's where it
+  pinged as that member. A Discord poll is a poll here, with its question,
+  answers, choice of one or more, and end (votes on each side are counted apart).
+  The Discord server's own emoji are the Storm's where it
   has them (by the id they were brought from, else by name), else `:name:`. A
   sticker the Storm brought in is sent as its own sticker; another is Discord's
   picture of it, linked from Discord, never copied.
@@ -42,10 +44,13 @@ voice channel matching it; on a stage or anywhere else it is "somewhere else"
 there, naming the place. A repeat Discord can say the same way (every day, or
 every N weeks on one day, in a zone whose clocks don't change, with no end) is
 Discord's repeat; any other shows on Discord as its next occurrence only, a new
-Discord event for each as the last ends. Covers cross both ways. Going and
+Discord event for each as the last ends. Covers cross both ways. A repeat's
+times changed on Discord (not Discord moving it on to its next occurrence)
+change the Storm event's, its rule with them. Going and
 interested are each side's own. Discord cancels a voice event nobody started by
-itself, some hours after its start: that cancels nothing in the Storm, so
-someone starts it on Discord. Every five minutes the bridge also looks at both
+itself, some hours after its start: that cancels nothing in the Storm, and a
+repeating one is made on Discord again from its next occurrence, so that it
+keeps showing there. Every five minutes the bridge also looks at both
 sides for an event the other lacks.
 
 A text channel pairs with a Discord text or announcement channel, and a forum
@@ -85,6 +90,16 @@ which post is which message.
      category. Or **pair** one channel with one of the server's. The bot needs
      Manage Webhooks there.
 
+   An open page stays open while the bridge restarts (a week unused closes it).
+
+## Importing the Discord server's history after pairing
+
+What the bridge brought from Discord is skipped by an import already. What it
+reposted on Discord from the Storm (through its webhooks) would come in again
+as a bot's: `wyvrn-discord-bridge webhooks <community DID>` prints the
+`--skip-webhooks <ids>` to give `import-discord`, every webhook it has posted by
+there, paired now or once.
+
 ## Settings
 
 `config/default.toml`, and the environment over it: `BRIDGE_BIND`,
@@ -102,6 +117,6 @@ every Storm it is in its profile each time it starts.
 
 - Polls are asked on both sides, but their votes are counted apart.
 - When Discord deletes the copy of a Wyvrn post, the post stays.
-- An event's change on Discord to a repeating event's times doesn't cross (Discord
-  moves its own on as each occurrence passes); its name, description, place and
-  cover do.
+- A change on Discord to the times of one occurrence of a Storm event that shows
+  there as its next occurrence only doesn't cross (the Storm's repeat has no
+  occurrence of its own to change); its name, description, place and cover do.

@@ -8,6 +8,10 @@ const USAGE: &str = "\
 wyvrn-discord-bridge [--config <path>] [serve]                 run the bridge
 wyvrn-discord-bridge [--config <path>] join <community> [code] ask to join a community
 wyvrn-discord-bridge [--config <path>] communities             the communities it is in
+wyvrn-discord-bridge [--config <path>] webhooks <community>    the webhooks it has posted by on the Discord server
+                                                               linked to it, now or once, as the community's
+                                                               import-discord --skip-webhooks takes them: what
+                                                               they said was said there first
 
 The config path is --config, else $BRIDGE_CONFIG, else config/default.toml.
 The Discord bot's token is DISCORD_BOT_TOKEN.";
@@ -38,6 +42,12 @@ async fn main() -> anyhow::Result<()> {
             for (did, name) in open_store(&config)?.communities()? {
                 println!("{did}\t{}", name.unwrap_or_default());
             }
+            Ok(())
+        }
+        ["webhooks", community] => {
+            let ids = open_store(&config)?.webhooks_ever(community)?;
+            anyhow::ensure!(!ids.is_empty(), "no webhooks for {community}: no channel of it was ever paired");
+            println!("--skip-webhooks {}", ids.join(","));
             Ok(())
         }
         ["help" | "--help" | "-h"] => {

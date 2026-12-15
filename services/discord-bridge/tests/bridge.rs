@@ -4,7 +4,8 @@
 //! answering as its API and its CDN do, and its gateway's events are handed to the
 //! bridge.
 
-use std::sync::{Arc, Mutex};
+use std::path::Path;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use axum::{
@@ -19,6 +20,7 @@ use didcomm_agent::{Agent, Identity};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Mutex as AsyncMutex};
 use wyvrn_discord_bridge::{bridge::Bridge, discord::Discord, pages::Pages, server as bridge_server, store::Store as BridgeStore};
+use wyvrn_service::db::Location;
 
 const C: &str = "https://wyvrn.app/community/1.0/";
 const W: &str = "https://didcomm.org/workflow/1.0/";
@@ -172,10 +174,26 @@ struct World {
     bridge: Arc<Bridge>,
     admin: Peer,
     bot_id: String,
+    /// The bridge's keys and endpoint, Discord's API, and the bridge its endpoint
+    /// hands what comes to: to start it again as after a restart.
+    bridge_keys: String,
+    bridge_url: String,
+    api: String,
+    serving: Arc<RwLock<Arc<bridge_server::AppState>>>,
+}
+
+/// A bridge as `main` makes one: on Discord, with the stand-in's CDN.
+fn new_bridge(keys: &str, url: &str, store: BridgeStore, api: &str, cdn: &str) -> Arc<Bridge> {
+    let agent = Agent::with_endpoint(Identity::from_json(keys).unwrap(), url).unwrap();
+    Arc::new(Bridge::new(agent, store, Some(Discord::new(api, "a-token")), "Discord bridge", "Bridges channels").with_cdn(cdn).with_private_hosts(&["127.0.0.1".to_string()]))
 }
 
 impl World {
     async fn start(files: bool, prepare: impl FnOnce(&wyvrn_community::store::Store)) -> Self {
+        Self::start_with(files, prepare, BridgeStore::scratch().unwrap()).await
+    }
+
+    async fn start_with(files: bool, prepare: impl FnOnce(&wyvrn_community::store::Store), bridge_store: BridgeStore) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let config: wyvrn_community::config::Config = toml::from_str(&format!(
@@ -202,11 +220,20 @@ impl World {
 
         let bridge_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bridge_url = format!("http://{}/", bridge_listener.local_addr().unwrap());
-        let bridge_agent = Agent::with_endpoint(Identity::generate().unwrap(), &bridge_url).unwrap();
-        let cdn = format!("{base}/cdn");
-        let bridge = Arc::new(Bridge::new(bridge_agent, BridgeStore::scratch().unwrap(), Some(Discord::new(&format!("{base}/api"), "a-token")), "Discord bridge", "Bridges channels").with_cdn(&cdn).with_private_hosts(&["127.0.0.1".to_string()]));
-        let bridge_state = Arc::new(bridge_server::AppState { bridge: bridge.clone(), pages: Pages::default(), did_document: None });
-        let bridge_app = bridge_server::router(bridge_state);
+        let bridge_keys = Identity::generate().unwrap().to_json().unwrap();
+        let (cdn, api) = (format!("{base}/cdn"), format!("{base}/api"));
+        let bridge = new_bridge(&bridge_keys, &bridge_url, bridge_store, &api, &cdn);
+        let serving = Arc::new(RwLock::new(Arc::new(bridge_server::AppState { bridge: bridge.clone(), pages: Pages::default(), did_document: None })));
+        // What comes to its endpoint goes to whichever bridge runs now.
+        let bridge_app = Router::new()
+            .route(
+                "/",
+                post(|State(serving): State<Arc<RwLock<Arc<bridge_server::AppState>>>>, body: Bytes| async move {
+                    let state = serving.read().unwrap().clone();
+                    wyvrn_service::http::receive(Arc::new(bridge_server::BridgeService(state)), body).await
+                }),
+            )
+            .with_state(serving.clone());
         tokio::spawn(async move { axum::serve(bridge_listener, bridge_app).await.unwrap() });
         bridge.discord_event("READY", &json!({ "user": { "id": "777" }, "application": { "id": "888" }, "guilds": [] })).await.unwrap();
 
@@ -237,7 +264,16 @@ impl World {
         let bot_id = store.member_id(&bridge.agent.did(), 1).unwrap();
         admin.ask(&format!("{C}approve-bot"), json!({ "member": bot_id, "approved": true })).await;
         admin.ask(&format!("{C}set-member"), json!({ "did": bridge.agent.did(), "role": "admin" })).await;
-        Self { state, community_did, fake, cdn, bridge, admin, bot_id }
+        Self { state, community_did, fake, cdn, bridge, admin, bot_id, bridge_keys, bridge_url, api, serving }
+    }
+
+    /// The bridge stopped and a fresh one started on its keys and its store's
+    /// file: it remembers what it kept, and nothing else.
+    async fn restart_bridge(&mut self, store: &Path) {
+        let bridge = new_bridge(&self.bridge_keys, &self.bridge_url, BridgeStore::open(&Location::Sqlite(store.to_path_buf())).unwrap(), &self.api, &self.cdn);
+        *self.serving.write().unwrap() = Arc::new(bridge_server::AppState { bridge: bridge.clone(), pages: Pages::default(), did_document: None });
+        bridge.discord_event("READY", &json!({ "user": { "id": "777" }, "application": { "id": "888" }, "guilds": [] })).await.unwrap();
+        self.bridge = bridge;
     }
 
     /// The community as it tells the bridge now (an admin that bridges).
@@ -379,6 +415,40 @@ async fn posts_cross_both_ways_once_a_server_is_linked_and_a_channel_paired() {
     // Nothing but the one post went to Discord.
     let posts = calls(&fake).into_iter().filter(|(m, uri, _)| m == "POST" && uri.starts_with("/api/webhooks/")).count();
     assert_eq!(posts, 1);
+}
+
+#[tokio::test]
+async fn a_restarted_bridge_keeps_its_open_page_and_asks_the_community_again() {
+    let dir = std::env::temp_dir().join(format!("wyvrn-bridge-restart-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("bridge.sqlite");
+    let mut world = World::start_with(false, |_| {}, BridgeStore::open(&Location::Sqlite(file.clone())).unwrap()).await;
+    let admin = &world.admin;
+    let general = admin.ask(&format!("{C}create-channel"), json!({ "name": "general" })).await["body"]["created"].as_str().unwrap().to_string();
+    admin.ask(&format!("{C}create-channel"), json!({ "name": "ideas", "kind": "forum", "tags": [{ "name": "Bug" }] })).await;
+    world.tell_bridge().await;
+    let instance = world.linked().await;
+    let paired = world.admin.page("advance", json!({ "instance_id": instance, "event": "pair", "input": { "channel": general, "discord_channel": "900" } })).await;
+    assert!(texts(&paired).contains("is paired with #general"), "{paired}");
+
+    // Stopped, and started again on the same file: it knows nothing of the
+    // community but what it kept.
+    world.restart_bridge(&file).await;
+    assert!(world.bridge.channels_of(&world.community_did).is_empty());
+    // The page opened before is still open, and drawn as it was: the pair named by
+    // its channels' names (the community was asked), the rest offered.
+    let page = world.admin.page("advance", json!({ "instance_id": instance, "event": "refresh", "input": {} })).await;
+    assert_eq!(page["type"], format!("{W}status"), "{page}");
+    assert!(!texts(&page).contains("Open it again"), "{page}");
+    assert!(texts(&page).contains("#general  ↔  #general on Discord"), "{page}");
+    assert!(!texts(&page).contains(&format!("#{general}")), "a channel named by its id: {page}");
+    assert!(texts(&page).contains("This community's channel") && texts(&page).contains("\"label\":\"#ideas\""), "{page}");
+    assert!(texts(&page).contains("Pair the 1 matching"), "{page}");
+    // Done there: closed, and no longer kept.
+    let done = world.admin.page("advance", json!({ "instance_id": instance, "event": "done", "input": {} })).await;
+    assert_eq!(done["type"], format!("{W}complete"), "{done}");
+    assert!(world.bridge.store.open_page(&instance, wyvrn_service::now()).unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
