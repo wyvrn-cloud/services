@@ -271,8 +271,10 @@ services:
       # "all" (sends, collecting and live delivery) or "sends" (messages to
       # others only).
       RELAY_CARRIES: "${RELAY_CARRIES:-all}"
-      # Anyone may register, or only the DIDs in RELAY_CLIENTS.
-      RELAY_OPEN: "${RELAY_OPEN:-true}"
+      # Only the DIDs in RELAY_CLIENTS may register, unless RELAY_OPEN=true:
+      # then anyone may, and posts and sockets go out from this machine's
+      # address for any DID that asks (security review HOST-6).
+      RELAY_OPEN: "${RELAY_OPEN:-false}"
       RELAY_CLIENTS: "${RELAY_CLIENTS:-}"
       # Hosts it may reach although they are on this machine or a private
       # network. Nothing private otherwise.

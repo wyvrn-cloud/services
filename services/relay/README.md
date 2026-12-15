@@ -24,8 +24,11 @@ says it again.
 
 ## Who it takes
 
-With `RELAY_OPEN=true` (the default) anyone who asks is granted. Otherwise only
-the DIDs in `RELAY_CLIENTS`. A grant is kept until the client releases it, or:
+With `RELAY_OPEN=true` anyone who asks is granted. Otherwise (the default, in
+the code, `config/default.toml` and `deploy/services`) only the DIDs in
+`RELAY_CLIENTS`. An open relay posts and opens sockets from its machine's
+address for any DID that asks; the repository's own `docker-compose.yml`, for
+trying it on this machine, opens it. A grant is kept until the client releases it, or:
 
 ```sh
 docker compose exec relay wyvrn-relay grants
@@ -69,6 +72,12 @@ before the HTTPS one. A `did:peer` relay names only the HTTP address, and
 clients connect to the same address with `ws://` in place of `http://`. Its
 proxy must pass WebSocket upgrades on `/`.
 
+The frames on a socket already open count against neither budget: a voice
+channel's media sends dozens a second, and when they were counted with the sends
+the socket was closed within the minute. A client holds at most 16 sockets
+through the relay, each kept at most four hours, or ten minutes with nothing
+from the far end.
+
 Without Docker: `cargo run` in this directory (it reads `config/default.toml`).
 
 ## Configuration
@@ -77,6 +86,7 @@ Without Docker: `cargo run` in this directory (it reads `config/default.toml`).
 environment overrides: `RELAY_BIND`, `RELAY_PUBLIC_URL`, `RELAY_DID_METHOD`,
 `RELAY_CARRIES`, `RELAY_OPEN`, `RELAY_CLIENTS`, `RELAY_ALLOW`, `RELAY_MAX_BYTES`
 (the largest message, and the largest frame; 16 MiB), `RELAY_PER_MINUTE` (sends
-and sockets one client may have a minute; 120: an account's start-up through a
-relay that carries `all` can want more), and `RELAY_DATABASE_URL`
+one client may have a minute; 120), `RELAY_SOCKETS_PER_MINUTE` (sockets one
+client may open a minute, a budget of their own so its sends never keep its live
+connections or a voice channel's media from opening; 60), and `RELAY_DATABASE_URL`
 for its grants and keys in MySQL or MariaDB instead of the volume.

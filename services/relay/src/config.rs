@@ -44,11 +44,15 @@ pub struct RelayConfig {
     /// The proxies whose X-Forwarded-For is believed, for the per-address socket
     /// cap (security review WYV-80); empty: the Docker networks' gateways.
     pub trusted_proxies: Vec<String>,
-    /// How many sends and sockets one client may have a minute (WYV-23).
-    /// Through a relay that carries `all`, an account's start-up (asking every
-    /// contact what it supports, its Storms' live connections) can be more than
-    /// the default in its first seconds (2026-12-12).
+    /// How many sends one client may have a minute (WYV-23). Through a relay
+    /// that carries `all`, an account's start-up (asking every contact what it
+    /// supports) can be more than the default in its first seconds (2026-12-12).
     pub per_minute: u32,
+    /// How many sockets one client may open a minute: a budget apart from the
+    /// sends, so a start-up's sends never keep its mediator's live connection, its
+    /// Storms' or a voice channel's media from opening. The frames on a socket
+    /// open count against neither (a voice channel's media is dozens a second).
+    pub sockets_per_minute: u32,
 }
 
 impl Default for RelayConfig {
@@ -64,6 +68,7 @@ impl Default for RelayConfig {
             timeout_seconds: 30,
             trusted_proxies: Vec::new(),
             per_minute: 120,
+            sockets_per_minute: 60,
         }
     }
 }
@@ -73,7 +78,8 @@ impl Config {
     /// often needs to: `RELAY_BIND`, `RELAY_PUBLIC_URL`, `RELAY_DID_METHOD`,
     /// `RELAY_CARRIES` (`sends` or `all`), `RELAY_OPEN` (`true` or `false`),
     /// `RELAY_CLIENTS` (DIDs) and `RELAY_ALLOW` (hosts), separated by commas or
-    /// whitespace, `RELAY_MAX_BYTES`, and `RELAY_TRUSTED_PROXIES`.
+    /// whitespace, `RELAY_PER_MINUTE`, `RELAY_SOCKETS_PER_MINUTE`,
+    /// `RELAY_MAX_BYTES`, and `RELAY_TRUSTED_PROXIES`.
     pub fn load(path: impl AsRef<Path>) -> anyhow::Result<Self> {
         let path = path.as_ref();
         let text = std::fs::read_to_string(path).map_err(|e| anyhow::anyhow!("reading config {}: {e}", path.display()))?;
@@ -116,6 +122,9 @@ impl Config {
         }
         if let Some(per) = env("RELAY_PER_MINUTE") {
             self.relay.per_minute = per.trim().parse().map_err(|e| anyhow::anyhow!("RELAY_PER_MINUTE is {per:?}: {e}"))?;
+        }
+        if let Some(per) = env("RELAY_SOCKETS_PER_MINUTE") {
+            self.relay.sockets_per_minute = per.trim().parse().map_err(|e| anyhow::anyhow!("RELAY_SOCKETS_PER_MINUTE is {per:?}: {e}"))?;
         }
         if let Some(max) = env("RELAY_MAX_BYTES") {
             self.relay.max_bytes = max.trim().parse().map_err(|e| anyhow::anyhow!("RELAY_MAX_BYTES is {max:?}: {e}"))?;

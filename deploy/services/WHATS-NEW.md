@@ -6,6 +6,16 @@ The images themselves arrive with each run: `wyvrn-did-host`, `wyvrn-stickers`, 
 
 The full compose blocks are in `docker-compose.yml` beside this file in wyvrn-services. Below, each is given as it goes in a compose file of the server's own (images carried over, `image:` and no `build:`).
 
+## The outbound relay: closed unless `RELAY_OPEN=true`, and sockets have a budget of their own (new 2026-12-14, new image)
+
+`RELAY_OPEN` now defaults to `false` in this compose file and in the image's own config, as the code always did (security review HOST-6): only the DIDs in `RELAY_CLIENTS` may register. **Before running the new image, check the server's `.env`**: a relay the app's users are offered must have `RELAY_OPEN=true` there, or every client but those listed is refused (`e.p.req.not-allowed`), and voice channels' media through the relay with them.
+
+The frames on a socket a client holds open through the relay no longer count against its sends a minute: counted, they ended a voice channel's media within the minute. `RELAY_PER_MINUTE` (120) is the sends alone; the new `RELAY_SOCKETS_PER_MINUTE` (60) is how many sockets one client may open a minute. Add it to the compose block's `environment` only to change it:
+
+```yaml
+      RELAY_SOCKETS_PER_MINUTE: "${RELAY_SOCKETS_PER_MINUTE:-60}"
+```
+
 ## Trusted proxies: the name each service reads (checked 2026-12-03)
 
 Each service believes `X-Forwarded-For` only from its trusted proxies, and with none set falls back to the Docker networks' gateways (`172.16.0.1` to `172.31.0.1`). Caddy in the same compose network reaches the services from its own container address (`172.18.0.x`), not a gateway, so a service whose setting isn't read counts every client as Caddy: everyone shares one address's limits. The names read are:
@@ -108,7 +118,7 @@ COMMUNITY_WEB_TRUSTED_PROXIES=172.16.0.0/12
 
 `/oauth/authorize` and `/sign-in/*` are opened in the person's own browser and can stay behind the challenge.
 
-With an Anubis new enough for CEL expressions (1.18 and later), in its bot policy, above the catch-all rules:
+With an Anubis new enough for CEL expressions (1.18 and later), in its bot policy, above the catch-all rules. Ask whether the `Upgrade` header is there before reading it: Anubis 1.28.2 fails every request without one on `headers["Upgrade"]` alone (seen on a Storm moved to its own server, 2026-12-03). The line is in single quotes because it starts with a double quote.
 
 ```yaml
 - name: wyvrn-community-machines
@@ -116,7 +126,7 @@ With an Anubis new enough for CEL expressions (1.18 and later), in its bot polic
   expression:
     any:
       - method == "POST" && path == "/"
-      - headers["Upgrade"] == "websocket"
+      - '"Upgrade" in headers && headers["Upgrade"] == "websocket"'
       - path.startsWith("/.well-known/")
       - path.startsWith("/oauth/") && path != "/oauth/authorize"
       - path == "/voice/auth"
@@ -209,7 +219,7 @@ communities.wyvrn.app {
   expression:
     any:
       - method == "POST" && (path == "/" || path.matches("^/c/[^/]+/?$"))
-      - headers["Upgrade"] == "websocket"
+      - '"Upgrade" in headers && headers["Upgrade"] == "websocket"'
       - path.matches("^(/c/[^/]+)?/\\.well-known/")
       - path.matches("^(/c/[^/]+)?/oauth/") && !path.endsWith("/oauth/authorize")
       - path == "/voice/auth" || path.startsWith("/export/")
@@ -301,11 +311,11 @@ Taken up when the Storm is next opened (restart the host to have it at once). A 
 
 Name an owner by their public address (`did:web:id.wyvrn.app:...`) where they have one: they are an owner under the DID they write from once they next write to the Storm, and stay one when their app moves to a new DID. One named by a `did:peer` stays one when they move too (from the version of 2026-11-07; before it, a move lost them it).
 
-## 5. Bringing a Storm run on its own onto the host (the Niko community)
+## 5. Bringing a Storm run on its own onto the host (the Niko Storm)
 
 `wyvrn-community-host import` copies a Storm run by `wyvrn-community` onto the host: its keys, everything it keeps, its sticker packs and its members' files. It keeps its public address (`community:<name>` at the DID host): once the host opens it, the address's document names the host, with the same keys, so members who hold the Storm by its address (`did:web:id.wyvrn.app:community:saikous`) reach it there without doing anything. A member who holds it by its own `did:web` (`did:web:saikous.community.<domain>`) doesn't: nothing answers there once the old server is stopped, and they add it again by its address. Nothing of the old server is changed, so going back is starting it again (and removing the Storm from the host: `wyvrn-community-host delete <name>`).
 
-For the Niko community (`community-niko`, address `community:saikous`, kept in the MySQL database `COMMUNITY_DB2` names, with its packs and files in `./community2`):
+For the Niko Storm (`community-niko`, address `community:saikous`, kept in the MySQL database `COMMUNITY_DB2` names, with its packs and files in `./community2`):
 
 1. Deploy the new `wyvrn-community-host` image first.
 2. Stop the old server, and keep it stopped: `docker compose stop community-niko`.
