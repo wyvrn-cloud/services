@@ -3814,6 +3814,43 @@ async fn a_webhook_calls_on_members_and_roles_as_allowed_mentions_says_and_autom
 }
 
 #[tokio::test]
+async fn a_webhook_calls_on_everyone_and_posts_only_as_its_maker_may_in_its_channel_now() {
+    let server = start_server_with("", true).await;
+    let (owner, maker, member) = (Peer::start(&server).await, Peer::start(&server).await, Peer::start(&server).await);
+    server.admit(&[&owner, &maker, &member]);
+    let general = open_channel(&owner, "general").await;
+    for peer in [&owner, &maker, &member] {
+        peer.community("join", json!({})).await;
+    }
+    let store = &server.state.community.store;
+    let hooks = wyvrn_community::store::RoleDef { id: "hooks".into(), name: "Hooks".into(), color: None, icon: None, position: 5, permissions: vec!["manage_webhooks".into(), "mention_everyone".into()], mentionable: false, hoist: false, self_assignable: false };
+    store.save_role(&hooks).unwrap();
+    store.give_role(&maker.did(), "hooks").unwrap();
+    let url = make_webhook(&maker, "w1", "Alerts", &general).await;
+    let http = reqwest::Client::new();
+    let calls_everyone = |got: &Value| got["mentions"].as_array().is_some_and(|m| m.iter().any(|m| m["who"] == "everyone"));
+    assert_eq!(http.post(&url).json(&json!({ "content": "@everyone up" })).send().await.unwrap().status(), 204);
+    let got = member.next_message().await;
+    assert!(calls_everyone(&got), "{got}");
+    // (STORM-12) Mention everyone denied its maker in this channel: shown, calling on nobody.
+    store.set_override(&general, "hooks", &[], &["mention_everyone".to_string()]).unwrap();
+    assert_eq!(http.post(&url).json(&json!({ "content": "@everyone again" })).send().await.unwrap().status(), 204);
+    let got = member.next_message().await;
+    assert_eq!(got["content"], "@everyone again");
+    assert!(!calls_everyone(&got), "{got}");
+    // Manage webhooks there taken from them: paused, as one whose maker left is.
+    store.set_override(&general, "hooks", &[], &["mention_everyone".to_string(), "manage_webhooks".to_string()]).unwrap();
+    assert_eq!(http.post(&url).json(&json!({ "content": "still here?" })).send().await.unwrap().status(), 403);
+    store.set_override(&general, "hooks", &[], &[]).unwrap();
+    // (Five posts in two seconds a webhook.)
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    assert_eq!(http.post(&url).json(&json!({ "content": "back" })).send().await.unwrap().status(), 204);
+    // And the channel hidden from them: the same.
+    store.set_override(&general, wyvrn_community::roles::EVERYONE_ROLE, &[], &["view_channel".to_string()]).unwrap();
+    assert_eq!(http.post(&url).json(&json!({ "content": "hidden" })).send().await.unwrap().status(), 403);
+}
+
+#[tokio::test]
 async fn a_webhook_posts_as_discords_do_and_changes_and_takes_back_its_own_posts() {
     let server = start_server_with("", true).await;
     let (owner, member) = (Peer::start(&server).await, Peer::start(&server).await);
@@ -3869,7 +3906,8 @@ async fn a_webhook_posts_as_discords_do_and_changes_and_takes_back_its_own_posts
     // Files, as a form: kept here, posted as attachments, an embed's image naming one.
     let form = reqwest::multipart::Form::new()
         .text("payload_json", json!({ "content": "Chart", "embeds": [{ "image": { "url": "attachment://chart.png" } }], "attachments": [{ "id": 0, "description": "This week" }] }).to_string())
-        .part("files[0]", reqwest::multipart::Part::bytes(b"PNGDATA".to_vec()).file_name("chart.png").mime_str("image/png").unwrap());
+        .part("files[0]", reqwest::multipart::Part::bytes(b"PNGDATA".to_vec()).file_name("chart.png").mime_str("image/png").unwrap())
+        .part("files[1]", reqwest::multipart::Part::bytes(b"the whole log".to_vec()).file_name("build.log").mime_str("text/plain").unwrap());
     // (Spaced past the rate limit: five a webhook in two seconds.)
     tokio::time::sleep(Duration::from_millis(2100)).await;
     let posted: Value = http.post(format!("{url}?wait=true")).multipart(form).send().await.unwrap().json().await.unwrap();
@@ -3885,6 +3923,21 @@ async fn a_webhook_posts_as_discords_do_and_changes_and_takes_back_its_own_posts
     };
     assert_eq!(got["attachments"][0]["description"], "This week");
     assert_eq!(got["media"][0]["attachment"], got["attachments"][0]["id"]);
+    // (The embed shows the chart by its address, so it is kept as it is.)
+    assert!(got["media"][0].get("ciphering").is_none(), "{got}");
+    // A file no embed shows is sealed as a member's app seals one: the host keeps
+    // ciphertext, and the key is in the post.
+    assert_eq!(got["media"][1]["attachment"], got["attachments"][1]["id"]);
+    let ciphering = got["media"][1]["ciphering"].clone();
+    assert_eq!(ciphering["algorithm"], "aes-256-gcm", "{got}");
+    let sealed = http.get(posted["attachments"][1]["url"].as_str().unwrap()).send().await.unwrap().bytes().await.unwrap();
+    assert_ne!(&sealed[..], b"the whole log");
+    assert_eq!(wyvrn_community::files::open_sealed(&sealed, &ciphering).as_deref(), Some(b"the whole log".as_slice()));
+    // Changed, keeping both: each keeps its media item, the seal's key with it.
+    let edited: Value = http.patch(format!("{url}/messages/{}", posted["id"].as_str().unwrap())).json(&json!({ "content": "Chart, again" })).send().await.unwrap().json().await.unwrap();
+    assert_eq!(edited["attachments"].as_array().map(Vec::len), Some(2), "{edited}");
+    let changed = server.state.community.store.post_by_id(posted["id"].as_str().unwrap()).unwrap().unwrap();
+    assert_eq!(changed.extra.unwrap()["media"][1]["ciphering"], ciphering);
 
     // Five in two seconds, then told to wait.
     let mut statuses = Vec::new();

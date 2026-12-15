@@ -246,6 +246,20 @@ fn hook_for(community: &Community, id: &str, token: &str) -> Result<Webhook, Res
     Ok(hook)
 }
 
+/// Whether whoever made `hook` may still have it post in `channel`: they see the
+/// channel and hold Manage webhooks there. A webhook posts as its maker allowed,
+/// in the channel as they may now act in it, not as they once could (security
+/// review 2026-12, STORM-12); it is paused, as one whose maker left is.
+fn maker_may_post(community: &Community, hook: &Webhook, channel: &Channel) -> Result<(), Response> {
+    let did = &hook.created_by;
+    let may = community.powers(did).and_then(|powers| Ok(community.sees(did, &powers, channel)? && community.channel_permissions(did, &powers, channel)?.contains("manage_webhooks")));
+    match may {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(problem(StatusCode::FORBIDDEN, 50013, "This webhook is paused: whoever made it may no longer manage webhooks in its channel.")),
+        Err(_) => Err(problem(StatusCode::INTERNAL_SERVER_ERROR, 0, "Something went wrong.")),
+    }
+}
+
 /// What was sent: the JSON payload, and the files with it (`(field, name, type, bytes)`).
 struct Sent {
     payload: Value,
@@ -285,13 +299,43 @@ async fn read_sent(state: &Arc<AppState>, request: Request) -> Result<Sent, Resp
     Ok(Sent { payload, files: Vec::new() })
 }
 
-/// Keeps what was sent as files; the attachments that name them, and each name's
-/// address (for `attachment://` in embeds).
-fn keep_files(community: &Community, hook: &Webhook, sent: &Sent, now: i64) -> Result<(Vec<Value>, HashMap<String, SentFile>), Response> {
-    let mut attachments = Vec::new();
-    let mut by_name = HashMap::new();
+/// The files an embed shows by `attachment://<name>`, by name.
+fn embedded_names(embeds: &Value) -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
+    let mut walk = vec![embeds];
+    while let Some(value) = walk.pop() {
+        match value {
+            Value::String(text) => {
+                if let Some(name) = text.trim().strip_prefix("attachment://") {
+                    names.insert(name.to_string());
+                }
+            }
+            Value::Array(items) => walk.extend(items),
+            Value::Object(fields) => walk.extend(fields.values()),
+            _ => {}
+        }
+    }
+    names
+}
+
+/// What [`keep_files`] kept: the attachments that name the files, each one's
+/// media item (with its `ciphering`, where it was sealed), and each name's address
+/// (for `attachment://` in embeds).
+#[derive(Default)]
+struct Kept {
+    attachments: Vec<Value>,
+    media: Vec<Value>,
+    by_name: HashMap<String, SentFile>,
+}
+
+/// Keeps what was sent as files, sealed as a member's app seals what it attaches
+/// (and as an import keeps Discord's files): the host keeps ciphertext, and the
+/// key is in the post's media item. A file an embed shows by `attachment://` is
+/// kept as it is: a card names its picture by address alone.
+fn keep_files(community: &Community, hook: &Webhook, sent: &Sent, now: i64) -> Result<Kept, Response> {
+    let mut kept = Kept::default();
     if sent.files.is_empty() {
-        return Ok((attachments, by_name));
+        return Ok(kept);
     }
     let Some(files) = &community.files else {
         return Err(problem(StatusCode::BAD_REQUEST, 50035, "This Storm keeps no files."));
@@ -304,20 +348,39 @@ fn keep_files(community: &Community, hook: &Webhook, sent: &Sent, now: i64) -> R
     }
     // What each was said to be: `attachments: [{ id, description }]`, `id` the n of `files[n]`.
     let described: Vec<&Value> = sent.payload["attachments"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
+    let embedded = embedded_names(&sent.payload["embeds"]);
     for (field, name, media_type, bytes) in &sent.files {
         let filename: String = name.replace(['/', '\\'], "_").chars().take(255).collect();
-        let (id, url, hash) = files.keep_bytes(&format!("webhook:{}", hook.id), &filename, media_type, bytes, now).map_err(|_| problem(StatusCode::PAYLOAD_TOO_LARGE, 40005, "Request entity too large"))?;
+        let shown = embedded.contains(&filename);
+        let (stored, ciphering) = match shown {
+            true => (bytes.to_vec(), None),
+            false => {
+                let (sealed, ciphering) = crate::discord_history::seal(bytes);
+                (sealed, Some(ciphering))
+            }
+        };
+        let (id, url, hash) = files.keep_bytes(&format!("webhook:{}", hook.id), &filename, media_type, &stored, now).map_err(|_| problem(StatusCode::PAYLOAD_TOO_LARGE, 40005, "Request entity too large"))?;
         let n = field.trim_start_matches("files[").trim_end_matches(']');
         let description = described.iter().find(|d| d["id"].to_string().trim_matches('"') == n).and_then(|d| text(&d["description"], 1000));
         let mut attachment = json!({ "id": id, "media_type": media_type, "filename": filename, "byte_count": bytes.len(), "data": { "links": [url.clone()], "hash": hash } });
         if let Some(description) = description {
             attachment["description"] = json!(description);
         }
-        let size = media_type.starts_with("image/").then(|| crate::picture_sizes::of(bytes)).flatten();
-        by_name.insert(filename, SentFile { url, size });
-        attachments.push(attachment);
+        let mut item = json!({ "attachment": id });
+        match ciphering {
+            Some(ciphering) => {
+                item["ciphering"] = ciphering;
+                crate::picture_sizes::put(&mut item, media_type, bytes);
+            }
+            None => {
+                let size = media_type.starts_with("image/").then(|| crate::picture_sizes::of(bytes)).flatten();
+                kept.by_name.insert(filename, SentFile { url, size });
+            }
+        }
+        kept.media.push(item);
+        kept.attachments.push(attachment);
     }
-    Ok((attachments, by_name))
+    Ok(kept)
 }
 
 /// A post of a webhook's, as Discord says a message.
@@ -445,6 +508,9 @@ fn post_sent(state: &Arc<AppState>, hook: &Webhook, sent: Sent, query: &ExecuteQ
     if community.channel_off(&channel) {
         return problem(StatusCode::FORBIDDEN, 50013, "Missing Permissions");
     }
+    if let Err(response) = maker_may_post(community, &hook, &channel) {
+        return response;
+    }
     // What the host allows everyone (posts a minute in all, the host's room, the
     // community's room): a webhook as much as anyone (WYV-20).
     match community.host_refused(now) {
@@ -463,18 +529,18 @@ fn post_sent(state: &Arc<AppState>, hook: &Webhook, sent: Sent, query: &ExecuteQ
     if content.chars().count() > MAX_CONTENT {
         return problem(StatusCode::BAD_REQUEST, 50035, "Must be 2000 or fewer in length.");
     }
-    let (attachments, by_name) = match keep_files(community, &hook, &sent, now) {
+    let kept = match keep_files(community, &hook, &sent, now) {
         Ok(kept) => kept,
         Err(response) => return response,
     };
-    let embeds = match read_embeds(&sent.payload["embeds"], &by_name) {
+    let embeds = match read_embeds(&sent.payload["embeds"], &kept.by_name) {
         Ok(embeds) => embeds,
         Err(why) => return problem(StatusCode::BAD_REQUEST, 50035, &why),
     };
-    if content.is_empty() && embeds.is_empty() && attachments.is_empty() {
+    if content.is_empty() && embeds.is_empty() && kept.attachments.is_empty() {
         return problem(StatusCode::BAD_REQUEST, 50006, "Cannot send an empty message");
     }
-    let (content, mentions) = mentions_in(community, &content, &sent.payload, &hook.created_by);
+    let (content, mentions) = mentions_in(community, &content, &sent.payload, &hook.created_by, &channel);
     let (content, alerted) = match automod(community, &channel, &hook, &content, mentions.len(), now) {
         Ok(checked) => checked,
         Err(response) => return response,
@@ -482,7 +548,7 @@ fn post_sent(state: &Arc<AppState>, hook: &Webhook, sent: Sent, query: &ExecuteQ
     if alerted {
         state.deliver.notify_one();
     }
-    let posted = match post(community, &hook, &channel, &content, &mentions, embeds, attachments, &sent.payload, query.thread_id.as_deref(), now) {
+    let posted = match post(community, &hook, &channel, &content, &mentions, embeds, kept, &sent.payload, query.thread_id.as_deref(), now) {
         Ok(posted) => posted,
         Err(response) => return response,
     };
@@ -501,10 +567,11 @@ fn post_sent(state: &Arc<AppState>, hook: &Webhook, sent: Sent, query: &ExecuteQ
 /// community's everyone), as far as `allowed_mentions` lets it -- everything, where
 /// it says nothing, as on Discord. The text says each by name, whether or not it
 /// calls on them: one not let through is shown, and notifies nobody.
-pub fn mentions_in(community: &Community, content: &str, payload: &Value, creator: &str) -> (String, Vec<Mention>) {
-    // Only what whoever made the webhook could call on themselves (WYV-63):
-    // everyone, and a role that isn't open to all, take Mention everyone.
-    let creator_may_everyone = community.powers(creator).map(|powers| powers.has("mention_everyone")).unwrap_or(false);
+pub fn mentions_in(community: &Community, content: &str, payload: &Value, creator: &str, channel: &Channel) -> (String, Vec<Mention>) {
+    // Only what whoever made the webhook could call on themselves (WYV-63), in
+    // this channel as a member's post is held to it (STORM-12): everyone, and a
+    // role that isn't open to all, take Mention everyone there.
+    let creator_may_everyone = community.may_in(creator, channel, "mention_everyone").unwrap_or(false);
     static TOKEN: LazyLock<regex::Regex> = LazyLock::new(|| regex::Regex::new(r"<@(!|&)?([A-Za-z0-9_-]{1,64})>|@(everyone|here)\b").unwrap());
     let allowed = &payload["allowed_mentions"];
     let said = allowed.is_object();
@@ -560,7 +627,7 @@ fn automod(community: &Community, channel: &Channel, hook: &Webhook, content: &s
 
 /// Makes the post: it, and the posts whose threads changed with it.
 #[allow(clippy::too_many_arguments)]
-fn post(community: &Community, hook: &Webhook, channel: &Channel, content: &str, mentions: &[Mention], embeds: Vec<Value>, attachments: Vec<Value>, payload: &Value, thread_id: Option<&str>, now: i64) -> Result<(Post, Vec<String>), Response> {
+fn post(community: &Community, hook: &Webhook, channel: &Channel, content: &str, mentions: &[Mention], embeds: Vec<Value>, kept: Kept, payload: &Value, thread_id: Option<&str>, now: i64) -> Result<(Post, Vec<String>), Response> {
     let failed = |_| problem(StatusCode::INTERNAL_SERVER_ERROR, 0, "500: Internal Server Error");
     let Some(own) = community.own.clone() else { return Err(problem(StatusCode::SERVICE_UNAVAILABLE, 0, "This server posts as nobody.")) };
     community.store.admit(&own, crate::store::Role::Member, now).map_err(failed)?;
@@ -591,9 +658,9 @@ fn post(community: &Community, hook: &Webhook, channel: &Channel, content: &str,
     if !embeds.is_empty() {
         extra["embeds"] = json!(embeds);
     }
-    if !attachments.is_empty() {
-        extra["media"] = json!(attachments.iter().map(|a| json!({ "attachment": a["id"] })).collect::<Vec<_>>());
-        extra["attachments"] = json!(attachments);
+    if !kept.attachments.is_empty() {
+        extra["media"] = json!(kept.media);
+        extra["attachments"] = json!(kept.attachments);
     }
     if let Some(title) = &title {
         extra["title"] = json!(title);
@@ -671,10 +738,13 @@ pub async fn edit_message(State(state): State<Arc<AppState>>, Path((id, token, m
     if content.chars().count() > MAX_CONTENT {
         return problem(StatusCode::BAD_REQUEST, 50035, "Must be 2000 or fewer in length.");
     }
+    let Some(channel) = community.store.channel(&post.channel).ok().flatten() else { return problem(StatusCode::NOT_FOUND, 10003, "Unknown Channel") };
+    if let Err(response) = maker_may_post(community, &hook, &channel) {
+        return response;
+    }
     // What it calls on, and AutoMod, as for a new post (only when the text changes).
-    let (content, mentions) = if sent.payload.get("content").is_some() { mentions_in(community, &content, &sent.payload, &hook.created_by) } else { (content, Vec::new()) };
+    let (content, mentions) = if sent.payload.get("content").is_some() { mentions_in(community, &content, &sent.payload, &hook.created_by, &channel) } else { (content, Vec::new()) };
     let content = if sent.payload.get("content").is_some() {
-        let Some(channel) = community.store.channel(&post.channel).ok().flatten() else { return problem(StatusCode::NOT_FOUND, 10003, "Unknown Channel") };
         match automod(community, &channel, &hook, &content, mentions.len(), now) {
             Ok((content, alerted)) => {
                 if alerted {
@@ -687,12 +757,12 @@ pub async fn edit_message(State(state): State<Arc<AppState>>, Path((id, token, m
     } else {
         content
     };
-    let (added, by_name) = match keep_files(community, &hook, &sent, now) {
+    let added = match keep_files(community, &hook, &sent, now) {
         Ok(kept) => kept,
         Err(response) => return response,
     };
     if sent.payload.get("embeds").is_some() {
-        match read_embeds(&sent.payload["embeds"], &by_name) {
+        match read_embeds(&sent.payload["embeds"], &added.by_name) {
             Ok(embeds) if embeds.is_empty() => {
                 extra.as_object_mut().map(|e| e.remove("embeds"));
             }
@@ -706,14 +776,17 @@ pub async fn edit_message(State(state): State<Arc<AppState>>, Path((id, token, m
         let ids: Vec<String> = kept.iter().map(|a| a["id"].to_string().trim_matches('"').to_string()).collect();
         attachments.retain(|a| ids.contains(&a["id"].as_str().unwrap_or_default().to_string()));
     }
-    attachments.extend(added);
+    // Each kept one's media item as it was (its `ciphering` with it), then those added.
+    let mut media: Vec<Value> = attachments.iter().map(|a| extra["media"].as_array().and_then(|items| items.iter().find(|item| item["attachment"] == a["id"])).cloned().unwrap_or_else(|| json!({ "attachment": a["id"] }))).collect();
+    attachments.extend(added.attachments);
+    media.extend(added.media);
     if attachments.is_empty() {
         extra.as_object_mut().map(|e| {
             e.remove("attachments");
             e.remove("media")
         });
     } else {
-        extra["media"] = json!(attachments.iter().map(|a| json!({ "attachment": a["id"] })).collect::<Vec<_>>());
+        extra["media"] = json!(media);
         extra["attachments"] = json!(attachments);
     }
     if content.is_empty() && extra.get("embeds").is_none() && extra.get("attachments").is_none() {
