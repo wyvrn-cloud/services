@@ -6714,15 +6714,34 @@ async fn a_ban_follows_the_address_a_member_was_let_in_with_not_only_the_one_the
 
 #[test]
 fn a_followed_post_is_held_to_the_hosts_limits_and_carries_files_only_as_a_members_post_may() {
-    // security review 2026-12 (re-review), STORM-R3.
+    // (Each its own follow id: a follow's rate is kept for the whole process.)
+    followed_posts_held_to_the_hosts_limits(Store::in_memory().unwrap(), "f-sqlite");
+}
+
+#[test]
+fn followed_posts_are_held_for_later_in_mysql_too() {
+    let Some(url) = std::env::var("WYVRN_TEST_DATABASE_URL").ok().filter(|url| !url.is_empty()) else { return };
+    let server = url.trim_end_matches('/');
+    let database = format!("wyvrn_test_followed_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+    {
+        let mut admin = mysql::Conn::new(mysql::Opts::from_url(server).unwrap()).unwrap();
+        mysql::prelude::Queryable::query_drop(&mut admin, format!("CREATE DATABASE {database}")).unwrap();
+    }
+    followed_posts_held_to_the_hosts_limits(Store::open(&wyvrn_service::db::Location::MySql(format!("{server}/{database}"))).unwrap(), "f-mysql");
+}
+
+/// security review 2026-12 (re-review), STORM-R3: a followed post is held to the
+/// host's limits, carries files only as a member's post may, and one that can't be
+/// taken now is held and taken later, in order.
+fn followed_posts_held_to_the_hosts_limits(store: Store, follow_id: &str) {
     use wyvrn_community::store::Follow;
     let config = wyvrn_community::config::CommunityConfig { max_community_posts_per_minute: 2, ..Default::default() };
-    let mut community = Community::new(Store::in_memory().unwrap(), config, None).unwrap();
+    let mut community = Community::new(store, config, None).unwrap();
     community.own = Some("did:example:annex".into());
     let now = chrono::Utc::now().timestamp();
     community.store.add_channel("lobby", "lobby", "", "did:example:owner", now).unwrap();
     let follow = Follow {
-        id: "f1".into(),
+        id: follow_id.into(),
         channel: "lobby".into(),
         source: "did:example:workshop".into(),
         name: "The Workshop".into(),
@@ -6735,7 +6754,7 @@ fn a_followed_post_is_held_to_the_hosts_limits_and_carries_files_only_as_a_membe
     };
     community.store.save_follow(&follow).unwrap();
     let announce = |post: Value| json!({ "type": wyvrn_community::announcements::ANNOUNCEMENT, "id": uuid::Uuid::new_v4().to_string(), "body": { "follow": "r1", "post": post } });
-    let copied = |source: &str| community.store.followed_post("f1", source).unwrap().and_then(|id| community.store.post_by_id(&id).unwrap());
+    let copied = |source: &str| community.store.followed_post(follow_id, source).unwrap().and_then(|id| community.store.post_by_id(&id).unwrap());
     let attachment = |extra: &str| json!({ "id": "a", "data": { "links": ["https://example.com/a.png"], "hash": "abc" }, "description": extra });
 
     // Files past what any post carries: the post comes, without them.
@@ -6752,6 +6771,30 @@ fn a_followed_post_is_held_to_the_hosts_limits_and_carries_files_only_as_a_membe
     community.set_moving(true).unwrap();
     community.handle("did:example:workshop", &announce(json!({ "id": "s1", "content": "one, changed" })), now).unwrap();
     assert_eq!(copied("s1").unwrap().content, "one");
+    // Neither is lost: each is held, and taken once it can be, in the order it came.
+    assert_eq!(community.store.followed_held_count(follow_id).unwrap(), 2);
+    assert!(community.take_held_followed(now).unwrap().is_empty(), "still moving");
+    community.set_moving(false).unwrap();
+    // (A new one comes behind those held.)
+    community.handle("did:example:workshop", &announce(json!({ "id": "s4", "content": "four" })), now).unwrap();
+    assert!(copied("s4").is_none());
+    let later = now + 120;
+    let taken = community.take_held_followed(later).unwrap();
+    assert!(taken.len() >= 2, "s3 and s1's change at least (s4 may wait on the five in two seconds)");
+    assert!(taken.iter().all(|(source, _)| source == "did:example:workshop"));
+    assert_eq!(copied("s3").expect("taken").content, "three");
+    assert_eq!(copied("s1").unwrap().content, "one, changed");
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    community.take_held_followed(later + 60).unwrap();
+    assert_eq!(copied("s4").expect("taken").content, "four");
+    assert_eq!(community.store.followed_held_count(follow_id).unwrap(), 0);
+    // One held past a week is let go.
+    community.set_moving(true).unwrap();
+    community.handle("did:example:workshop", &announce(json!({ "id": "s5", "content": "five" })), later).unwrap();
+    community.set_moving(false).unwrap();
+    assert!(community.take_held_followed(later + wyvrn_community::announcements::HELD_FOR).unwrap().is_empty());
+    assert_eq!(community.store.followed_held_count(follow_id).unwrap(), 0);
+    assert!(copied("s5").is_none());
 }
 
 #[tokio::test]

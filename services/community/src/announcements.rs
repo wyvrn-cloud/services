@@ -49,6 +49,10 @@ pub const ANNOUNCEMENTS_FLOW: &str = "announcements";
 pub const UNANSWERED_FOLLOW: i64 = 7 * 24 * 3600;
 /// How long a follow code is good for.
 const CODE_FOR: i64 = 600;
+/// How many followed posts of one follow are held for later at most.
+pub const MAX_HELD_A_FOLLOW: i64 = 100;
+/// How long a followed post is held for later before it is let go: a week.
+pub const HELD_FOR: i64 = 7 * 24 * 3600;
 /// How many announcement channels one channel follows at most.
 pub const MAX_FOLLOWS: usize = 10;
 /// The setting that says how far changed posts have been looked at.
@@ -412,7 +416,7 @@ impl Community {
     }
 
     /// A post of an announcement channel a channel here follows: copied in,
-    /// changed, or taken back.
+    /// changed, or taken back; or, where it can't be now, held and taken later.
     fn announcement_in(&self, sender: &str, message: &Value, now: i64) -> anyhow::Result<Outcome> {
         let body = &message["body"];
         let id = body["follow"].as_str().unwrap_or_default();
@@ -420,59 +424,128 @@ impl Community {
         let Some(follow) = held else {
             return Ok(Outcome::reply(json!({ "type": UNSUBSCRIBE, "id": uuid::Uuid::new_v4().to_string(), "body": { "follow": id } })));
         };
-        let Some(channel) = self.store.channel(&follow.channel)? else { return Ok(Outcome::default()) };
-        // Following into a channel of a kind its host turned off: nothing comes in.
-        if self.channel_off(&channel) {
-            return Ok(Outcome::default());
-        }
         let post = &body["post"];
         let Some(source_post) = post["id"].as_str().filter(|id| !id.is_empty() && id.len() <= 64) else { return Ok(Outcome::default()) };
-        let deleted = post["deleted"] == true;
-        // security review 2026-12 (re-review), STORM-R3: a followed post is written
-        // here as a member's or a webhook's is, so it is held to what they are: not
-        // while the Storm is moving ("read, and leave, and nothing else"), no faster
-        // than a webhook posts, each follow on its own, and (a new one) within the
-        // posts a minute and the room its host gives it. Nothing is answered: the
-        // source sends each post once, and a refusal would only tell it so.
-        if self.moving()? || (!deleted && crate::webhooks::allowed_now(&format!("follow:{}", follow.id), chrono::Utc::now().timestamp_millis()).is_err()) {
+        // Kept as it may be written: its text cut to a post's length, its files as a
+        // member's post may carry them (STORM-R3), and nothing else.
+        let mut kept = json!({ "id": source_post, "content": post["content"].as_str().unwrap_or_default().chars().take(self.config.max_post_length).collect::<String>() });
+        if post["deleted"] == true {
+            kept["deleted"] = json!(true);
+        }
+        for (key, items) in followed_files(post) {
+            kept[key] = items;
+        }
+        // Behind any of this follow's held already, so that they come in order.
+        if self.store.followed_held_count(&follow.id)? > 0 {
+            self.hold_followed(&follow, source_post, &kept, now)?;
             return Ok(Outcome::default());
         }
-        let content: String = post["content"].as_str().unwrap_or_default().chars().take(self.config.max_post_length).collect();
+        match self.take_followed(&follow, source_post, &kept, now)? {
+            Some(outcome) => Ok(outcome),
+            None => {
+                self.hold_followed(&follow, source_post, &kept, now)?;
+                Ok(Outcome::default())
+            }
+        }
+    }
+
+    /// Holds a followed post that can't be taken now, to be taken later
+    /// ([`Self::take_held_followed`]): the source sends each post once (and each
+    /// change), and one refused was lost. At most [`MAX_HELD_A_FOLLOW`] of a
+    /// follow's; past that, a new one is let go.
+    fn hold_followed(&self, follow: &Follow, source_post: &str, post: &Value, now: i64) -> anyhow::Result<()> {
+        if !self.store.is_followed_held(&follow.id, source_post)? && self.store.followed_held_count(&follow.id)? >= MAX_HELD_A_FOLLOW {
+            tracing::info!(follow = %follow.id, "too many followed posts held: one let go");
+            return Ok(());
+        }
+        Ok(self.store.hold_followed(&follow.id, source_post, post, now)?)
+    }
+
+    /// Writes a followed post `post` ([`Self::announcement_in`]'s kept form) as a
+    /// new post, a change or its taking back. `None` where it can't be now.
+    ///
+    /// security review 2026-12 (re-review), STORM-R3: a followed post is written
+    /// here as a member's or a webhook's is, so it is held to what they are: not
+    /// while the Storm is moving ("read, and leave, and nothing else"), no faster
+    /// than a webhook posts, each follow on its own, and (a new one) within the
+    /// posts a minute and the room its host gives it.
+    fn take_followed(&self, follow: &Follow, source_post: &str, post: &Value, now: i64) -> anyhow::Result<Option<Outcome>> {
+        let Some(channel) = self.store.channel(&follow.channel)? else { return Ok(Some(Outcome::default())) };
+        // Following into a channel of a kind its host turned off: nothing comes in.
+        if self.channel_off(&channel) {
+            return Ok(Some(Outcome::default()));
+        }
+        let deleted = post["deleted"] == true;
+        if self.moving()? || (!deleted && crate::webhooks::allowed_now(&format!("follow:{}", follow.id), chrono::Utc::now().timestamp_millis()).is_err()) {
+            return Ok(None);
+        }
+        let content = post["content"].as_str().unwrap_or_default().to_string();
         let mut extra = json!({ "followed": { "follow": follow.id, "community": follow.source, "name": follow.name, "channel_name": follow.channel_name, "post": source_post } });
-        for (key, items) in followed_files(post) {
-            extra[key] = items;
+        for key in ["media", "attachments"] {
+            if let Some(items) = post.get(key) {
+                extra[key] = items.clone();
+            }
         }
         match self.store.followed_post(&follow.id, source_post)? {
             Some(local) => {
-                let Some(held) = self.store.post_by_id(&local)?.filter(|p| !p.deleted) else { return Ok(Outcome::default()) };
+                let Some(held) = self.store.post_by_id(&local)?.filter(|p| !p.deleted) else { return Ok(Some(Outcome::default())) };
                 if deleted {
                     self.store.delete_post(&held.id, None, self.keeps_deleted_text())?;
                 } else if held.content != content || held.extra.as_ref() != Some(&extra) {
                     self.store.edit_post(&held.id, &content, &[], now)?;
                     self.store.set_post_extra(&held.id, &extra)?;
                 } else {
-                    return Ok(Outcome::default());
+                    return Ok(Some(Outcome::default()));
                 }
-                Ok(Outcome { changed: vec![held.id], ..Outcome::default() })
+                Ok(Some(Outcome { changed: vec![held.id], ..Outcome::default() }))
             }
-            None if deleted => Ok(Outcome::default()),
+            None if deleted => Ok(Some(Outcome::default())),
             None => {
                 if self.host_refused(now)?.is_some() {
-                    return Ok(Outcome::default());
+                    return Ok(None);
                 }
-                let Some(own) = self.own.clone() else { return Ok(Outcome::default()) };
+                let Some(own) = self.own.clone() else { return Ok(Some(Outcome::default())) };
                 if content.trim().is_empty() && extra.get("media").is_none() {
-                    return Ok(Outcome::default());
+                    return Ok(Some(Outcome::default()));
                 }
                 self.store.admit(&own, Role::Member, now)?;
-                let Some(mut author) = self.store.member(&own)? else { return Ok(Outcome::default()) };
+                let Some(mut author) = self.store.member(&own)? else { return Ok(Some(Outcome::default())) };
                 author.name = Some(if follow.channel_name.is_empty() { follow.name.clone() } else { format!("{} #{}", follow.name, follow.channel_name) });
                 let added = self.store.add_post(&channel.id, &uuid::Uuid::new_v4().to_string(), &content, &author, None, None, now)?;
                 self.store.set_post_extra(&added.id, &extra)?;
                 self.store.set_followed_post(&follow.id, source_post, &added.id)?;
-                Ok(Outcome { posted: true, ..Outcome::default() })
+                Ok(Some(Outcome { posted: true, ..Outcome::default() }))
             }
         }
+    }
+
+    /// Takes the followed posts held that can be taken now, oldest first: of each
+    /// follow, up to the first that still can't. One held longer than
+    /// [`HELD_FOR`], or of a follow gone, is let go. What each taken came to, to
+    /// be carried out as from its source.
+    pub fn take_held_followed(&self, now: i64) -> anyhow::Result<Vec<(String, Outcome)>> {
+        let mut done = Vec::new();
+        let mut waiting: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for (follow_id, source_post, post, held_at) in self.store.held_followed(200)? {
+            if waiting.contains(&follow_id) {
+                continue;
+            }
+            let follow = self.store.follow(&follow_id)?.filter(|f| !f.pending);
+            let Some(follow) = follow.filter(|_| now - held_at < HELD_FOR && post.is_object()) else {
+                self.store.release_followed(&follow_id, &source_post)?;
+                continue;
+            };
+            match self.take_followed(&follow, &source_post, &post, now)? {
+                Some(outcome) => {
+                    self.store.release_followed(&follow_id, &source_post)?;
+                    done.push((follow.source.clone(), outcome));
+                }
+                None => {
+                    waiting.insert(follow_id);
+                }
+            }
+        }
+        Ok(done)
     }
 
     /// Queues what changed of published posts since last time (edited, taken
@@ -743,6 +816,10 @@ pub async fn send_due(state: &Arc<AppState>, now: i64) -> anyhow::Result<()> {
         if let Err(error) = state.voice.send(&state.agent, &did, &message).await {
             tracing::warn!(%did, %error, "couldn't send to another server");
         }
+    }
+    // Followed posts held for later, that can be taken now.
+    for (source, outcome) in community.take_held_followed(now)? {
+        crate::server::carry_out(state, &source, outcome);
     }
     community.queue_changed_announcements(now)?;
     for (follower_id, post_id, attempts) in community.store.due_announcements(now, 50)? {
