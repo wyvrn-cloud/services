@@ -49,3 +49,7 @@ didcomm-resolver-peer = { workspace = true }
 
 [features]
 test-tls = ["dep:rcgen", "dep:rustls", "dep:tokio-rustls", "dep:hyper-util", "dep:didcomm-resolver-web", "dep:didcomm-resolver-webvh"]
+# For local tests only (wyvrn-chat's e2e: `cargo build --features wyvrn-service/private-hosts`):
+# every service built with it posts to, and resolves did:web/did:webvh at, loopback
+# and private-network addresses (logging.rs). Never in a build that is deployed.
+private-hosts = ["dep:didcomm-resolver-web", "dep:didcomm-resolver-webvh"]
