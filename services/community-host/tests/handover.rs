@@ -136,8 +136,11 @@ async fn a_hosted_community_moves_to_its_owners_server_and_its_address_and_membe
     resolved_until(&address, |document| endpoints(document).iter().any(|uri| uri.starts_with(&here))).await;
 
     // Its owner joins and posts, at its path.
+    // (People are named by member id to each other: `owner` is `you`.)
     let joined = owner.community(&path_did, "join", json!({})).await;
-    assert_eq!(joined["body"]["owner"], owner.agent.did(), "{joined}");
+    assert_eq!(joined["body"]["joined"], true, "{joined}");
+    assert!(joined["body"]["you"].as_str().is_some_and(|you| you.starts_with('m')), "{joined}");
+    assert_eq!(joined["body"]["owner"], joined["body"]["you"], "{joined}");
     let channel = owner.community(&path_did, "create-channel", json!({ "name": "general" })).await["body"]["created"].as_str().unwrap().to_string();
     assert_eq!(kind(&owner.community(&path_did, "post", json!({ "channel": channel, "id": "h1", "content": "on the host" })).await), "posted");
 

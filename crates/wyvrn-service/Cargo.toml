@@ -40,11 +40,12 @@ rcgen = { version = "0.14", optional = true, default-features = false, features 
 rustls = { version = "0.23", optional = true, default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["aws_lc_rs", "tls12"] }
 hyper-util = { version = "0.1", optional = true, features = ["server-auto", "tokio", "service"] }
-# did:webvh at .localhost names, which are private hosts.
+# did:web and did:webvh at .localhost names, which are private hosts.
+didcomm-resolver-web = { workspace = true, optional = true }
 didcomm-resolver-webvh = { workspace = true, optional = true }
 
 [dev-dependencies]
 didcomm-resolver-peer = { workspace = true }
 
 [features]
-test-tls = ["dep:rcgen", "dep:rustls", "dep:tokio-rustls", "dep:hyper-util", "dep:didcomm-resolver-webvh"]
+test-tls = ["dep:rcgen", "dep:rustls", "dep:tokio-rustls", "dep:hyper-util", "dep:didcomm-resolver-web", "dep:didcomm-resolver-webvh"]

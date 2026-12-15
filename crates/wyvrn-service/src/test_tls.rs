@@ -13,11 +13,12 @@
 //!   itself (RFC 6761; glibc's `myhostname`), at `::1`, so servers listen there. Not
 //!   straight under `localhost`: a wildcard has to have two labels after it, for
 //!   rustls as for browsers, so the certificate is for `*.wyvrn.localhost`.
-//! - **did:webvh too.** A did:webvh at a `.localhost` name is at a private host,
-//!   which the resolver only fetches once the process allows it, and then over
-//!   plain HTTP (didwebvh-rs's `AllowPrivate`): [`dev_ca`] allows it, and every
-//!   port answers plain HTTP as well as HTTPS, told apart by the first byte.
-//!   did:web is always fetched over HTTPS.
+//! - **Private hosts.** A `.localhost` name is a private host, which the
+//!   did:web and did:webvh resolvers only fetch, and an agent only POSTs to, once
+//!   the process allows it: [`dev_ca`] allows all three. did:webvh is then
+//!   fetched over plain HTTP (didwebvh-rs's `AllowPrivate`), so every port answers
+//!   plain HTTP as well as HTTPS, told apart by the first byte. did:web is always
+//!   fetched over HTTPS here.
 //! - **HTTP/1.1 only**, as a WebSocket upgrade needs.
 
 use std::path::PathBuf;
@@ -63,7 +64,11 @@ fn make() -> anyhow::Result<DevCa> {
     // (Edition 2021: setting it is safe, and it is set before any client reads it.)
     std::env::set_var("SSL_CERT_FILE", &pem_path);
     std::env::remove_var("SSL_CERT_DIR");
+    // Every name here is the machine itself: did:web and did:webvh are fetched,
+    // and agents POST, at private hosts in this process (LIB-2, LIB-4).
+    didcomm_resolver_web::allow_private_hosts();
     didcomm_resolver_webvh::allow_private_hosts();
+    didcomm_agent::allow_private_hosts();
 
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let chain = vec![certificate.der().clone(), CertificateDer::from(issuer.der().to_vec())];
