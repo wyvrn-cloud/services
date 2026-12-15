@@ -2497,13 +2497,26 @@ async fn members_put_the_files_they_attach_at_the_community() {
     let granted = member.ask("https://wyvrn.app/files/1.0/upload", ask.clone()).await;
     assert_eq!(kind(&granted), "upload-granted", "{granted}");
     let http = reqwest::Client::new();
-    let put = http.put(granted["body"]["upload_url"].as_str().unwrap()).header("upload-offset", "0").body(bytes.clone()).send().await.unwrap();
+    let upload_url = granted["body"]["upload_url"].as_str().unwrap();
+    // Nothing is taken for an upload that isn't there, nor more than one has room
+    // for (security review 2026-12, STORM-8).
+    let nowhere = format!("{}u/{}", server.url, "0".repeat(27));
+    assert_eq!(http.put(&nowhere).header("upload-offset", "0").body(vec![0u8; 1024]).send().await.unwrap().status(), 404);
+    let mut longer = bytes.clone();
+    longer.push(b'!');
+    assert_eq!(http.put(upload_url).header("upload-offset", "0").body(longer).send().await.unwrap().status(), 413);
+    let put = http.put(upload_url).header("upload-offset", "0").body(bytes.clone()).send().await.unwrap();
     assert_eq!(put.status(), 204);
     let done = member.ask("https://wyvrn.app/files/1.0/complete", json!({ "file": granted["body"]["file"] })).await;
     assert_eq!(kind(&done), "completed", "{done}");
     let url = done["body"]["url"].as_str().unwrap();
     assert!(url.starts_with(&server.url), "{url}");
-    let fetched = http.get(url).send().await.unwrap().bytes().await.unwrap();
+    let answer = http.get(url).send().await.unwrap();
+    // Never run as a page of the web view's, whatever it says it is (STORM-16).
+    assert!(answer.headers()["content-security-policy"].to_str().unwrap().starts_with("sandbox"));
+    assert_eq!(answer.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(answer.headers()["content-type"], "image/png");
+    let fetched = answer.bytes().await.unwrap();
     assert_eq!(fetched.to_vec(), bytes);
 
     // Someone who isn't in is answered as they are for anything else.
