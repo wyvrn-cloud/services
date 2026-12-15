@@ -26,6 +26,19 @@
 	}
 }
 
+# The same for a domain that is someone else's (a Storm owner's own, below): no
+# `includeSubDomains`, which would pin every subdomain of an owner's apex domain
+# to HTTPS for a year without their knowing (security review 2026-12, HOST-8).
+(wyvrn-headers-own-domain) {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy no-referrer
+		-Server
+	}
+}
+
 (wyvrn-limits) {
 	rate_limit {
 		zone writes {
@@ -148,7 +161,7 @@ stickers.example {
 # and this catches every other name pointed here:
 #
 # https:// {
-# 	import wyvrn-headers
+# 	import wyvrn-headers-own-domain
 # 	tls {
 # 		on_demand
 # 	}
