@@ -1596,9 +1596,12 @@ impl Community {
         }
         // What it answers, and the thread it is in: both posts of this channel.
         let answered = match body.get("reply_to").filter(|reference| !reference.is_null()) {
+            // (One in a private thread they aren't in is as unknown as one that
+            // isn't there, and answered as one: not found out by the thread's
+            // refusal later.)
             Some(reference) => match self.referred(reference)?.filter(|post| post.channel == channel.id) {
-                Some(post) => Some(post),
-                None => return refuse(message, "e.p.msg.unknown-post", "The post that answers isn't in this channel."),
+                Some(post) if self.reads_post(sender, &self.powers(sender)?, &channel, &post)? => Some(post),
+                _ => return refuse(message, "e.p.msg.unknown-post", "The post that answers isn't in this channel."),
             },
             None => None,
         };

@@ -363,7 +363,9 @@ impl Community {
         let outcome = match message_type {
             VOTE => {
                 let id = body["to"]["id"].as_str().unwrap_or_default();
-                let Some(post) = self.store.post_by_id(id)?.filter(|post| body["to"]["author"].as_str().is_none_or(|author| author == post.author_did)).filter(|post| self.sees_id(sender, &post.channel).unwrap_or(false)) else {
+                let Some(post) = self.store.post_by_id(id)?.filter(|post| body["to"]["author"].as_str().is_none_or(|author| author == post.author_did)).filter(|post| self.reads_post_id(sender, post).unwrap_or(false)) else {
+                    // (Nor one in a private thread they aren't in: the answer is the
+                    // post itself, security review 2026-12, STORM-15.)
                     return refuse(message, "e.p.msg.unknown-post", "There is no such post.").map(Some);
                 };
                 let Some(poll) = post.extra.as_ref().and_then(|extra| extra.get("poll")).filter(|_| !post.deleted) else {

@@ -5234,6 +5234,16 @@ async fn a_private_thread_is_read_only_by_those_in_it_and_whoever_manages_thread
     let changes = bob.community("changes-request", json!({ "after_rev": 0 })).await;
     assert!(!changes.to_string().contains("cake secret"), "{changes}");
     assert_eq!(bob.ask("https://wyvrn.app/message-reactions/1.0/reactions", json!({ "to": { "id": "p1" }, "emoji": ["👍"] })).await["body"]["code"], "e.p.msg.unknown-post");
+    // Answering a post in it: that post is unknown to him, as any other he can't read.
+    let answered = bob.community("post", json!({ "channel": channel, "content": "what secret?", "reply_to": { "id": "p1" } })).await;
+    assert_eq!(answered["body"]["code"], "e.p.msg.unknown-post", "{answered}");
+    // (STORM-15) Nor does voting on a poll in it give him the post.
+    let poll = json!({ "question": "Chocolate?", "answers": [{ "id": "a", "text": "Yes" }, { "id": "b", "text": "No" }], "ends_at": wyvrn_service::now() + 7200 });
+    assert_eq!(kind(&ann.community("post", json!({ "channel": channel, "id": "poll-secret", "content": "", "poll": poll, "thread": "root" })).await), "posted");
+    let voted = bob.community("vote", json!({ "to": { "id": "poll-secret" }, "answers": ["a"] })).await;
+    assert_eq!(voted["body"]["code"], "e.p.msg.unknown-post", "{voted}");
+    assert!(!voted.to_string().contains("Chocolate"), "{voted}");
+    assert_eq!(kind(&ann.community("vote", json!({ "to": { "id": "poll-secret" }, "answers": ["a"] })).await), "changed");
 
     // The admin manages threads: reads it.
     let read = admin.community("history-request", json!({ "channel": channel, "thread": "root" })).await;
