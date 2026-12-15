@@ -55,10 +55,10 @@ pub struct Published {
     profile: std::sync::Arc<std::sync::RwLock<Option<wyvrn_hosted_did::write::ProfileFields>>>,
     /// Rung when it changes.
     profile_changed: std::sync::Arc<tokio::sync::Notify>,
-    /// The picture an admin set, if one is set: served at
-    /// `profile-picture/<its SHA-256>` ([`routes`]), where the whois says it is.
-    /// Shared likewise.
-    picture: std::sync::Arc<std::sync::RwLock<Option<ServedPicture>>>,
+    /// The pictures an admin set (its picture, banner and background), each
+    /// served at `profile-picture/<its SHA-256>` ([`routes`]), where the whois says
+    /// it is. Shared likewise.
+    picture: std::sync::Arc<std::sync::RwLock<Vec<ServedPicture>>>,
     /// The `did:webvh` of the public address the service holds, if it holds one
     /// ([`crate::hosted_address`]). Shared likewise.
     also: std::sync::Arc<std::sync::RwLock<Option<String>>>,
@@ -217,29 +217,34 @@ impl Published {
         // here instead, at an address that names its hash, and the whois names
         // that address and the hash (schema.org's `sha256`): what the whois's proof
         // covers is still exactly this picture, as a reader checks what it
-        // fetches against the hash.
-        let served = changed.picture.as_ref().and_then(|picture| {
-            use sha2::Digest;
-            let bytes = picture.bytes()?;
-            let sha256 = sha2::Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-            Some(ServedPicture { media_type: picture.media_type.clone(), bytes, sha256 })
-        });
-        if let Some(served) = &served {
-            fields.image = Some(serde_json::json!({
-                "contentUrl": format!("{}profile-picture/{}", self.public_url, served.sha256),
-                "encodingFormat": served.media_type,
-                "sha256": served.sha256,
+        // fetches against the hash. A banner and a background the same way.
+        let mut served = Vec::new();
+        for (picture, field) in [(&changed.picture, &mut fields.image), (&changed.banner, &mut fields.banner), (&changed.background, &mut fields.background)] {
+            let Some(picture) = picture.as_ref().and_then(|picture| {
+                use sha2::Digest;
+                let bytes = picture.bytes()?;
+                let sha256 = sha2::Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+                Some(ServedPicture { media_type: picture.media_type.clone(), bytes, sha256 })
+            }) else {
+                continue;
+            };
+            *field = Some(serde_json::json!({
+                "contentUrl": format!("{}profile-picture/{}", self.public_url, picture.sha256),
+                "encodingFormat": picture.media_type,
+                "sha256": picture.sha256,
             }));
+            served.push(picture);
         }
         *self.picture.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = served;
         *self.profile.write().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(fields);
         self.profile_changed.notify_one();
     }
 
-    /// The picture an admin set, while `sha256` is still its hash: `(media type, bytes)`.
+    /// A picture an admin set (picture, banner or background), while `sha256` is
+    /// still its hash: `(media type, bytes)`.
     fn picture_named(&self, sha256: &str) -> Option<(String, Vec<u8>)> {
-        let picture = self.picture.read().unwrap_or_else(|poisoned| poisoned.into_inner());
-        picture.as_ref().filter(|picture| picture.sha256 == sha256.to_ascii_lowercase()).map(|picture| (picture.media_type.clone(), picture.bytes.clone()))
+        let pictures = self.picture.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        pictures.iter().find(|picture| picture.sha256 == sha256.to_ascii_lowercase()).map(|picture| (picture.media_type.clone(), picture.bytes.clone()))
     }
 
     /// Waits for the next change to who the service says it is.
@@ -484,6 +489,35 @@ mod tests {
         let whois = published.whois(1_800_000_000).await.unwrap().unwrap();
         let checked = wyvrn_hosted_did::whois::check(whois.to_string().as_bytes(), "did:web:c.example:c:fish", &published.document).unwrap();
         assert!(wyvrn_hosted_did::whois::profile(&checked, "did:web:c.example:c:fish").unwrap().image.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_banner_and_a_background_an_admin_sets_are_named_and_served_as_the_picture_is() {
+        use base64::Engine;
+        use sha2::Digest;
+        let (_, published) = build_agent(Identity::generate().unwrap(), "https://c.example/c/fish/", DidMethod::Web).unwrap();
+        let published = published.unwrap().with_profile(&ProfileConfig::default().or_plainly("Fish", "All about fish.")).unwrap();
+        let picture = |bytes: &[u8], media_type: &str| crate::profile::Picture { media_type: media_type.into(), base64: base64::engine::general_purpose::STANDARD.encode(bytes) };
+        let hash = |bytes: &[u8]| sha2::Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let (banner, background) = (vec![1u8; MAX_PICTURE_BYTES + 1], vec![2u8; 300]);
+        published.changed(&crate::profile::Changed { banner: Some(picture(&banner, "image/webp")), background: Some(picture(&background, "image/png")), ..Default::default() });
+
+        let whois = published.whois(1_800_000_000).await.unwrap().unwrap();
+        assert!(whois.to_string().len() < 64 * 1024, "neither is inside the whois");
+        let checked = wyvrn_hosted_did::whois::check(whois.to_string().as_bytes(), "did:web:c.example:c:fish", &published.document).unwrap();
+        let read = wyvrn_hosted_did::whois::profile(&checked, "did:web:c.example:c:fish").unwrap();
+        let (read_banner, read_background) = (read.banner.unwrap(), read.background.unwrap());
+        assert_eq!(read_banner.url, format!("https://c.example/c/fish/profile-picture/{}", hash(&banner)));
+        assert_eq!((read_banner.sha256.as_deref(), read_banner.is_inline()), (Some(hash(&banner).as_str()), false));
+        assert_eq!(read_background.sha256.as_deref(), Some(hash(&background).as_str()));
+        assert!(read.image.is_none(), "no picture was set");
+        assert_eq!(published.picture_named(&hash(&banner)), Some(("image/webp".to_string(), banner.clone())));
+        assert_eq!(published.picture_named(&hash(&background)), Some(("image/png".to_string(), background.clone())));
+
+        // The banner taken away: no longer named nor served; the background still is.
+        published.changed(&crate::profile::Changed { background: Some(picture(&background, "image/png")), ..Default::default() });
+        assert_eq!(published.picture_named(&hash(&banner)), None);
+        assert!(published.picture_named(&hash(&background)).is_some());
     }
 
     #[test]

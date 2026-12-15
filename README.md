@@ -61,9 +61,10 @@ picture is a file mounted into the container. They are read when the service
 starts: changing one is replacing the file, or the setting, and restarting it.
 
 An admin of an announcement channel or a Storm can change its name,
-description and picture from the app (their `set-profile`). What was changed is
-kept in the service's database and laid over these settings; emptying a field
-puts the setting back. The banner and background are only ever the settings'.
+description and picture from the app (their `set-profile`); a Storm's admin its
+banner and background too. What was changed is kept in the service's database
+and laid over these settings; emptying a field puts the setting back. An
+announcement channel's banner and background are only ever the settings'.
 
 Whether an app marks the service **Official** is the app's to say, not the
 service's. Wyvrn marks two things: the `did:web` of each domain it was built to

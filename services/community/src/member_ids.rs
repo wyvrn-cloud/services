@@ -58,17 +58,28 @@ pub const SMALL_PICTURE: u32 = 256;
 /// otherwise scaled down to fit (never up) and written as PNG where it has
 /// see-through parts, else JPEG. `None` if it can't be read.
 pub fn small_picture(media_type: &str, base64_data: &str) -> Option<(String, Vec<u8>)> {
+    fitted_picture(media_type, base64_data, SMALL_PICTURE, true)
+}
+
+/// As [`small_picture`], at most `side` pixels a side and always written afresh:
+/// an animated GIF becomes its first frame. For what has to stay a few tens of KB
+/// (a short invite's profile).
+pub fn small_still_picture(media_type: &str, base64_data: &str, side: u32) -> Option<(String, Vec<u8>)> {
+    fitted_picture(media_type, base64_data, side, false)
+}
+
+fn fitted_picture(media_type: &str, base64_data: &str, side: u32, keep_small: bool) -> Option<(String, Vec<u8>)> {
     use base64::Engine;
     use image::GenericImageView;
     let trimmed = base64_data.trim_end_matches('=');
     let bytes = base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed).ok()?;
     let read = image::load_from_memory(&bytes).ok()?;
     let (width, height) = read.dimensions();
-    let small = width <= SMALL_PICTURE && height <= SMALL_PICTURE;
-    if small && matches!(media_type, "image/png" | "image/jpeg" | "image/gif") {
+    let small = width <= side && height <= side;
+    if keep_small && small && matches!(media_type, "image/png" | "image/jpeg" | "image/gif") {
         return Some((media_type.to_string(), bytes));
     }
-    let fitted = if small { read } else { read.thumbnail(SMALL_PICTURE, SMALL_PICTURE) };
+    let fitted = if small { read } else { read.thumbnail(side, side) };
     let mut out = std::io::Cursor::new(Vec::new());
     if fitted.color().has_alpha() {
         fitted.write_to(&mut out, image::ImageFormat::Png).ok()?;

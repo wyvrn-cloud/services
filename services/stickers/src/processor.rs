@@ -60,9 +60,17 @@ pub fn is_name(name: &str) -> bool {
         && !name.contains("--")
 }
 
-/// What a custom emoji is typed as: 2 to 32 of a-z, 0-9 and underscore.
+/// What a custom emoji is typed as: 2 to 32 of a-z, A-Z, 0-9 and underscore,
+/// capitals kept as the maker gave them (stickers/1.0's `shortcode`). Two are the
+/// same shortcode where they differ only in case ([`same_shortcode`]).
 pub fn is_shortcode(code: &str) -> bool {
-    (2..=32).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    (2..=32).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Whether two shortcodes are one: compared without regard to case, as they are
+/// typed (`frosty67Sip` is `frosty67sip`).
+pub fn same_shortcode(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
 }
 
 /// Whether `text` is emoji and nothing else: short, with no letters, digits or
@@ -462,9 +470,10 @@ impl Processor {
                     }
                     Kind::Emoji => {
                         if !is_shortcode(shortcode) {
-                            return Err(mistake("A shortcode is 2 to 32 lowercase letters, digits and underscores."));
+                            return Err(mistake("A shortcode is 2 to 32 letters, digits and underscores."));
                         }
-                        if stickers.iter().any(|sticker| sticker.shortcode.as_deref() == Some(shortcode)) {
+                        // Unique within the pack, whatever its case.
+                        if stickers.iter().any(|sticker| sticker.shortcode.as_deref().is_some_and(|code| same_shortcode(code, shortcode))) {
                             return Err(mistake(format!("This pack already has :{shortcode}:.")));
                         }
                         if !emoji.is_empty() && !is_emoji(emoji) {
@@ -621,4 +630,22 @@ pub fn maker_check(address: &str, maker: &str) -> String {
 fn failed(error: anyhow::Error) -> Refusal {
     tracing::error!(%error, "the store failed");
     Refusal::new("action_failed", "Something went wrong here. Please try again.")
+}
+
+#[cfg(test)]
+mod shortcode_tests {
+    use super::*;
+
+    #[test]
+    fn a_shortcode_keeps_its_capitals_and_is_one_with_any_other_case_of_it() {
+        for code in ["party_cat", "frosty67Sip", "PepeLaugh", "x1", "A_"] {
+            assert!(is_shortcode(code), "{code}");
+        }
+        let long = "a".repeat(33);
+        for code in ["x", "Party Cat", "blob-wave", "émoji", long.as_str()] {
+            assert!(!is_shortcode(code), "{code}");
+        }
+        assert!(same_shortcode("frosty67Sip", "frosty67sip"));
+        assert!(!same_shortcode("frosty67Sip", "frosty67Sip_2"));
+    }
 }

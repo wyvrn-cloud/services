@@ -270,6 +270,26 @@ async fn an_admin_changes_what_the_community_is_called_and_everyone_who_joined_i
     assert!(!served.bytes().await.unwrap().is_empty());
     assert_eq!(reqwest::get(format!("{}x", at)).await.unwrap().status(), 404);
 
+    // A banner and a background, as attachments the profile names: kept (for the
+    // whois, which names them by link and hash), not in the log's words.
+    let bannered = json!({
+        "type": format!("{C}set-profile"),
+        "body": { "profile": { "banner": "#b", "background": "#g" } },
+        "attachments": [
+            { "id": "b", "media_type": "image/png", "data": { "base64": PIXEL } },
+            { "id": "g", "media_type": "image/png", "data": { "base64": PIXEL } },
+        ],
+        "return_route": "all",
+    });
+    let answered = admin.agent.send(&admin.server, &bannered).await.expect("sent").expect("an answer").message;
+    assert_eq!(kind(&answered), "community", "{answered}");
+    let kept = server.state.community.changed();
+    assert!(kept.banner.is_some() && kept.background.is_some() && kept.picture.is_some());
+    let unnamed = admin.community("set-profile", json!({ "profile": { "banner": "#nothing" } })).await;
+    assert_eq!(unnamed["body"]["code"], "e.p.msg.invalid-picture");
+    admin.community("set-profile", json!({ "profile": { "background": null } })).await;
+    assert!(server.state.community.changed().background.is_none() && server.state.community.changed().banner.is_some());
+
     // A name emptied is what the settings say again; the description is as it was.
     let back = admin.community("set-profile", json!({ "profile": { "displayName": null } })).await;
     assert_eq!((back["body"]["name"].as_str(), back["body"]["description"].as_str()), (Some("The Workshop"), Some("Tools and talk.")));
