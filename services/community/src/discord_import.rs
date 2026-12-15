@@ -14,7 +14,7 @@ use anyhow::Context as _;
 
 use crate::discord_history::{self as history, Context as Setting, Target};
 use crate::files::Files;
-use crate::store::Store;
+use crate::store::{retried, Store, RETRY_WAIT};
 
 /// What `import-discord` was asked.
 pub struct Asked {
@@ -250,10 +250,12 @@ pub fn run(store: &Store, files: Option<&Files>, public_url: &str, name: &str, a
         }
     }
     // The channels' imported posts are in what members are told of the community.
-    for (discord_id, posts) in store.claim_again(now)? {
+    // (Done again where MariaDB says a row changed since it was read: the running
+    // server writes meanwhile.)
+    for (discord_id, posts) in retried(RETRY_WAIT, || store.claim_again(now))? {
         println!("  {posts} posts by Discord account {discord_id} made the member's who claimed it");
     }
-    store.ask_to_tell_members()?;
+    retried(RETRY_WAIT, || store.ask_to_tell_members())?;
     println!("members are told the community as it now stands within a minute; they read the posts the next time they open those channels and scroll back, and nobody is notified");
     Ok(())
 }
@@ -307,10 +309,10 @@ fn refresh(
         }
     }
     if !asked.dry_run {
-        for (discord_id, posts) in store.claim_again(now)? {
+        for (discord_id, posts) in retried(RETRY_WAIT, || store.claim_again(now))? {
             println!("  {posts} posts by Discord account {discord_id} made the member's who claimed it");
         }
-        store.ask_to_tell_members()?;
+        retried(RETRY_WAIT, || store.ask_to_tell_members())?;
         println!("members are told the community as it now stands within a minute, and their apps take up the changed posts as they do an edit");
     }
     Ok(())

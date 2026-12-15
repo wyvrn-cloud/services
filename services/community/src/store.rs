@@ -325,6 +325,34 @@ pub const COUNT_SECTION: &str = "section";
 pub const TELL_MEMBERS: &str = "tell_members";
 /// Between a forum's id and a section's in a section count's `subject`.
 const SECTION_MARK: char = '\u{1f}';
+
+/// Whether an error is MariaDB's "Record has changed since last read" (1020):
+/// under its snapshot isolation (11.x), a row another connection wrote since
+/// this one's transaction began. Done again, it goes through.
+pub fn is_changed_since_read(error: &dyn std::fmt::Display) -> bool {
+    let text = error.to_string();
+    text.contains("1020") || text.contains("Record has changed since last read")
+}
+
+/// `work`, done again while it fails as [`is_changed_since_read`] says (five
+/// tries in all, waiting longer each time from `wait`): for a command that
+/// writes while the running server does (an import's end, a move).
+pub fn retried<T, E: std::fmt::Display>(wait: std::time::Duration, mut work: impl FnMut() -> std::result::Result<T, E>) -> std::result::Result<T, E> {
+    const TRIES: u32 = 5;
+    let mut tried = 1;
+    loop {
+        match work() {
+            Err(error) if tried < TRIES && is_changed_since_read(&error) => {
+                std::thread::sleep((wait * 2u32.pow(tried - 1)).min(std::time::Duration::from_secs(1)));
+                tried += 1;
+            }
+            done => return done,
+        }
+    }
+}
+
+/// How long [`retried`] first waits.
+pub const RETRY_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
 /// A post in a forum that counts towards its author's posts.
 const IN_FORUMS: &str = "channel IN (SELECT channel FROM channel_forum) AND channel NOT IN (SELECT channel FROM gallery_channels) \
     AND channel NOT IN (SELECT channel FROM channel_trash)";
@@ -5821,5 +5849,30 @@ mod chunked_search {
         assert_eq!(ids(store.search(&words, None, None, None, Some(serials[2]), 10).unwrap()), newest_first[1..]);
         assert_eq!(ids(store.search(&words, Some("c"), None, Some(&["c".to_string()]), Some(serials[1]), 10).unwrap()), newest_first[2..]);
         assert!(store.search(&["nowhere".to_string()], None, None, None, None, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_write_mariadb_says_changed_since_read_is_tried_again() {
+        let changed = "ERROR 1020 (HY000): Record has changed since last read in table 'settings'";
+        let mut tries = 0;
+        let done: std::result::Result<i32, String> = retried(std::time::Duration::ZERO, || {
+            tries += 1;
+            if tries < 3 { Err(changed.to_string()) } else { Ok(7) }
+        });
+        assert_eq!((done, tries), (Ok(7), 3));
+        // Another error isn't tried again; nor is this one past five tries.
+        let mut tries = 0;
+        let other: std::result::Result<(), String> = retried(std::time::Duration::ZERO, || {
+            tries += 1;
+            Err("no such table".to_string())
+        });
+        assert_eq!((other, tries), (Err("no such table".to_string()), 1));
+        let mut tries = 0;
+        let stuck: std::result::Result<(), anyhow::Error> = retried(std::time::Duration::ZERO, || {
+            tries += 1;
+            Err(anyhow::anyhow!("Record has changed since last read in table 'settings'"))
+        });
+        assert!(stuck.is_err());
+        assert_eq!(tries, 5);
     }
 }
