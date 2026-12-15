@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS reactions (community TEXT NOT NULL, post TEXT NOT NUL
 CREATE TABLE IF NOT EXISTS own_reactions (community TEXT NOT NULL, post TEXT NOT NULL, emoji TEXT NOT NULL, PRIMARY KEY (community, post, emoji));
 CREATE TABLE IF NOT EXISTS avatars (community TEXT NOT NULL, user_id TEXT NOT NULL, hash TEXT NOT NULL, avatar TEXT NOT NULL, PRIMARY KEY (community, user_id));
 CREATE TABLE IF NOT EXISTS events (community TEXT NOT NULL, event_id TEXT NOT NULL, guild TEXT NOT NULL, discord_event TEXT NOT NULL UNIQUE, from_discord INTEGER NOT NULL, mode TEXT NOT NULL, occurrence_end INTEGER NOT NULL, seen TEXT NOT NULL, wyvrn_image TEXT, discord_image TEXT, cancelled INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (community, event_id));
+CREATE TABLE IF NOT EXISTS open_pages (instance TEXT PRIMARY KEY, community TEXT NOT NULL, opener TEXT, note TEXT, at INTEGER NOT NULL);
 ";
 
 fn schema() -> Schema {
@@ -35,7 +36,8 @@ CREATE TABLE IF NOT EXISTS threads (community {MYSQL_DID} NOT NULL, root VARCHAR
 CREATE TABLE IF NOT EXISTS reactions (community {MYSQL_DID} NOT NULL, post VARCHAR(64) NOT NULL, user_id VARCHAR(32) NOT NULL, emoji VARCHAR(64) NOT NULL, PRIMARY KEY (community(200), post, user_id, emoji)) {MYSQL_TABLE};
 CREATE TABLE IF NOT EXISTS own_reactions (community {MYSQL_DID} NOT NULL, post VARCHAR(64) NOT NULL, emoji VARCHAR(64) NOT NULL, PRIMARY KEY (community(200), post, emoji)) {MYSQL_TABLE};
 CREATE TABLE IF NOT EXISTS avatars (community {MYSQL_DID} NOT NULL, user_id VARCHAR(32) NOT NULL, hash VARCHAR(64) NOT NULL, avatar TEXT NOT NULL, PRIMARY KEY (community(200), user_id)) {MYSQL_TABLE};
-CREATE TABLE IF NOT EXISTS events (community {MYSQL_DID} NOT NULL, event_id VARCHAR(64) NOT NULL, guild VARCHAR(32) NOT NULL, discord_event VARCHAR(32) NOT NULL UNIQUE, from_discord TINYINT NOT NULL, mode VARCHAR(8) NOT NULL, occurrence_end BIGINT NOT NULL, seen MEDIUMTEXT NOT NULL, wyvrn_image VARCHAR(128), discord_image VARCHAR(64), cancelled TINYINT NOT NULL, at BIGINT NOT NULL, PRIMARY KEY (community(200), event_id)) {MYSQL_TABLE};"
+CREATE TABLE IF NOT EXISTS events (community {MYSQL_DID} NOT NULL, event_id VARCHAR(64) NOT NULL, guild VARCHAR(32) NOT NULL, discord_event VARCHAR(32) NOT NULL UNIQUE, from_discord TINYINT NOT NULL, mode VARCHAR(8) NOT NULL, occurrence_end BIGINT NOT NULL, seen MEDIUMTEXT NOT NULL, wyvrn_image VARCHAR(128), discord_image VARCHAR(64), cancelled TINYINT NOT NULL, at BIGINT NOT NULL, PRIMARY KEY (community(200), event_id)) {MYSQL_TABLE};
+CREATE TABLE IF NOT EXISTS open_pages (instance VARCHAR(128) NOT NULL PRIMARY KEY, community {MYSQL_DID} NOT NULL, opener {MYSQL_DID}, note TEXT, at BIGINT NOT NULL, KEY open_pages_at (at)) {MYSQL_TABLE};"
         )
     });
     Schema { sqlite: SQLITE, mysql }
@@ -352,6 +354,45 @@ impl Store {
     }
 }
 
+/// An admin page open (`crate::pages`): whose community, who opened it, and what
+/// to say on it next (`(ok, said)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenPage {
+    pub community: String,
+    pub opener: Option<String>,
+    pub note: Option<(bool, String)>,
+}
+
+impl Store {
+    /// A page opened, or drawn again: kept (across restarts) until it is closed,
+    /// or left unused for `PAGE_LASTS`.
+    pub fn set_open_page(&self, instance: &str, page: &OpenPage, now: i64) -> anyhow::Result<()> {
+        let note = page.note.as_ref().map(|(ok, said)| serde_json::json!([ok, said]).to_string());
+        let mut db = self.db.lock();
+        db.execute("DELETE FROM open_pages WHERE instance = ?1 OR at < ?2", params![instance, now - PAGE_LASTS])?;
+        db.execute("INSERT INTO open_pages (instance, community, opener, note, at) VALUES (?1, ?2, ?3, ?4, ?5)", params![instance, page.community, page.opener, note, now])?;
+        Ok(())
+    }
+
+    pub fn open_page(&self, instance: &str, now: i64) -> anyhow::Result<Option<OpenPage>> {
+        let found = self.db.lock().query_row("SELECT community, opener, note FROM open_pages WHERE instance = ?1 AND at >= ?2", params![instance, now - PAGE_LASTS], |row| {
+            Ok((row.get::<String>(0)?, row.get::<Option<String>>(1)?, row.get::<Option<String>>(2)?))
+        })?;
+        Ok(found.map(|(community, opener, note)| {
+            let note = note.and_then(|n| serde_json::from_str::<(bool, String)>(&n).ok());
+            OpenPage { community, opener, note }
+        }))
+    }
+
+    pub fn close_page(&self, instance: &str) -> anyhow::Result<()> {
+        self.db.lock().execute("DELETE FROM open_pages WHERE instance = ?1", params![instance])?;
+        Ok(())
+    }
+}
+
+/// How long an admin page left unused stays open, in seconds.
+pub const PAGE_LASTS: i64 = 7 * 24 * 3600;
+
 /// How long a code linking a Discord server lasts, in seconds.
 pub const CODE_LASTS: i64 = 3600;
 
@@ -397,5 +438,22 @@ mod tests {
         assert_eq!(store.unlink("c").unwrap(), vec![pair]);
         assert!(store.event_of("c", "evt-1").unwrap().is_none());
         assert!(store.pair_on_discord("10").unwrap().is_none());
+    }
+
+    #[test]
+    fn an_open_page_is_kept_until_closed_or_left() {
+        let store = Store::scratch().unwrap();
+        let page = OpenPage { community: "c".into(), opener: Some("did:example:admin".into()), note: Some((false, "That can't be done here.".into())) };
+        store.set_open_page("i-1", &page, 100).unwrap();
+        assert_eq!(store.open_page("i-1", 200).unwrap(), Some(page.clone()));
+        // Drawn again, with nothing to say: the one row, kept from then.
+        store.set_open_page("i-1", &OpenPage { note: None, ..page.clone() }, 100 + PAGE_LASTS).unwrap();
+        assert_eq!(store.open_page("i-1", 100 + PAGE_LASTS + 1).unwrap().map(|p| p.note), Some(None));
+        // Left unused for long enough: gone.
+        assert_eq!(store.open_page("i-1", 101 + 2 * PAGE_LASTS).unwrap(), None);
+        store.set_open_page("i-2", &page, 1).unwrap();
+        store.close_page("i-2").unwrap();
+        assert_eq!(store.open_page("i-2", 1).unwrap(), None);
+        assert_eq!(store.open_page("unknown", 1).unwrap(), None);
     }
 }

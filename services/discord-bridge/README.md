@@ -85,6 +85,8 @@ which post is which message.
      category. Or **pair** one channel with one of the server's. The bot needs
      Manage Webhooks there.
 
+   An open page stays open while the bridge restarts (a week unused closes it).
+
 ## Settings
 
 `config/default.toml`, and the environment over it: `BRIDGE_BIND`,
