@@ -61,6 +61,10 @@ pub struct Change {
     pub name: Field<String>,
     pub description: Field<String>,
     pub picture: Field<Picture>,
+    /// A wide picture across the top of the profile, and one behind the rest: only
+    /// where the protocol has them ([`Change::read_with_banners`]).
+    pub banner: Field<Picture>,
+    pub background: Field<Picture>,
 }
 
 /// Why a change was refused: a problem report's code, and words for a person.
@@ -84,10 +88,59 @@ fn text(value: &Value, limit: usize, what: &str) -> Result<Field<String>, Refuse
     }
 }
 
+/// A picture a profile names (`reference`, `#<id>`), from the attachment of
+/// `message` it names: `what` it is, for the words of a refusal.
+fn attached(message: &Value, reference: &Value, what: &str) -> Result<Field<Picture>, Refused> {
+    match reference {
+        Value::Null => Ok(Field::Removed),
+        Value::String(reference) if reference.is_empty() => Ok(Field::Removed),
+        Value::String(reference) => {
+            let id = reference.rsplit('#').next().unwrap_or_default();
+            let attachment = message["attachments"].as_array().into_iter().flatten().find(|attachment| attachment["id"] == id || attachment["@id"] == id);
+            let Some(attachment) = attachment else {
+                return Err(refused("e.p.msg.invalid-picture", format!("The {what} the profile names was not sent with it.")));
+            };
+            let media_type = attachment["media_type"].as_str().unwrap_or_default().to_ascii_lowercase();
+            if !matches!(media_type.as_str(), "image/png" | "image/jpeg" | "image/webp" | "image/gif") {
+                return Err(refused("e.p.msg.invalid-picture", format!("The {what} has to be a PNG, JPEG, WebP or GIF.")));
+            }
+            // Only a picture that is in the message: one that is a link would
+            // have this service fetching whatever address it was handed.
+            let Some(sent) = attachment["data"]["base64"].as_str() else {
+                return Err(refused("e.p.msg.invalid-picture", format!("The {what} has to be sent in the message, not as a link.")));
+            };
+            let b64 = base64::engine::general_purpose::STANDARD_NO_PAD;
+            let bytes = b64
+                .decode(sent.trim_end_matches('='))
+                .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(sent.trim_end_matches('=')))
+                .map_err(|_| refused("e.p.msg.invalid-picture", format!("The {what} is not base64.")))?;
+            if bytes.is_empty() {
+                return Err(refused("e.p.msg.invalid-picture", format!("The {what} is empty.")));
+            }
+            if bytes.len() > MAX_PICTURE_BYTES {
+                return Err(refused("e.p.msg.too-large", format!("The {what} is over {} MB.", MAX_PICTURE_BYTES / 1024 / 1024)));
+            }
+            Ok(Field::Set(Picture { media_type, base64: base64::engine::general_purpose::STANDARD.encode(bytes) }))
+        }
+        _ => Err(refused("e.p.msg.invalid-profile", format!("The {what} is not a reference to an attachment."))),
+    }
+}
+
 impl Change {
     /// Reads the change a message asks for: its `body.profile`, with a picture as
     /// an attachment the profile names, as in user-profile/1.0's `profile`.
     pub fn read(message: &Value) -> Result<Self, Refused> {
+        Self::read_as(message, false)
+    }
+
+    /// As [`Change::read`], with a `banner` and a `background` too, each an
+    /// attachment the profile names as it names its picture (community/1.0's
+    /// `set-profile`).
+    pub fn read_with_banners(message: &Value) -> Result<Self, Refused> {
+        Self::read_as(message, true)
+    }
+
+    fn read_as(message: &Value, banners: bool) -> Result<Self, Refused> {
         let Some(profile) = message["body"]["profile"].as_object() else {
             return Err(refused("e.p.msg.invalid-profile", "There is no profile in that."));
         };
@@ -99,39 +152,16 @@ impl Change {
         if let Some(description) = field("description") {
             change.description = text(description, MAX_DESCRIPTION_CHARS, "description")?;
         }
-        match field("displayPicture") {
-            None => {}
-            Some(Value::Null) => change.picture = Field::Removed,
-            Some(Value::String(reference)) if reference.is_empty() => change.picture = Field::Removed,
-            Some(Value::String(reference)) => {
-                let id = reference.rsplit('#').next().unwrap_or_default();
-                let attachment = message["attachments"].as_array().into_iter().flatten().find(|attachment| attachment["id"] == id || attachment["@id"] == id);
-                let Some(attachment) = attachment else {
-                    return Err(refused("e.p.msg.invalid-picture", "The picture the profile names was not sent with it."));
-                };
-                let media_type = attachment["media_type"].as_str().unwrap_or_default().to_ascii_lowercase();
-                if !matches!(media_type.as_str(), "image/png" | "image/jpeg" | "image/webp" | "image/gif") {
-                    return Err(refused("e.p.msg.invalid-picture", "The picture has to be a PNG, JPEG, WebP or GIF."));
-                }
-                // Only a picture that is in the message: one that is a link would
-                // have this service fetching whatever address it was handed.
-                let Some(sent) = attachment["data"]["base64"].as_str() else {
-                    return Err(refused("e.p.msg.invalid-picture", "The picture has to be sent in the message, not as a link."));
-                };
-                let b64 = base64::engine::general_purpose::STANDARD_NO_PAD;
-                let bytes = b64
-                    .decode(sent.trim_end_matches('='))
-                    .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(sent.trim_end_matches('=')))
-                    .map_err(|_| refused("e.p.msg.invalid-picture", "The picture is not base64."))?;
-                if bytes.is_empty() {
-                    return Err(refused("e.p.msg.invalid-picture", "The picture is empty."));
-                }
-                if bytes.len() > MAX_PICTURE_BYTES {
-                    return Err(refused("e.p.msg.too-large", format!("The picture is over {} MB.", MAX_PICTURE_BYTES / 1024 / 1024)));
-                }
-                change.picture = Field::Set(Picture { media_type, base64: base64::engine::general_purpose::STANDARD.encode(bytes) });
+        if let Some(picture) = field("displayPicture") {
+            change.picture = attached(message, picture, "picture")?;
+        }
+        if banners {
+            if let Some(banner) = field("banner") {
+                change.banner = attached(message, banner, "banner")?;
             }
-            Some(_) => return Err(refused("e.p.msg.invalid-profile", "The picture is not a reference to an attachment.")),
+            if let Some(background) = field("background") {
+                change.background = attached(message, background, "background")?;
+            }
         }
         if change == Self::default() {
             return Err(refused("e.p.msg.invalid-profile", "The profile changes nothing."));
@@ -150,6 +180,10 @@ pub struct Changed {
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picture: Option<Picture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banner: Option<Picture>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<Picture>,
 }
 
 fn laid<T>(held: &mut Option<T>, field: Field<T>) {
@@ -165,6 +199,8 @@ impl Changed {
         laid(&mut self.name, change.name);
         laid(&mut self.description, change.description);
         laid(&mut self.picture, change.picture);
+        laid(&mut self.banner, change.banner);
+        laid(&mut self.background, change.background);
     }
 
     /// A user-profile/1.0 `profile` saying all of `name`, `description` and
@@ -235,7 +271,7 @@ mod tests {
     #[test]
     fn a_change_is_read_as_a_profile_is_absent_is_unchanged_and_emptied_is_removed() {
         let change = Change::read(&asking(json!({ "displayName": " News ", "description": null }), json!([]))).unwrap();
-        assert_eq!(change, Change { name: Field::Set("News".into()), description: Field::Removed, picture: Field::Unchanged });
+        assert_eq!(change, Change { name: Field::Set("News".into()), description: Field::Removed, ..Default::default() });
         let change = Change::read(&asking(json!({ "displayPicture": "#p" }), json!([{ "id": "p", "media_type": "image/PNG", "data": { "base64": DOT } }]))).unwrap();
         assert!(matches!(change.picture, Field::Set(Picture { ref media_type, .. }) if media_type == "image/png"));
         assert_eq!(Change::read(&asking(json!({ "displayPicture": "" }), json!([]))).unwrap().picture, Field::Removed);
@@ -255,14 +291,42 @@ mod tests {
     }
 
     #[test]
+    fn a_banner_and_a_background_are_read_only_where_the_protocol_has_them() {
+        let message = asking(
+            json!({ "banner": "#b", "background": null }),
+            json!([{ "id": "b", "media_type": "image/webp", "data": { "base64": DOT } }]),
+        );
+        let change = Change::read_with_banners(&message).unwrap();
+        assert!(matches!(change.banner, Field::Set(Picture { ref media_type, .. }) if media_type == "image/webp"));
+        assert_eq!((&change.background, &change.picture), (&Field::Removed, &Field::Unchanged));
+        // Where they aren't had (announcements/1.0), they are no change at all.
+        assert_eq!(Change::read(&message).unwrap_err().code, "e.p.msg.invalid-profile");
+        // Held to a picture's rules: in the message, of a kind shown, and named.
+        let code = |message: Value| Change::read_with_banners(&message).unwrap_err().code;
+        assert_eq!(code(asking(json!({ "banner": "#b" }), json!([]))), "e.p.msg.invalid-picture");
+        assert_eq!(code(asking(json!({ "background": "#b" }), json!([{ "id": "b", "media_type": "image/png", "data": { "links": ["https://example.com/b.png"] } }]))), "e.p.msg.invalid-picture");
+        assert_eq!(code(asking(json!({ "background": 3 }), json!([]))), "e.p.msg.invalid-profile");
+
+        // Kept beside the rest, and taken away again.
+        let mut changed = Changed::default();
+        changed.apply(change);
+        assert!(changed.banner.is_some() && changed.background.is_none());
+        let kept = Kept::scratch().unwrap();
+        kept.save(&changed).unwrap();
+        assert_eq!(kept.load().unwrap(), changed);
+        changed.apply(Change { banner: Field::Removed, ..Default::default() });
+        assert_eq!(changed, Changed::default());
+    }
+
+    #[test]
     fn what_was_changed_is_kept_and_a_removed_field_is_the_settings_again() {
         let kept = Kept::scratch().unwrap();
         assert_eq!(kept.load().unwrap(), Changed::default());
         let mut changed = Changed::default();
-        changed.apply(Change { name: Field::Set("News".into()), description: Field::Set("All of it.".into()), picture: Field::Unchanged });
+        changed.apply(Change { name: Field::Set("News".into()), description: Field::Set("All of it.".into()), ..Default::default() });
         kept.save(&changed).unwrap();
-        changed.apply(Change { name: Field::Unchanged, description: Field::Removed, picture: Field::Unchanged });
+        changed.apply(Change { description: Field::Removed, ..Default::default() });
         kept.save(&changed).unwrap();
-        assert_eq!(kept.load().unwrap(), Changed { name: Some("News".into()), description: None, picture: None });
+        assert_eq!(kept.load().unwrap(), Changed { name: Some("News".into()), ..Default::default() });
     }
 }
