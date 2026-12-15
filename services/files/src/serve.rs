@@ -34,7 +34,11 @@ pub async fn stored_file(store: &Store, file: &FileRecord, request: Request, ans
         },
         Kept::Bucket(bucket, key) => match bucket.downloads() {
             Downloads::Redirect => {
-                let link = bucket.link(&key, &file.media_type, &file.name);
+                // The bucket's answer carries none of `dress`'s headers (no
+                // sandbox, perhaps no nosniff), so what it says the bytes are is
+                // only ever a picture, a sound or a video, never the uploader's
+                // own word for a page or a script (security review 2026-12, SVC-5).
+                let link = bucket.link(&key, served_type(&file.media_type), &file.name);
                 let mut response = StatusCode::FOUND.into_response();
                 if let Ok(value) = HeaderValue::from_str(link.as_str()) {
                     response.headers_mut().insert(header::LOCATION, value);
@@ -83,8 +87,27 @@ async fn passed_on(bucket: &crate::bucket::Bucket, key: &str, file: &FileRecord,
     Ok(response.header(header::ACCEPT_RANGES, "bytes").body(Body::from_stream(answer.bytes_stream()))?)
 }
 
+/// The media type a stored file is answered as: the uploader's, when it is a
+/// picture (never SVG, which can carry script), a sound or a video; otherwise
+/// `application/octet-stream`. An uploader names any type they like, and a page,
+/// a script or a style sheet answered as such from a host's origin could be run
+/// as the host's own (security review 2026-12, STORM-16 and SVC-5).
+pub fn served_type(media_type: &str) -> &str {
+    let essence = media_type.split(';').next().unwrap_or_default().trim();
+    let Some((kind, subtype)) = essence.split_once('/') else { return OCTETS };
+    let token = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b));
+    let shown = matches!(kind.to_ascii_lowercase().as_str(), "image" | "audio" | "video") && token(kind) && token(subtype);
+    if shown && !subtype.to_ascii_lowercase().contains("svg") && !subtype.to_ascii_lowercase().contains("xml") {
+        essence
+    } else {
+        OCTETS
+    }
+}
+
+const OCTETS: &str = "application/octet-stream";
+
 fn dress(headers: &mut HeaderMap, file: &FileRecord, etag: &str, answering: Answering) {
-    if let Ok(value) = HeaderValue::from_str(&file.media_type) {
+    if let Ok(value) = HeaderValue::from_str(served_type(&file.media_type)) {
         headers.insert(header::CONTENT_TYPE, value);
     }
     if let Ok(value) = HeaderValue::from_str(&attachment(&file.name)) {
@@ -120,5 +143,21 @@ pub async fn tend(store: &Store) {
         Ok(0) => {}
         Ok(gone) => tracing::info!(gone, "removed deleted files from the bucket"),
         Err(error) => tracing::warn!(%error, "removing deleted files from the bucket failed; tried again later"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::served_type;
+
+    #[test]
+    fn only_pictures_sounds_and_videos_keep_their_type() {
+        for kept in ["image/png", "image/webp", "audio/ogg", "video/mp4", "image/jpeg"] {
+            assert_eq!(served_type(kept), kept);
+        }
+        assert_eq!(served_type("audio/ogg; codecs=opus"), "audio/ogg");
+        for refused in ["text/html", "application/xhtml+xml", "text/javascript", "application/javascript", "text/css", "image/svg+xml", "IMAGE/SVG+XML", "text/plain", "application/pdf", "image/", "nonsense", "", "image/png\"x", "video/mp4 x"] {
+            assert_eq!(served_type(refused), "application/octet-stream", "{refused}");
+        }
     }
 }

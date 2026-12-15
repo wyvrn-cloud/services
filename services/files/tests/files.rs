@@ -124,7 +124,8 @@ async fn a_file_is_put_in_chunks_completed_fetched_kept_and_let_go() {
     // Fetched by anyone with the link: whole, by range, and not twice.
     let whole = reqwest::get(&url).await.unwrap();
     assert_eq!(whole.status(), 200);
-    assert_eq!(whole.headers()["content-type"].to_str().unwrap(), "text/plain");
+    // Only a picture, a sound or a video is answered as what its uploader says.
+    assert_eq!(whole.headers()["content-type"].to_str().unwrap(), "application/octet-stream");
     assert_eq!(whole.headers()["content-disposition"].to_str().unwrap(), "attachment; filename=\"fox.txt\"; filename*=UTF-8''fox.txt");
     // Never run as a page of the host's, even opened in a tab (WYV-52).
     assert!(whole.headers()["content-security-policy"].to_str().unwrap().starts_with("sandbox"));
