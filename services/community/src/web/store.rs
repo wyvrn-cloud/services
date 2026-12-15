@@ -311,12 +311,73 @@ impl Store {
         Ok(())
     }
 
-    /// Forgets sessions, codes and tokens that have run out.
+    /// Forgets sessions, codes and tokens that have run out, and what was fetched
+    /// from elsewhere for the public pages (pictures, link previews) once it is
+    /// [`FETCHED_KEPT_FOR`] old or, oldest first, past [`FETCHED_MOST_BYTES`] in
+    /// all: it was kept for good before, so a member could fill the Storm's
+    /// database with it (security review 2026-12, STORM-13). What is gone is
+    /// fetched again when a page next asks for it.
     pub fn prune_web(&self, now: i64) -> Result<()> {
         let mut db = self.db.lock();
         db.execute("DELETE FROM web_sessions WHERE expires < ?1", params![now])?;
         db.execute("DELETE FROM oidc_codes WHERE expires < ?1", params![now - 3600])?;
         db.execute("DELETE FROM oidc_tokens WHERE expires < ?1", params![now])?;
+        drop(db);
+        self.prune_fetched(now, FETCHED_MOST_BYTES)
+    }
+
+    fn prune_fetched(&self, now: i64, most: u64) -> Result<()> {
+        let mut db = self.db.lock();
+        db.execute("DELETE FROM web_outside WHERE at < ?1", params![now - FETCHED_KEPT_FOR])?;
+        db.execute("DELETE FROM web_previews WHERE at < ?1", params![now - FETCHED_KEPT_FOR])?;
+        // Newest first, across both: what is past the budget goes.
+        let mut kept: Vec<(i64, u64, bool, String)> = db.query("SELECT at, LENGTH(data), stem FROM web_outside", params![], |row| Ok((row.get::<i64>(0)?, row.get::<i64>(1)?.max(0) as u64, true, row.get::<String>(2)?)))?;
+        kept.extend(db.query("SELECT at, LENGTH(data) + LENGTH(url), link FROM web_previews", params![], |row| Ok((row.get::<i64>(0)?, row.get::<i64>(1)?.max(0) as u64, false, row.get::<String>(2)?)))?);
+        kept.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut total = 0u64;
+        for (_, bytes, outside, key) in kept {
+            total += bytes;
+            if total > most {
+                let sql = if outside { "DELETE FROM web_outside WHERE stem = ?1" } else { "DELETE FROM web_previews WHERE link = ?1" };
+                db.execute(sql, params![key])?;
+            }
+        }
         Ok(())
+    }
+}
+
+/// How long a picture or link preview fetched for the public pages is kept.
+pub const FETCHED_KEPT_FOR: i64 = 30 * 24 * 3600;
+
+/// The most a Storm keeps of pictures and link previews fetched for the public pages.
+pub const FETCHED_MOST_BYTES: u64 = 256 * 1024 * 1024;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_was_fetched_from_elsewhere_goes_when_old_or_past_the_budget() {
+        let store = Store::in_memory().unwrap();
+        let now = 100 * 24 * 3600;
+        store.keep_outside_picture("old", "image/png", "AAAA", now - FETCHED_KEPT_FOR - 1).unwrap();
+        store.keep_outside_picture("new", "image/png", "AAAA", now - 10).unwrap();
+        store.keep_link_preview("oldlink", "https://example.com/", "{}", now - FETCHED_KEPT_FOR - 1).unwrap();
+        store.keep_link_preview("newlink", "https://example.com/", "{}", now - 10).unwrap();
+        store.prune_fetched(now, 1000).unwrap();
+        assert!(store.outside_picture("old").unwrap().is_none());
+        assert!(store.outside_picture("new").unwrap().is_some());
+        assert!(store.link_preview("oldlink").unwrap().is_none());
+        assert!(store.link_preview("newlink").unwrap().is_some());
+
+        // Past the budget, the oldest go first.
+        let big = "A".repeat(501);
+        store.keep_outside_picture("big1", "image/png", &big, now - 5).unwrap();
+        store.keep_outside_picture("big2", "image/png", &big, now - 4).unwrap();
+        store.prune_fetched(now, 1000).unwrap();
+        assert!(store.outside_picture("big2").unwrap().is_some());
+        assert!(store.outside_picture("big1").unwrap().is_none());
+        assert!(store.outside_picture("new").unwrap().is_none());
+        assert!(store.link_preview("newlink").unwrap().is_none());
     }
 }
