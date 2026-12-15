@@ -11,9 +11,9 @@
 //! - Emoji go in packs of their own, still ones and animated ones apart, as Discord
 //!   lists them; stickers in another. The community's pack limits are raised to fit
 //!   what it already has and what comes in (never lowered).
-//! - A Discord name becomes a shortcode Wyvrn takes (`a-z`, `0-9`, `_`, 2 to 32
-//!   long), each one once in the community: `PepeLaugh` is `pepelaugh`, and a second
-//!   `pepelaugh` (`pepeLaugh`) is `pepelaugh_2`.
+//! - A Discord name becomes a shortcode Wyvrn takes (`a-z`, `A-Z`, `0-9`, `_`, 2
+//!   to 32 long, capitals kept), each one once in the community whatever its case:
+//!   `PepeLaugh` is `PepeLaugh`, and a second (`pepeLaugh`) is `pepeLaugh_2`.
 //! - Run again, a picture the community's packs already hold is left out, so it can
 //!   be run once more after a partial run, or with emoji added on Discord since.
 //! - `imported.json`, written beside the manifest, gives each Discord emoji and
@@ -99,10 +99,10 @@ pub struct Plan {
     pub limits: Option<Limits>,
 }
 
-/// `text` as a shortcode Wyvrn takes: lower case, anything but a-z, 0-9 and _ as
-/// _, at most 32 long, at least 2.
+/// `text` as a shortcode Wyvrn takes: its case kept, anything but a-z, A-Z, 0-9
+/// and _ as _, at most 32 long, at least 2.
 pub fn shortcode_of(text: &str) -> String {
-    let mut code: String = text.chars().map(|c| c.to_ascii_lowercase()).map(|c| if c.is_ascii_lowercase() || c.is_ascii_digit() { c } else { '_' }).collect();
+    let mut code: String = text.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
     code.truncate(32);
     while code.len() < 2 {
         code.push('_');
@@ -142,6 +142,8 @@ fn free_name(base: &str, taken: &mut HashSet<String>, reserved: &[String]) -> St
     }
 }
 
+/// The next of `base`, `base_2`, `base_3`... that isn't in `taken` (shortcodes in
+/// lower case: one is taken whatever its case) and is a shortcode, as given.
 fn free_shortcode(base: &str, taken: &mut HashSet<String>) -> String {
     let mut n = 1;
     loop {
@@ -151,7 +153,7 @@ fn free_shortcode(base: &str, taken: &mut HashSet<String>) -> String {
             let suffix = format!("_{n}");
             format!("{}{suffix}", &base[..base.len().min(32 - suffix.len())])
         };
-        if is_shortcode(&code) && taken.insert(code.clone()) {
+        if is_shortcode(&code) && taken.insert(code.to_ascii_lowercase()) {
             return code;
         }
         n += 1;
@@ -177,7 +179,7 @@ pub fn plan(manifest: &Manifest, folder: &Path, store: &Store, owner: &str, limi
         for sticker in store.stickers(&pack_scope(&pack.name))? {
             held.insert(sticker.sha256.clone());
             if let Some(code) = sticker.shortcode {
-                codes.insert(code);
+                codes.insert(code.to_ascii_lowercase());
             }
         }
     }
@@ -347,15 +349,18 @@ mod tests {
 
     #[test]
     fn discord_names_become_shortcodes_and_pack_names() {
-        assert_eq!(shortcode_of("PepeLaugh"), "pepelaugh");
+        assert_eq!(shortcode_of("PepeLaugh"), "PepeLaugh");
+        assert_eq!(shortcode_of("frosty67Sip"), "frosty67Sip");
         assert_eq!(shortcode_of("a"), "a_");
         assert_eq!(shortcode_of("blob-wave!"), "blob_wave_");
         assert_eq!(shortcode_of(&"x".repeat(40)).len(), 32);
         assert_eq!(pack_name_of("Frosty's Den!"), "frosty-s-den");
         assert_eq!(pack_name_of("❄"), "server");
         let mut taken = HashSet::new();
-        assert_eq!(free_shortcode("pepelaugh", &mut taken), "pepelaugh");
+        assert_eq!(free_shortcode("PepeLaugh", &mut taken), "PepeLaugh");
+        // Taken whatever its case.
         assert_eq!(free_shortcode("pepelaugh", &mut taken), "pepelaugh_2");
+        assert_eq!(free_shortcode("PEPELAUGH", &mut taken), "PEPELAUGH_3");
         let long = "y".repeat(32);
         assert_eq!(free_shortcode(&long, &mut taken), long);
         assert_eq!(free_shortcode(&long, &mut taken), format!("{}_2", "y".repeat(30)));
@@ -398,13 +403,13 @@ mod tests {
         // Three still emoji (one picture is had twice) fit one pack once the limit is raised to hold them.
         assert_eq!(packs, [("frosty-s-den-emoji", 3), ("frosty-s-den-stickers", 1)]);
         let codes: Vec<_> = planned.packs[0].items.iter().map(|item| item.shortcode.clone().unwrap()).collect();
-        assert_eq!(codes, ["pepelaugh", "pepelaugh_2", "huge"]);
+        assert_eq!(codes, ["PepeLaugh", "pepelaugh_2", "Huge"]);
         assert!(planned.packs[0].items[2].oversize, "over 128 KB, and kept as it is");
         assert_eq!(planned.packs[1].items[0].emoji, "👋");
         assert_eq!(planned.limits.as_ref().map(|limits| limits.emoji_per_pack), Some(3));
 
         let became = write(&planned, &store, owner, 1).unwrap();
-        assert_eq!(became["3"]["shortcode"], "pepelaugh", "the same picture as PepeLaugh's: given what it became");
+        assert_eq!(became["3"]["shortcode"], "PepeLaugh", "the same picture as PepeLaugh's: given what it became");
         assert_eq!(became["3"]["same_as_another"], true);
         assert_eq!(became["5"]["pack"], "frosty-s-den-stickers");
         let made = store.packs(Some(owner)).unwrap();

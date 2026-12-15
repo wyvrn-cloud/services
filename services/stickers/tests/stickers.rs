@@ -389,7 +389,10 @@ async fn custom_emoji_are_small_and_each_known_by_a_shortcode() {
     assert_eq!(added["body"]["artifacts"]["stickers"][0]["label"], ":party_cat:");
     // A shortcode is one picture's, within a pack.
     assert!(refused_with(&alice.advance("e-1", "add_emoji", json!({ "image": data_url(&png(64, 64, 2)), "shortcode": "party_cat" })).await, "action_failed").contains(":party_cat:"));
-    alice.advance("e-1", "add_emoji", json!({ "image": data_url(&png(64, 64, 2)), "shortcode": "blob_wave", "emoji": "👋" })).await;
+    // Whatever its case: shortcodes are typed without regard to it.
+    assert!(refused_with(&alice.advance("e-1", "add_emoji", json!({ "image": data_url(&png(64, 64, 2)), "shortcode": "Party_Cat" })).await, "action_failed").contains(":Party_Cat:"));
+    // Capitals are kept as the maker gave them.
+    alice.advance("e-1", "add_emoji", json!({ "image": data_url(&png(64, 64, 2)), "shortcode": "blobWave", "emoji": "👋" })).await;
     alice.advance("e-1", "publish", json!({})).await;
     alice.advance("e-1", "skip_icon", json!({})).await;
     assert_eq!(kind(&alice.advance("e-1", "set_name", json!({ "name": "party" })).await), "complete");
@@ -397,7 +400,7 @@ async fn custom_emoji_are_small_and_each_known_by_a_shortcode() {
     let pack: Value = fetch(&service, "party/pack.json").await.json().await.unwrap();
     assert_eq!(pack["kind"], "emoji");
     let listed = pack["stickers"].as_array().unwrap();
-    assert_eq!(listed.iter().map(|s| s["shortcode"].as_str().unwrap()).collect::<Vec<_>>(), ["party_cat", "blob_wave"]);
+    assert_eq!(listed.iter().map(|s| s["shortcode"].as_str().unwrap()).collect::<Vec<_>>(), ["party_cat", "blobWave"]);
     // The emoji a custom one stands for is there only if it was given.
     assert!(listed[0].get("emoji").is_none());
     assert_eq!(listed[1]["emoji"], "👋");
