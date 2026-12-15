@@ -80,12 +80,63 @@ pub struct Rule {
     count: Option<u32>,
     until: Option<DateTime<Utc>>,
     by_day: Vec<Weekday>,
+    week_start: Option<Weekday>,
+}
+
+/// A day as RFC 5545 writes it.
+fn day_text(day: Weekday) -> &'static str {
+    match day {
+        Weekday::Mon => "MO",
+        Weekday::Tue => "TU",
+        Weekday::Wed => "WE",
+        Weekday::Thu => "TH",
+        Weekday::Fri => "FR",
+        Weekday::Sat => "SA",
+        Weekday::Sun => "SU",
+    }
+}
+
+fn read_day(text: &str) -> Option<Weekday> {
+    [Weekday::Mon, Weekday::Tue, Weekday::Wed, Weekday::Thu, Weekday::Fri, Weekday::Sat, Weekday::Sun].into_iter().find(|day| text.eq_ignore_ascii_case(day_text(*day)))
+}
+
+impl Rule {
+    /// The rule written out again from what was read, never from what was given:
+    /// what is stored and what goes into an iCalendar feed (security review
+    /// 2026-12, STORM-11: a rule given with a line break in it wrote lines of its
+    /// own into every subscriber's calendar).
+    pub fn text(&self) -> String {
+        let mut parts = vec![format!(
+            "FREQ={}",
+            match self.freq {
+                Freq::Daily => "DAILY",
+                Freq::Weekly => "WEEKLY",
+                Freq::Monthly => "MONTHLY",
+            }
+        )];
+        if self.interval != 1 {
+            parts.push(format!("INTERVAL={}", self.interval));
+        }
+        if let Some(count) = self.count {
+            parts.push(format!("COUNT={count}"));
+        }
+        if let Some(until) = self.until {
+            parts.push(format!("UNTIL={}", until.format("%Y%m%dT%H%M%SZ")));
+        }
+        if !self.by_day.is_empty() {
+            parts.push(format!("BYDAY={}", self.by_day.iter().map(|day| day_text(*day)).collect::<Vec<_>>().join(",")));
+        }
+        if let Some(day) = self.week_start {
+            parts.push(format!("WKST={}", day_text(day)));
+        }
+        parts.join(";")
+    }
 }
 
 /// Reads an RRULE: `FREQ` (`DAILY`, `WEEKLY`, `MONTHLY`), `INTERVAL`, `COUNT`,
 /// `UNTIL`, and `BYDAY` (weekly). Anything else is refused, with what.
 pub fn parse_rule(text: &str) -> Result<Rule, String> {
-    let mut rule = Rule { freq: Freq::Weekly, interval: 1, count: None, until: None, by_day: Vec::new() };
+    let mut rule = Rule { freq: Freq::Weekly, interval: 1, count: None, until: None, by_day: Vec::new(), week_start: None };
     let mut freq = None;
     for part in text.trim().trim_start_matches("RRULE:").split(';').filter(|p| !p.is_empty()) {
         let (key, value) = part.split_once('=').ok_or_else(|| format!("{part} isn't KEY=VALUE"))?;
@@ -107,19 +158,13 @@ pub fn parse_rule(text: &str) -> Result<Rule, String> {
             }
             "BYDAY" => {
                 for day in value.split(',') {
-                    rule.by_day.push(match day.to_ascii_uppercase().as_str() {
-                        "MO" => Weekday::Mon,
-                        "TU" => Weekday::Tue,
-                        "WE" => Weekday::Wed,
-                        "TH" => Weekday::Thu,
-                        "FR" => Weekday::Fri,
-                        "SA" => Weekday::Sat,
-                        "SU" => Weekday::Sun,
-                        other => return Err(format!("BYDAY={other} isn't a day (MO to SU)")),
-                    });
+                    let day = read_day(day).ok_or_else(|| format!("BYDAY={} isn't a day (MO to SU)", day.escape_debug()))?;
+                    if !rule.by_day.contains(&day) {
+                        rule.by_day.push(day);
+                    }
                 }
             }
-            "WKST" => {}
+            "WKST" => rule.week_start = Some(read_day(value).ok_or("WKST is a day (MO to SU)")?),
             other => return Err(format!("{other} isn't taken in a rule here")),
         }
     }
@@ -367,9 +412,9 @@ impl Community {
                 set(&mut data, "recurrence", None);
             } else {
                 let rrule = value["rrule"].as_str().ok_or("A recurrence is { rrule }.")?;
-                parse_rule(rrule)?;
+                let rule = parse_rule(rrule)?;
                 let exdates: Vec<String> = value["exdates"].as_array().into_iter().flatten().filter_map(parse_time).map(iso).take(MAX_OCCURRENCES).collect();
-                let mut recurrence = json!({ "rrule": rrule.trim() });
+                let mut recurrence = json!({ "rrule": rule.text() });
                 if !exdates.is_empty() {
                     recurrence["exdates"] = json!(exdates);
                 }
@@ -581,8 +626,10 @@ impl Community {
             if let Some(place) = place {
                 out.push(format!("LOCATION:{}", ics_text(&place)));
             }
-            if let Some(rrule) = data["recurrence"]["rrule"].as_str() {
-                out.push(format!("RRULE:{}", rrule.trim_start_matches("RRULE:")));
+            // (Written from the rule as read: one stored before it was kept that
+            // way may hold anything.)
+            if let Some(rule) = data["recurrence"]["rrule"].as_str().and_then(|rrule| parse_rule(rrule).ok()) {
+                out.push(format!("RRULE:{}", rule.text()));
                 for exdate in data["recurrence"]["exdates"].as_array().into_iter().flatten().filter_map(parse_time) {
                     out.push(format!("EXDATE:{}", utc(exdate)));
                 }
@@ -595,9 +642,13 @@ impl Community {
     }
 }
 
-/// Text in an iCalendar value: `\`, `;`, `,` and line breaks escaped.
+/// Text in an iCalendar value: `\`, `;`, `,` and line breaks escaped (a lone
+/// `\r` too, which some readers take as a line's end), other control
+/// characters left out.
 fn ics_text(text: &str) -> String {
-    text.replace('\\', "\\\\").replace(';', "\\;").replace(',', "\\,").replace("\r\n", "\\n").replace('\n', "\\n")
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let text: String = text.chars().filter(|c| *c == '\n' || !c.is_control()).collect();
+    text.replace('\\', "\\\\").replace(';', "\\;").replace(',', "\\,").replace('\n', "\\n")
 }
 
 /// A content line folded at 75 octets, as RFC 5545 has it (never inside a character).
@@ -709,8 +760,22 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_is_written_out_from_what_was_read_so_no_line_of_its_own_gets_in() {
+        // (STORM-11) A line break hidden in WKST, or anywhere, is refused or left out.
+        for bad in ["FREQ=DAILY;WKST=MO\r\nURL:https://evil.example", "FREQ=DAILY;WKST=MO\nX:1", "FREQ=DAILY;BYDAY=MO\r\nX:1", "FREQ=DAILY;WKST=XX"] {
+            assert!(parse_rule(bad).is_err(), "{bad:?}");
+        }
+        let rule = parse_rule("RRULE:freq=weekly;interval=2;byday=mo,we,mo;until=20261125;wkst=su").unwrap();
+        assert_eq!(rule.text(), "FREQ=WEEKLY;INTERVAL=2;UNTIL=20261125T235959Z;BYDAY=MO,WE;WKST=SU");
+        assert_eq!(parse_rule(&rule.text()).unwrap(), rule);
+        assert_eq!(parse_rule("FREQ=DAILY;COUNT=3").unwrap().text(), "FREQ=DAILY;COUNT=3");
+    }
+
+    #[test]
     fn an_ics_line_is_escaped_and_folded() {
         assert_eq!(ics_text("a, b; c\\d\ne"), "a\\, b\\; c\\\\d\\ne");
+        // A lone carriage return is a line break too; other control characters go.
+        assert_eq!(ics_text("a\rURL:x\u{0}\u{7}b"), "a\\nURL:xb");
         let long = format!("SUMMARY:{}", "x".repeat(100));
         let folded = fold(&long);
         assert!(folded.split("\r\n").all(|l| l.len() <= 75), "{folded}");
