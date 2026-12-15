@@ -4712,6 +4712,20 @@ async fn a_wiki_page_is_edited_together_each_change_kept_with_who_made_it_restor
     let child = owner.community("wiki-create-page", json!({ "channel": wiki, "title": "Moderation", "parent": page })).await["body"]["created"].as_str().unwrap().to_string();
     owner.community("wiki-update-page", json!({ "page": child, "parent": page })).await;
     assert_eq!(owner.community("wiki-update-page", json!({ "page": page, "parent": child })).await["body"]["code"], "e.p.msg.unknown-page");
+    // (STORM-14) A loop already in the store, as a race once could leave one: putting
+    // a page under it is refused, not walked round for ever.
+    let store = &server.state.community.store;
+    let (a, b) = (owner.community("wiki-create-page", json!({ "channel": wiki, "title": "A" })).await["body"]["created"].as_str().unwrap().to_string(), owner.community("wiki-create-page", json!({ "channel": wiki, "title": "B" })).await["body"]["created"].as_str().unwrap().to_string());
+    for (one, other) in [(&a, &b), (&b, &a)] {
+        let mut looped = store.wiki_page(one).unwrap().unwrap();
+        looped.parent = Some(other.clone());
+        store.save_wiki_page(&looped).unwrap();
+    }
+    let under = tokio::time::timeout(Duration::from_secs(10), owner.community("wiki-update-page", json!({ "page": child, "parent": a }))).await.expect("an answer, not a walk round the loop");
+    assert_eq!(under["body"]["code"], "e.p.msg.unknown-page", "{under}");
+    for gone in [&a, &b] {
+        owner.community("wiki-delete-page", json!({ "page": gone })).await;
+    }
     let left = owner.community("wiki-delete-page", json!({ "page": child })).await;
     assert_eq!(left["body"]["pages"].as_array().unwrap().len(), 1);
 }
