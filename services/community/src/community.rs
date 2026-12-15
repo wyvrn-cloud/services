@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 
 use crate::config::{CommunityConfig, VoiceConfig};
 use crate::store::{Channel, Invite, Member, Mention, Post, Report, Role, Store, Waiting};
-use wyvrn_service::profile::{Change, Changed, Kept};
+use wyvrn_service::profile::{Change, Changed, Kept, Picture};
 
 /// The setting naming the community's rules channel (`community`'s `rules_channel`).
 pub const RULES_CHANNEL: &str = "rules_channel";
@@ -107,6 +107,14 @@ const MAX_NAME_LENGTH: usize = 80;
 /// Where a move to another server is marked (`Community::moving`): `1` while
 /// moving. A copy handed to the server it moves to has it cleared.
 pub const MOVING_SETTING: &str = "moving";
+
+/// did-hosting/1.0's word that a held name is about to lapse, has, or is back.
+pub const LAPSE: &str = "https://wyvrn.app/did-hosting/1.0/lapse";
+
+/// The last `LAPSE` the community's DID host sent it, while its public address is
+/// lapsing or has lapsed (JSON, as `community`'s `address_lapse` says it): gone
+/// once the host says it is `restored`.
+pub const ADDRESS_LAPSE_SETTING: &str = "address_lapse";
 
 /// Whether a message of `message_type` only reads, or leaves: all a community that
 /// is moving answers.
@@ -379,6 +387,10 @@ pub struct Community {
 /// the community went: an hour, in seconds.
 const RETELL_SECS: i64 = 60 * 60;
 
+/// The most the picture a short invite carries may be, in bytes: an invitation is
+/// fetched whole before anything is shown (community/1.0, "Short invite links").
+const INVITE_PICTURE_BYTES: usize = 48 * 1024;
+
 /// What handling a message came to.
 #[derive(Debug, Default)]
 pub struct Outcome {
@@ -437,11 +449,12 @@ pub fn problem(message: &Value, code: &str, comment: &str) -> Value {
 /// Whether `text` could be one emoji. What a reaction arrives as is someone's text,
 /// shown to everyone: nothing with a letter, a space or a control character in it,
 /// nothing long, and something that is at least a symbol. (A custom emoji is
-/// written as it is in text, a picture alone: `![party_cat](https://…/cat.png)`.)
+/// written as it is in text, a picture alone: `![party_cat](https://…/cat.png)`,
+/// its shortcode's capitals kept as stickers/1.0 has them: `![frosty67Sip](…)`.)
 pub fn is_emoji(text: &str) -> bool {
     if let Some(custom) = text.strip_prefix("![").and_then(|rest| rest.strip_suffix(')')) {
         let Some((name, address)) = custom.split_once("](") else { return false };
-        let named = !name.is_empty() && name.len() <= 34 && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == ':');
+        let named = !name.is_empty() && name.len() <= 34 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':');
         return named && text.len() <= 200 && address.starts_with("https://") && !address.contains(|c: char| c.is_whitespace() || c.is_control() || "()<>\"".contains(c));
     }
     let keycap = text.contains('\u{20E3}');
@@ -686,10 +699,16 @@ impl Community {
 
     /// An out-of-band/2.0 invitation to join, from `did`, under invite `code` (its
     /// id, which joining names): what a short invite link gives an app. Carries
-    /// who the community is (user-profile/1.0's profile, picture and all), as an
-    /// invite the app makes itself does.
+    /// who the community is (user-profile/1.0's profile), as an invite the app
+    /// makes itself does, with its picture made small (`invitation_picture`): the
+    /// picture whole, up to a megabyte, is in the whois.
     pub fn invitation(&self, did: &str, code: &str) -> Value {
-        let profile = self.profile_message();
+        let profile = {
+            let changed = self.changed();
+            let name = changed.name.clone().unwrap_or_else(|| self.config.name.clone());
+            let description = changed.description.clone().unwrap_or_else(|| self.config.description.clone());
+            Changed::profile_message(&name, &description, self.invitation_picture().as_ref())
+        };
         let name = profile["body"]["profile"]["displayName"].as_str().unwrap_or_default().to_string();
         let mut attached = json!({ "id": uuid::Uuid::new_v4().to_string(), "type": PROFILE, "body": profile["body"].clone() });
         if let Some(attachments) = profile.get("attachments") {
@@ -706,6 +725,26 @@ impl Community {
             },
             "attachments": [{ "id": "profile", "media_type": "application/json", "data": { "json": attached } }],
         })
+    }
+
+    /// The community's picture as an invitation carries it: as small as Discord's
+    /// avatar takes it (`own_picture_small`, made once and kept), or failing
+    /// that a still of it, at most `INVITE_PICTURE_BYTES` either way. `None` with
+    /// no picture, or one that can't be made that small.
+    fn invitation_picture(&self) -> Option<Picture> {
+        use base64::Engine;
+        let picture = self.changed().picture?;
+        let fits = |(_, bytes): &(String, Vec<u8>)| bytes.len() <= INVITE_PICTURE_BYTES;
+        let small = self.own_picture_small().filter(fits).or_else(|| {
+            [crate::member_ids::SMALL_PICTURE, 128, 64]
+                .into_iter()
+                .find_map(|side| crate::member_ids::small_still_picture(&picture.media_type, &picture.base64, side).filter(fits))
+        });
+        match small {
+            Some((media_type, bytes)) => Some(Picture { media_type, base64: base64::engine::general_purpose::STANDARD.encode(bytes) }),
+            // One that can't be read here: as it is, if it is small already.
+            None => picture.bytes().is_some_and(|bytes| bytes.len() <= INVITE_PICTURE_BYTES).then_some(picture),
+        }
     }
 
     /// Who the community is, as user-profile/1.0 says it: its name, description
@@ -894,6 +933,12 @@ impl Community {
                     if claim.state == "claimed" {
                         body["imported_claim"]["given"] = self.claim_given(&claim.discord_id)?;
                     }
+                }
+            }
+            // Its public address lapsing at its DID host, for whoever may act on it.
+            if powers.has("manage_community") {
+                if let Some(lapse) = self.address_lapse()? {
+                    body["address_lapse"] = lapse;
                 }
             }
             if self.moving()? {
@@ -1790,6 +1835,59 @@ impl Community {
         Ok(problem(message, "e.p.req.moving", "This Storm is moving to another server. It can be read, and nothing changed, until it has."))
     }
 
+    /// A did-hosting/1.0 `lapse` from `sender`: kept while the address is lapsing
+    /// (`soon`) or has lapsed, and let go once it is `restored`, each admin who may
+    /// manage the community sent `community` with it as it changes. Taken only from
+    /// the host the name is at, the `did:web` of the domain in its `did`, as the
+    /// protocol says a receiver should.
+    fn lapse_told(&self, sender: &str, body: &Value, now: i64) -> anyhow::Result<Outcome> {
+        let state = body["state"].as_str().unwrap_or_default();
+        let (name, did) = (body["name"].as_str().unwrap_or_default(), body["did"].as_str().unwrap_or_default());
+        let (lapse, free) = (&body["lapse_time"], &body["free_time"]);
+        if lapse_host(did).as_deref() != Some(sender) {
+            tracing::warn!(from = %sender, %name, %did, "a lapse notice not from the host its name is at: not taken");
+            return Ok(Outcome::default());
+        }
+        let changed = match state {
+            "restored" => {
+                tracing::info!(from = %sender, %name, "this Storm's DID host has its public address as it was again");
+                let kept = self.store.setting(ADDRESS_LAPSE_SETTING)?.is_some();
+                if kept {
+                    self.store.delete_setting(ADDRESS_LAPSE_SETTING)?;
+                }
+                kept
+            }
+            "soon" | "lapsed" => {
+                tracing::warn!(from = %sender, %name, %state, %lapse, %free, "this Storm's DID host hasn't heard it answer: its public address lapses at lapse_time and is freed at free_time (seconds since the epoch) unless it answers");
+                let mut kept = json!({ "name": name, "did": did, "state": state, "at": now });
+                for field in ["since_time", "lapse_time", "free_time"] {
+                    if let Some(time) = body[field].as_i64() {
+                        kept[field] = json!(time);
+                    }
+                }
+                self.store.set_setting(ADDRESS_LAPSE_SETTING, &kept.to_string())?;
+                true
+            }
+            _ => {
+                tracing::warn!(from = %sender, %name, %state, "a lapse notice in a state not known: not taken");
+                false
+            }
+        };
+        let mut outcome = Outcome::default();
+        if changed {
+            let own = self.own_dids();
+            for admin in self.joined_holding("manage_community")?.into_iter().filter(|admin| !own.contains(&admin.did)) {
+                outcome.notices.push((admin.did.clone(), json!({ "type": COMMUNITY, "body": self.community(&admin)? })));
+            }
+        }
+        Ok(outcome)
+    }
+
+    /// The last lapse notice its DID host sent, while its address is lapsing.
+    pub fn address_lapse(&self) -> anyhow::Result<Option<Value>> {
+        Ok(self.store.setting(ADDRESS_LAPSE_SETTING)?.and_then(|text| serde_json::from_str(&text).ok()))
+    }
+
     /// The `community` that tells `sender` where the community went, if it has
     /// moved, `sender` is a joined member not just answered with it (a `join`), and
     /// they weren't told in the last hour.
@@ -1819,16 +1917,11 @@ impl Community {
             return refuse(message, "e.p.trust.superseded", "This DID has been replaced by another.");
         }
         // Its DID host saying its address is about to lapse, has, or is back
-        // (did-hosting/1.0's `lapse`): said in the log for whoever runs it. Its owners
-        // are told too, as its contacts. Nothing is answered.
-        if message_type == "https://wyvrn.app/did-hosting/1.0/lapse" {
-            let state = body["state"].as_str().unwrap_or_default();
-            let (name, lapse, free) = (body["name"].as_str().unwrap_or_default(), &body["lapse_time"], &body["free_time"]);
-            match state {
-                "restored" => tracing::info!(from = %sender, %name, "this Storm's DID host has its public address as it was again"),
-                _ => tracing::warn!(from = %sender, %name, %state, %lapse, %free, "this Storm's DID host hasn't heard it answer: its public address lapses at lapse_time and is freed at free_time (seconds since the epoch) unless it answers"),
-            }
-            return Ok(Outcome::default());
+        // (did-hosting/1.0's `lapse`): kept for its admins to see, and said in the
+        // log for whoever runs it. Its owners are told too, as its contacts. Nothing
+        // is answered.
+        if message_type == LAPSE {
+            return self.lapse_told(sender, body, now);
         }
         // Another community's server: following, and what announcement channels send.
         if crate::announcements::between_servers(message_type) || message_type == PROBLEM_REPORT {
@@ -2958,7 +3051,8 @@ impl Community {
                 if !self.powers(sender)?.has("manage_community") {
                     return refuse(message, "e.p.trust.not-authorized", "Changing what the Storm is called takes Manage the Storm.");
                 }
-                let change = match Change::read(message) {
+                // Its banner and background too (community/1.0's set-profile).
+                let change = match Change::read_with_banners(message) {
                     Ok(change) => change,
                     Err(refused) => return refuse(message, refused.code, &refused.comment),
                 };
@@ -2973,6 +3067,8 @@ impl Community {
                 let mut said = body["profile"].clone();
                 if let Some(profile) = said.as_object_mut() {
                     profile.remove("displayPicture");
+                    profile.remove("banner");
+                    profile.remove("background");
                 }
                 self.audit(now, sender, "community.profile", None, Some(said));
                 let mut outcome = Outcome::reply(reply_to(message, COMMUNITY, self.community(&member)?));
@@ -3169,6 +3265,13 @@ impl Community {
     }
 }
 
+/// The DID host a `did:webvh` is at, as the `did:web` of its domain:
+/// `did:webvh:<scid>:id.example:community:x` is at `did:web:id.example`.
+fn lapse_host(did: &str) -> Option<String> {
+    let domain = did.strip_prefix("did:webvh:")?.split(':').nth(1).filter(|domain| !domain.is_empty())?;
+    Some(format!("did:web:{domain}"))
+}
+
 #[cfg(test)]
 mod name_tests {
     #[test]
@@ -3179,5 +3282,108 @@ mod name_tests {
         for name in ["Design", "two words", "a#b", "😀 x"] {
             assert!(!super::text_channel_name(name), "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod invite_and_lapse_tests {
+    use super::*;
+    use crate::store::{Role, Store};
+
+    fn community() -> Community {
+        Community::new(Store::in_memory().unwrap(), CommunityConfig::default(), None).unwrap()
+    }
+
+    /// A PNG of `side` pixels a side, every pixel different: as large in bytes as
+    /// a picture of that size gets.
+    fn noisy_png(side: u32) -> Picture {
+        use base64::Engine;
+        let mut seed = 0x2545_f491_u32;
+        let picture = image::RgbaImage::from_fn(side, side, |_, _| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            image::Rgba(seed.to_le_bytes())
+        });
+        let mut out = std::io::Cursor::new(Vec::new());
+        picture.write_to(&mut out, image::ImageFormat::Png).unwrap();
+        Picture { media_type: "image/png".into(), base64: base64::engine::general_purpose::STANDARD.encode(out.into_inner()) }
+    }
+
+    #[test]
+    fn a_short_invite_carries_the_picture_made_small_not_the_picture_whole() {
+        let community = community();
+        // With no picture: none, said to be none.
+        let bare = community.invitation("did:example:c", "code");
+        assert_eq!(bare["attachments"][0]["data"]["json"]["body"]["profile"]["displayPicture"], Value::Null);
+
+        let whole = noisy_png(600);
+        assert!(whole.base64.len() > 1_000_000, "a picture of over a megabyte in base64");
+        community.changed.write().unwrap().picture = Some(whole);
+        let invitation = community.invitation("did:example:c", "code");
+        let profile = &invitation["attachments"][0]["data"]["json"];
+        assert_eq!(profile["body"]["profile"]["displayPicture"], "#picture");
+        let sent = profile["attachments"][0]["data"]["base64"].as_str().unwrap();
+        let bytes = Picture { media_type: String::new(), base64: sent.into() }.bytes().unwrap();
+        assert!(bytes.len() <= INVITE_PICTURE_BYTES, "{} bytes", bytes.len());
+        assert!(invitation.to_string().len() < 80 * 1024, "the invitation stays a few tens of KB: {}", invitation.to_string().len());
+        let read = image::load_from_memory(&bytes).unwrap();
+        assert!(read.width() <= crate::member_ids::SMALL_PICTURE && read.width() >= 32, "{}", read.width());
+
+        // A small picture that is small in bytes too goes as it is.
+        let small = noisy_png(16);
+        community.changed.write().unwrap().picture = Some(small.clone());
+        let invitation = community.invitation("did:example:c", "code");
+        assert_eq!(invitation["attachments"][0]["data"]["json"]["attachments"][0]["data"]["base64"].as_str().unwrap().trim_end_matches('='), small.base64.trim_end_matches('='));
+    }
+
+    #[test]
+    fn a_lapsing_address_is_kept_from_its_host_and_shown_to_those_who_manage_the_storm() {
+        let community = community();
+        for (did, since) in [("did:example:admin", 1), ("did:example:member", 2)] {
+            community.store.admit(did, Role::Member, since).unwrap();
+            community.store.set_joined(did, true).unwrap();
+        }
+        community.store.give_role("did:example:admin", crate::roles::ADMIN_ROLE).unwrap();
+        let address = "did:webvh:QmScid:id.example:community:gamers";
+        let lapse = |state: &str| json!({ "type": LAPSE, "body": { "name": "community:gamers", "did": address, "state": state, "since_time": 100, "lapse_time": 200, "free_time": 300 } });
+        let told = |outcome: &Outcome| outcome.notices.iter().map(|(did, _)| did.clone()).collect::<Vec<_>>();
+
+        assert_eq!(lapse_host(address).as_deref(), Some("did:web:id.example"));
+        assert_eq!(lapse_host("did:web:id.example"), None);
+        // From anyone but the name's host: not taken.
+        let outcome = community.handle("did:web:elsewhere.example", &lapse("soon"), 10).unwrap();
+        assert!(outcome.notices.is_empty() && outcome.reply.is_none());
+        assert!(community.address_lapse().unwrap().is_none());
+
+        // From its host: kept, and the admin told; a member is neither told nor shown it.
+        let outcome = community.handle("did:web:id.example", &lapse("soon"), 10).unwrap();
+        assert!(outcome.reply.is_none());
+        assert_eq!(told(&outcome), ["did:example:admin"]);
+        assert_eq!(outcome.notices[0].1["body"]["address_lapse"], json!({ "name": "community:gamers", "did": address, "state": "soon", "since_time": 100, "lapse_time": 200, "free_time": 300, "at": 10 }));
+        let member = community.store.member("did:example:member").unwrap().unwrap();
+        assert!(community.community(&member).unwrap().get("address_lapse").is_none());
+        let admin = community.store.member("did:example:admin").unwrap().unwrap();
+        assert_eq!(community.community(&admin).unwrap()["address_lapse"]["state"], "soon");
+
+        // Lapsed: the newer word kept.
+        community.handle("did:web:id.example", &lapse("lapsed"), 20).unwrap();
+        assert_eq!(community.address_lapse().unwrap().unwrap()["state"], "lapsed");
+
+        // Restored: gone, and the admin told; told again, nothing more to tell.
+        let restored = json!({ "type": LAPSE, "body": { "name": "community:gamers", "did": address, "state": "restored" } });
+        let outcome = community.handle("did:web:id.example", &restored, 30).unwrap();
+        assert_eq!(told(&outcome), ["did:example:admin"]);
+        assert!(outcome.notices[0].1["body"].get("address_lapse").is_none());
+        assert!(community.address_lapse().unwrap().is_none());
+        assert!(community.handle("did:web:id.example", &restored, 40).unwrap().notices.is_empty());
+    }
+
+    #[test]
+    fn a_custom_emoji_reaction_keeps_its_shortcodes_capitals() {
+        assert!(is_emoji("![party_cat](https://s.example/cat.png)"));
+        assert!(is_emoji("![frosty67Sip](https://s.example/sip.png)"));
+        assert!(!is_emoji("![frosty Sip](https://s.example/sip.png)"));
+        assert!(!is_emoji("![Sip](http://s.example/sip.png)"));
     }
 }
