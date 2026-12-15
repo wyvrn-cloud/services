@@ -44,10 +44,13 @@ voice channel matching it; on a stage or anywhere else it is "somewhere else"
 there, naming the place. A repeat Discord can say the same way (every day, or
 every N weeks on one day, in a zone whose clocks don't change, with no end) is
 Discord's repeat; any other shows on Discord as its next occurrence only, a new
-Discord event for each as the last ends. Covers cross both ways. Going and
+Discord event for each as the last ends. Covers cross both ways. A repeat's
+times changed on Discord (not Discord moving it on to its next occurrence)
+change the Storm event's, its rule with them. Going and
 interested are each side's own. Discord cancels a voice event nobody started by
-itself, some hours after its start: that cancels nothing in the Storm, so
-someone starts it on Discord. Every five minutes the bridge also looks at both
+itself, some hours after its start: that cancels nothing in the Storm, and a
+repeating one is made on Discord again from its next occurrence, so that it
+keeps showing there. Every five minutes the bridge also looks at both
 sides for an event the other lacks.
 
 A text channel pairs with a Discord text or announcement channel, and a forum
@@ -106,6 +109,6 @@ every Storm it is in its profile each time it starts.
 
 - Polls are asked on both sides, but their votes are counted apart.
 - When Discord deletes the copy of a Wyvrn post, the post stays.
-- An event's change on Discord to a repeating event's times doesn't cross (Discord
-  moves its own on as each occurrence passes); its name, description, place and
-  cover do.
+- A change on Discord to the times of one occurrence of a Storm event that shows
+  there as its next occurrence only doesn't cross (the Storm's repeat has no
+  occurrence of its own to change); its name, description, place and cover do.
