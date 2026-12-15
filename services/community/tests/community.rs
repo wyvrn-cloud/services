@@ -1170,6 +1170,24 @@ impl Live {
             }
         }
     }
+
+    /// Whether no message of `message_type` comes within `wait`.
+    async fn none_typed(&mut self, peer: &Peer, message_type: &str, wait: Duration) -> bool {
+        use futures_util::StreamExt;
+        let until = tokio::time::Instant::now() + wait;
+        loop {
+            let Ok(frame) = tokio::time::timeout_at(until, self.socket.next()).await else { return true };
+            let bytes = match frame {
+                Some(Ok(reqwest_websocket::Message::Text(text))) => text.into_bytes(),
+                Some(Ok(reqwest_websocket::Message::Binary(bytes))) => bytes.to_vec(),
+                Some(Ok(_)) => continue,
+                _ => return true,
+            };
+            if peer.agent.receive(&bytes).await.is_ok_and(|received| received.message["type"] == message_type) {
+                return false;
+            }
+        }
+    }
 }
 
 async fn voice_server() -> Running {
@@ -1220,6 +1238,38 @@ async fn whoever_keeps_a_live_connection_is_told_who_comes_and_goes_by_member_id
     let gone = watching.next_typed(&alice, "https://wyvrn.app/community/1.0/member-presence").await;
     assert_eq!(gone["body"]["member"], member);
     assert!(gone["body"].get("presence").is_none(), "{gone}");
+}
+
+#[tokio::test]
+async fn a_stranger_or_a_banned_person_on_a_live_connection_is_told_nobodys_presence() {
+    let server = voice_server().await;
+    let (alice, bob, stranger, banned) = (Peer::start(&server).await, Peer::start(&server).await, Peer::start(&server).await, Peer::start(&server).await);
+    server.admit(&[&alice, &bob, &banned]);
+    let mut watching = Live::open(&alice, &server).await;
+    watching.send(&alice, "watch-presence", json!({})).await;
+    watching.next_of(&alice, "presence").await;
+    // Anyone with a DID may hold a live connection: its first message makes it theirs.
+    let mut outside = Live::open(&stranger, &server).await;
+    outside.send(&stranger, "watch-presence", json!({})).await;
+    let mut gone = Live::open(&banned, &server).await;
+    gone.send(&banned, "watch-presence", json!({})).await;
+    gone.next_of(&banned, "presence").await;
+    assert!(alice.community("ban", json!({ "did": banned.did() })).await["body"].get("code").is_none());
+    // (What either was sent before, while the banned one was a member, read and set aside.)
+    outside.none_typed(&stranger, "", Duration::from_millis(800)).await;
+    gone.none_typed(&banned, "", Duration::from_millis(800)).await;
+    let member = server.id(&bob);
+    let mut coming = Live::open(&bob, &server).await;
+    coming.send(&bob, "watch-presence", json!({})).await;
+    loop {
+        let told = watching.next_typed(&alice, "https://wyvrn.app/community/1.0/member-presence").await;
+        if told["body"]["member"] == member {
+            break;
+        }
+    }
+    let presence = "https://wyvrn.app/community/1.0/member-presence";
+    assert!(outside.none_typed(&stranger, presence, Duration::from_secs(1)).await, "a stranger was told who is online");
+    assert!(gone.none_typed(&banned, presence, Duration::from_secs(1)).await, "someone banned was told who is online");
 }
 
 #[tokio::test]
