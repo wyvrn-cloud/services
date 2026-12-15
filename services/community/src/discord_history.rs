@@ -1718,6 +1718,16 @@ impl Writer<'_, '_> {
             }
             if seq >= first {
                 db.execute("INSERT INTO imported_ranges (channel, from_seq, to_seq, at) VALUES (?1, ?2, ?3, ?4)", params![channel.id, first, seq, ctx.now])?;
+                // The serials they were given: a stretch a delivery pass jumps, where
+                // nothing else took one among them.
+                let given: Option<(Option<i64>, Option<i64>, i64)> = db.query_row(
+                    "SELECT MIN(serial), MAX(serial), COUNT(*) FROM posts WHERE channel = ?1 AND seq BETWEEN ?2 AND ?3",
+                    params![channel.id, first, seq],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?;
+                if let Some((Some(low), Some(high), count)) = given {
+                    crate::store::keep_imported_serials(&mut db, low, high, count, ctx.now)?;
+                }
             }
             Ok(())
         })?;
@@ -2117,6 +2127,9 @@ mod tests {
         assert_eq!(store.imported_ranges().unwrap()["fan"], vec![(2, 4)]);
         // Nothing of it is sent out as new.
         assert_eq!(ids(store.posts_after(0, i64::MAX, 10).unwrap()), ["live-1"]);
+        // Their serials, after live-1's, a stretch a delivery pass jumps.
+        let jumped: Vec<(i64, i64)> = store.db.lock().query("SELECT from_serial, to_serial FROM imported_serials", params![], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
+        assert_eq!(jumped, vec![(2, 4)]);
         let art = store.post_by_id("discord-10").unwrap().unwrap();
         assert!(art.pinned);
         assert_eq!(art.rev, 0);
