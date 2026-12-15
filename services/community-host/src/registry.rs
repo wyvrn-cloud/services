@@ -355,6 +355,11 @@ impl Registry {
         Ok(self.db.lock().query_value("SELECT COUNT(*) FROM communities WHERE created_by = ?1 AND state IN ('active', 'suspended', 'moving')", params![owner])?)
     }
 
+    /// How many communities were made here since `since`, by anyone.
+    pub fn made_since(&self, since: i64) -> anyhow::Result<i64> {
+        Ok(self.db.lock().query_value("SELECT COUNT(*) FROM communities WHERE created_at >= ?1", params![since])?)
+    }
+
     /// When `owner` last made one here, if they have.
     pub fn last_made_by(&self, owner: &str) -> anyhow::Result<Option<i64>> {
         Ok(self.db.lock().query_value("SELECT MAX(created_at) FROM communities WHERE created_by = ?1", params![owner])?)

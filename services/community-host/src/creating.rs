@@ -3,7 +3,9 @@
 //! nobody (`closed`, where a host starts), whoever brings a code they hand out
 //! (`codes`), or anyone (`anyone`), chosen on the admin page. The one who makes it
 //! is its owner. Each person may have made so many here (`per_owner`), one at a
-//! time a while apart (`every_seconds`). What is made is handed back as
+//! time a while apart (`every_seconds`); each client address so many a day
+//! (`per_address_per_day`), and the whole host so many an hour (`per_hour`), as
+//! a new DID for each costs nothing (HOST-5). What is made is handed back as
 //! `artifacts`, `{ community, name, url }`, `community` the DID the app adds: its
 //! public address where the host has a DID host, else its own.
 //!
@@ -56,9 +58,45 @@ pub fn open_pages() -> wyvrn_service::admin::Admin {
     wyvrn_service::admin::Admin::with_prefix(PREFIX)
 }
 
-/// What each person last made here, for their page's `artifacts`.
+/// What each person last made here, for their page's `artifacts`; and when each
+/// client address launched one, for `per_address_per_day`.
 #[derive(Default)]
-pub struct Made(Mutex<HashMap<String, Value>>);
+pub struct Made(Mutex<HashMap<String, Value>>, Launches);
+
+const DAY: i64 = 24 * 3600;
+
+/// When each client address (its `client_address` bucket) launched a Storm here,
+/// in the last day: in memory, so a restart forgets it (the hourly cap does not).
+#[derive(Default)]
+pub struct Launches(Mutex<HashMap<std::net::IpAddr, Vec<i64>>>);
+
+/// Client addresses remembered at once, before the quietest are let go.
+const ADDRESSES: usize = 10_000;
+
+impl Launches {
+    /// Whether `client` has launched fewer than `most` in the day before `now`.
+    pub fn may(&self, client: std::net::IpAddr, now: i64, most: i64) -> bool {
+        let mut launched = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let times = launched.entry(client).or_default();
+        times.retain(|at| now - at < DAY);
+        (times.len() as i64) < most
+    }
+
+    /// Notes that `client` launched one at `now`.
+    pub fn note(&self, client: std::net::IpAddr, now: i64) {
+        let mut launched = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if launched.len() >= ADDRESSES && !launched.contains_key(&client) {
+            launched.retain(|_, times| times.iter().any(|at| now - at < DAY));
+            if launched.len() >= ADDRESSES {
+                let quietest = launched.iter().min_by_key(|(_, times)| times.iter().max().copied()).map(|(address, _)| *address);
+                if let Some(address) = quietest {
+                    launched.remove(&address);
+                }
+            }
+        }
+        launched.entry(client).or_default().push(now);
+    }
+}
 
 impl AppState {
     /// The mode the admins chose, else the config's.
@@ -140,6 +178,18 @@ impl Pages for ForAnyone<'_> {
         if registry.last_made_by(owner).map_err(failed)?.is_some_and(|at| now - at < creating.every_seconds) {
             return Err("You made one a moment ago: wait a little before making another.".into());
         }
+        // Open to anyone, a person here is only a DID, and a new one costs nothing:
+        // held to their address too, and the host to so many an hour (security
+        // review 2026-12, HOST-5). (With codes, the admins' codes are the limit.)
+        // No address: a request from a proxy the host trusts, its own.
+        let client = wyvrn_service::fetch_budget::request_client();
+        let anyone = mode == Mode::Anyone;
+        if anyone && creating.per_address_per_day > 0 && client.is_some_and(|client| !state.made.1.may(client, now, creating.per_address_per_day)) {
+            return Err("As many Storms have been launched from where you are today as may be. Try again tomorrow.".into());
+        }
+        if anyone && creating.per_hour > 0 && registry.made_since(now - 3600).map_err(failed)? >= creating.per_hour {
+            return Err("As many Storms have been launched here this hour as this host takes. Try again later.".into());
+        }
         let name = input["name"].as_str().map(str::trim).unwrap_or_default().to_lowercase();
         let title: String = input["title"].as_str().map(str::trim).unwrap_or_default().chars().take(100).collect();
         if title.is_empty() {
@@ -170,6 +220,9 @@ impl Pages for ForAnyone<'_> {
         };
         let did = state.did_of(&record.name).map_err(failed)?;
         let url = format!("{}c/{}/", state.host.config.server.public_url, record.name);
+        if let Some(client) = client {
+            state.made.1.note(client, now);
+        }
         tracing::info!(community = %record.name, owner = %owner, mode = mode.as_str(), "made a community from the app");
         state.made.0.lock().unwrap_or_else(|p| p.into_inner()).insert(owner.to_string(), json!({ "community": did, "name": record.name, "url": url }));
         Ok(Some(format!("{} is made. It opens in your app now.", record.title)))
@@ -177,5 +230,24 @@ impl Pages for ForAnyone<'_> {
 
     fn artifacts(&self, _page: &str, owner: &str) -> Value {
         self.0.made.0.lock().unwrap_or_else(|p| p.into_inner()).get(owner).cloned().unwrap_or_else(|| json!({}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_address_launches_so_many_a_day() {
+        let launches = Launches::default();
+        let (here, there) = ("192.0.2.1".parse().unwrap(), "192.0.2.2".parse().unwrap());
+        for at in [100, 200] {
+            assert!(launches.may(here, at, 2));
+            launches.note(here, at);
+        }
+        assert!(!launches.may(here, 300, 2));
+        assert!(launches.may(there, 300, 2));
+        // A day after the first, one more.
+        assert!(launches.may(here, 100 + DAY, 2));
     }
 }

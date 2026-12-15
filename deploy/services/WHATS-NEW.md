@@ -347,7 +347,11 @@ Nothing to add: it starts closed. To open it, a host admin chooses on the host's
 mode = "closed"        # the default until the admin page says otherwise: closed, codes or anyone
 per_owner = 3          # communities one person may have made here
 every_seconds = 600    # how long between two from the same person
+per_address_per_day = 3  # with `anyone`: launches from one client address a day (0: no limit)
+per_hour = 10          # with `anyone`: launches on the whole host an hour (0: no limit)
 ```
+
+`codes` is the better choice for a public host: with `anyone`, a person is only a DID and can make a new one for each Storm, so only the address and hourly caps hold them.
 
 The app offers it under "Add a Storm or channel" when the host (`did:web:communities.wyvrn.app`) lists it.
 
