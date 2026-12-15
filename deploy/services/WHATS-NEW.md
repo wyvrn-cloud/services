@@ -311,11 +311,11 @@ Taken up when the Storm is next opened (restart the host to have it at once). A 
 
 Name an owner by their public address (`did:web:id.wyvrn.app:...`) where they have one: they are an owner under the DID they write from once they next write to the Storm, and stay one when their app moves to a new DID. One named by a `did:peer` stays one when they move too (from the version of 2026-11-07; before it, a move lost them it).
 
-## 5. Bringing a Storm run on its own onto the host (the Niko community)
+## 5. Bringing a Storm run on its own onto the host (the Niko Storm)
 
 `wyvrn-community-host import` copies a Storm run by `wyvrn-community` onto the host: its keys, everything it keeps, its sticker packs and its members' files. It keeps its public address (`community:<name>` at the DID host): once the host opens it, the address's document names the host, with the same keys, so members who hold the Storm by its address (`did:web:id.wyvrn.app:community:saikous`) reach it there without doing anything. A member who holds it by its own `did:web` (`did:web:saikous.community.<domain>`) doesn't: nothing answers there once the old server is stopped, and they add it again by its address. Nothing of the old server is changed, so going back is starting it again (and removing the Storm from the host: `wyvrn-community-host delete <name>`).
 
-For the Niko community (`community-niko`, address `community:saikous`, kept in the MySQL database `COMMUNITY_DB2` names, with its packs and files in `./community2`):
+For the Niko Storm (`community-niko`, address `community:saikous`, kept in the MySQL database `COMMUNITY_DB2` names, with its packs and files in `./community2`):
 
 1. Deploy the new `wyvrn-community-host` image first.
 2. Stop the old server, and keep it stopped: `docker compose stop community-niko`.
