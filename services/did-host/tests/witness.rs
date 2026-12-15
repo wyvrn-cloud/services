@@ -432,6 +432,10 @@ async fn a_pending_entry_is_withdrawn_or_replaced_by_one_that_only_adds_and_kept
         other.signed("withdraw", "text/plain", removal.version_id.as_bytes())
     };
     refused_with(&alice.ask("withdraw", body.clone(), Some(json!([by_another]))).await, "e.p.msg.not-holder");
+    // A signature for another purpose isn't one for this (HOST-8, "Signed purposes").
+    let for_cosign = alice.signed("withdraw", "text/plain", format!("cosign:{}", removal.version_id).as_bytes());
+    refused_with(&alice.ask("withdraw", body.clone(), Some(json!([for_cosign]))).await, "e.p.msg.not-holder");
+    // (The bare versionId, as holders written before signed it: still taken.)
     let withdrawn = alice.ask("withdraw", body.clone(), Some(json!([alice.signed("withdraw", "text/plain", removal.version_id.as_bytes())]))).await;
     assert_eq!(kind(&withdrawn), "status", "{withdrawn}");
     assert!(withdrawn["body"].get("pending").is_none());
@@ -608,8 +612,12 @@ async fn a_first_recovery_key_waits_a_day_unless_a_second_trusted_device_co_sign
     let by_new = recovery::sign_address_entry(&adds.version_id, &jwk(42), "recovery-77aa").unwrap();
     refused_with(&alice.ask("cosign", json!({ "name": "erin", "version_id": adds.version_id, "recovery_proof": by_new }), None).await, "e.p.msg.recovery-invalid");
 
-    // By the other trusted device: published at once.
-    let by_laptop = signed_by(&laptop, "cosign", "text/plain", adds.version_id.as_bytes());
+    // A withdrawal's signature isn't a co-signature (HOST-8, "Signed purposes").
+    let a_withdrawal = signed_by(&laptop, "cosign", "text/plain", format!("withdraw:{}", adds.version_id).as_bytes());
+    refused_with(&alice.ask("cosign", cosign(&adds.version_id), Some(json!([a_withdrawal]))).await, "e.p.msg.cosign-invalid");
+
+    // By the other trusted device, over its purpose and the entry: published at once.
+    let by_laptop = signed_by(&laptop, "cosign", "text/plain", format!("cosign:{}", adds.version_id).as_bytes());
     let cosigned = alice.ask("cosign", cosign(&adds.version_id), Some(json!([by_laptop]))).await;
     assert_eq!(kind(&cosigned), "published", "{cosigned}");
     assert_eq!(cosigned["body"]["version_id"], adds.version_id);
