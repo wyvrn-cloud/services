@@ -16,7 +16,9 @@ channel, whatever is said on either side is said on the other:
   pings cross where Discord pinged them: `@everyone`/`@here` when Discord says it
   did, a role when it may be mentioned or the author may ping any. A Discord
   user who is a member here (an account they claimed, or linked and verified) is
-  pinged as that member. The Discord server's own emoji are the Storm's where it
+  pinged as that member. A Discord poll is a poll here, with its question,
+  answers, choice of one or more, and end (votes on each side are counted apart).
+  The Discord server's own emoji are the Storm's where it
   has them (by the id they were brought from, else by name), else `:name:`. A
   sticker the Storm brought in is sent as its own sticker; another is Discord's
   picture of it, linked from Discord, never copied.

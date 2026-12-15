@@ -441,6 +441,37 @@ pub fn discord_poll(poll: &Value, now: i64) -> Option<Value> {
     Some(json!({ "question": { "text": question.chars().take(300).collect::<String>() }, "answers": answers, "duration": hours, "allow_multiselect": poll["multiple"] == true }))
 }
 
+/// A Discord poll (a message's `poll`) as a Wyvrn post's: its question, its
+/// answers (a server's own emoji left off), whether more than one may be chosen,
+/// and when it ends, kept within what a community takes (an hour to 32 days from
+/// now, with a minute to spare). Votes are counted apart, as the other way.
+pub fn wyvrn_poll(poll: &Value, now: i64) -> Option<Value> {
+    let question: String = poll["question"]["text"].as_str().map(str::trim).filter(|q| !q.is_empty())?.chars().take(300).collect();
+    let answers: Vec<Value> = poll["answers"]
+        .as_array()?
+        .iter()
+        .take(10)
+        .enumerate()
+        .filter_map(|(n, answer)| {
+            let media = &answer["poll_media"];
+            let emoji = media["emoji"]["name"].as_str().filter(|e| media["emoji"]["id"].is_null() && is_unicode_emoji(e));
+            // An answer may be only an emoji on Discord; here it needs words.
+            let text: String = media["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).or(emoji)?.chars().take(55).collect();
+            let id = answer["answer_id"].as_i64().map_or_else(|| (n + 1).to_string(), |id| id.to_string());
+            let mut entry = json!({ "id": id, "text": text });
+            if let Some(emoji) = emoji {
+                entry["emoji"] = json!(emoji);
+            }
+            Some(entry)
+        })
+        .collect();
+    if answers.len() < 2 {
+        return None;
+    }
+    let ends_at = poll["expiry"].as_str().and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok()).map_or(now + 86_400, |at| at.timestamp());
+    Some(json!({ "question": question, "answers": answers, "multiple": poll["allow_multiselect"] == true, "ends_at": ends_at.clamp(now + 3600 + 60, now + 32 * 86_400 - 60) }))
+}
+
 /// A Unicode emoji, as both sides take it (a server's own emoji, `<:name:id>` on
 /// Discord or a pack's on Wyvrn, isn't).
 fn is_unicode_emoji(emoji: &str) -> bool {
@@ -1447,7 +1478,8 @@ impl Bridge {
         for line in &lines {
             push_line(&mut content, line);
         }
-        if content.is_empty() && media.is_empty() {
+        let poll = wyvrn_poll(&message["poll"], now());
+        if content.is_empty() && media.is_empty() && poll.is_none() {
             return Ok(());
         }
         let author = &message["author"];
@@ -1463,6 +1495,9 @@ impl Bridge {
         if !media.is_empty() {
             body["media"] = json!(media);
             body["attachments"] = json!(attachments);
+        }
+        if let Some(poll) = poll {
+            body["poll"] = poll;
         }
         let mentions = self.wyvrn_mentions(&community, message, &roles_there).await;
         if !mentions.is_empty() {
@@ -1736,6 +1771,37 @@ mod tests {
         );
         assert_eq!(discord_poll(&json!({ "question": "One?", "answers": [{ "text": "Only" }] }), 0), None);
         assert_eq!(discord_poll(&Value::Null, 0), None);
+    }
+
+    #[test]
+    fn a_discord_poll_is_asked_here_until_it_ends_there() {
+        let poll = json!({
+            "question": { "text": "Lunch?" },
+            "answers": [
+                { "answer_id": 1, "poll_media": { "text": "Pizza", "emoji": { "id": null, "name": "🍕" } } },
+                { "answer_id": 2, "poll_media": { "text": "Soup", "emoji": { "id": "123", "name": "soup" } } },
+                { "answer_id": 3, "poll_media": { "emoji": { "name": "🥗" } } },
+                { "answer_id": 4, "poll_media": { "emoji": { "id": "9", "name": "custom" } } }
+            ],
+            "expiry": "1970-01-01T02:00:00+00:00",
+            "allow_multiselect": true,
+            "layout_type": 1
+        });
+        assert_eq!(
+            wyvrn_poll(&poll, 0),
+            Some(json!({ "question": "Lunch?", "answers": [{ "id": "1", "text": "Pizza", "emoji": "🍕" }, { "id": "2", "text": "Soup" }, { "id": "3", "text": "🥗", "emoji": "🥗" }], "multiple": true, "ends_at": 7200 }))
+        );
+        // Ending sooner than a community takes (it arrived late), or with no end
+        // said: kept within an hour and 32 days.
+        let soon = json!({ "question": { "text": "Now?" }, "answers": [{ "poll_media": { "text": "Yes" } }, { "poll_media": { "text": "No" } }], "expiry": "1970-01-01T00:10:00Z" });
+        let read = wyvrn_poll(&soon, 0).unwrap();
+        assert_eq!(read["ends_at"], 3660);
+        assert_eq!(read["answers"][1]["id"], "2");
+        assert_eq!(read["multiple"], false);
+        assert_eq!(wyvrn_poll(&json!({ "question": { "text": "Now?" }, "answers": soon["answers"] }), 0).unwrap()["ends_at"], 86_400);
+        assert_eq!(wyvrn_poll(&json!({ "question": { "text": "One?" }, "answers": [{ "poll_media": { "text": "Only" } }] }), 0), None);
+        assert_eq!(wyvrn_poll(&json!({ "question": { "text": " " }, "answers": soon["answers"] }), 0), None);
+        assert_eq!(wyvrn_poll(&Value::Null, 0), None);
     }
 
     #[test]
