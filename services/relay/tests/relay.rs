@@ -20,6 +20,8 @@ use wyvrn_relay::{
 
 /// Answers a post with `pong:` and what was posted, and echoes a WebSocket.
 async fn start_endpoint() -> String {
+    // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let app = Router::new()
@@ -52,6 +54,8 @@ async fn start_relay(carries: Carries) -> String {
 
 /// The same, with `config`'s carries and rates.
 async fn start_relay_with(config: RelayConfig) -> String {
+    // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ws = format!("ws://{}/", listener.local_addr().unwrap());
     // A did:peer whose one endpoint is the socket, so a client finds it there.

@@ -4,6 +4,18 @@
 (tls-public) {
 }
 
+# The headers every Wyvrn site sends, as deploy/services/Caddyfile.example's
+# `wyvrn-headers` (security review 2026-12, HOST-8): this Caddy set none.
+(wyvrn-headers) {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy no-referrer
+		-Server
+	}
+}
+
 # DID_HOST_TLS=internal: a certificate Caddy signs itself, for trying this on a
 # machine that isn't at the domain. Nothing will trust it, so nothing hosted
 # resolves: it is for checking the setup, not for use.
@@ -13,6 +25,7 @@
 
 {$DID_HOST_DOMAIN} {
 	import tls-{$DID_HOST_TLS}
+	import wyvrn-headers
 	encode gzip
 	# Everything: the DIDs it hosts are paths of their own, and holders write to /.
 	reverse_proxy did-host:8080

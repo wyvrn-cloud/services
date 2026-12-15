@@ -57,6 +57,43 @@ pub struct AppState {
     /// Cards drawn at once: each holds its pictures decoded, so however many are
     /// asked for together, only a few are in memory (security review 2026-12, SVC-2).
     drawing: tokio::sync::Semaphore,
+    /// Lookups each client set off this minute (`lookups_per_minute`).
+    lookups: Lookups,
+}
+
+/// What [`AppState::address`] says when the asker has looked up too many lately.
+pub const TOO_MANY: &str = "too many lookups from this address just now";
+
+/// Clients remembered at once, before those whose minute is up are let go.
+const MAX_CLIENTS: usize = 10_000;
+
+/// Lookups set off by each client (its `client_address` bucket), a minute at a
+/// time: an address not remembered is fetched from a host the asker names, so
+/// without a limit the service fetched for anyone as fast as they asked
+/// (security review 2026-12, SVC-4).
+#[derive(Default)]
+pub struct Lookups(Mutex<HashMap<std::net::IpAddr, (Instant, u32)>>);
+
+impl Lookups {
+    /// Whether `client` may set off one more at `now`, of `limit` a minute; counted if so.
+    pub fn take(&self, client: std::net::IpAddr, now: Instant, limit: u32) -> bool {
+        let mut clients = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if clients.len() >= MAX_CLIENTS && !clients.contains_key(&client) {
+            clients.retain(|_, (start, _)| now.duration_since(*start) < Duration::from_secs(60));
+            if clients.len() >= MAX_CLIENTS {
+                return false;
+            }
+        }
+        let entry = clients.entry(client).or_insert((now, 0));
+        if now.duration_since(entry.0) >= Duration::from_secs(60) {
+            *entry = (now, 0);
+        }
+        if entry.1 >= limit {
+            return false;
+        }
+        entry.1 += 1;
+        true
+    }
 }
 
 /// How many cards are drawn at once.
@@ -65,7 +102,7 @@ const DRAWN_AT_ONCE: usize = 4;
 impl AppState {
     pub fn new(config: Config, fetch: Arc<dyn Fetch>) -> Arc<Self> {
         let renderer = crate::render::shared(&config.site_name);
-        Arc::new(Self { config, renderer, fetch, remembered: Mutex::new(HashMap::new()), drawing: tokio::sync::Semaphore::new(DRAWN_AT_ONCE) })
+        Arc::new(Self { config, renderer, fetch, remembered: Mutex::new(HashMap::new()), drawing: tokio::sync::Semaphore::new(DRAWN_AT_ONCE), lookups: Lookups::default() })
     }
 
     fn remembered(&self) -> std::sync::MutexGuard<'_, HashMap<String, Remembered>> {
@@ -97,6 +134,12 @@ impl AppState {
         let key = format!("a:{did}");
         if let Some((who, _)) = self.recall(&key) {
             return who;
+        }
+        // Not remembered: looked up for whoever asked, as often as their limit
+        // allows. (No client: a proxy the service trusts asking for itself.)
+        let limit = self.config.lookups_per_minute;
+        if limit > 0 && wyvrn_service::fetch_budget::request_client().is_some_and(|client| !self.lookups.take(client, Instant::now(), limit)) {
+            return Err(TOO_MANY.to_string());
         }
         let who = who::of_address(did, self.fetch.as_ref(), &self.config).await.map(Arc::new);
         if let Err(why) = &who {
@@ -228,8 +271,10 @@ async fn address_page(State(state): State<Arc<AppState>>, uri: Uri, headers: Hea
 
 async fn address_card(State(state): State<Arc<AppState>>, uri: Uri) -> Response {
     let Some(did) = did_in(uri.path(), "/card/a/", ".png") else { return StatusCode::NOT_FOUND.into_response() };
-    if state.address(&did).await.is_err() {
-        return StatusCode::NOT_FOUND.into_response();
+    match state.address(&did).await {
+        Ok(_) => {}
+        Err(why) if why == TOO_MANY => return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "60")]).into_response(),
+        Err(_) => return StatusCode::NOT_FOUND.into_response(),
     }
     png(state.card(&format!("a:{did}")).await, ADDRESS_FOR)
 }

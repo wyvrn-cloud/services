@@ -26,6 +26,8 @@ struct Peer {
 
 impl Peer {
     async fn start() -> Self {
+        // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+        didcomm_agent::allow_private_hosts();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let agent = Arc::new(Agent::with_endpoint(Identity::generate().unwrap(), &url).unwrap());
@@ -95,6 +97,8 @@ async fn start_host_with(idle_seconds: i64, mysql: &str) -> Running {
 
 /// The same, with more of the host's configuration (`[backups]`, say).
 async fn start_host_with_extra(idle_seconds: i64, mysql: &str, extra: &str) -> Running {
+    // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let dir = std::env::temp_dir().join(format!("wyvrn-host-test-{}-{}", std::process::id(), unique()));
@@ -557,6 +561,22 @@ async fn someone_makes_a_community_from_their_app_as_far_as_the_hosts_admins_all
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn anyone_launching_is_held_to_so_many_an_hour_on_the_whole_host() {
+    // Security review 2026-12, HOST-5: each DID was limited, and a new DID is free.
+    use wyvrn_community_host::creating::Mode;
+    let running = start_host_with_extra(600, "", "[creating]\nper_hour = 1\n").await;
+    running.state.set_creating_mode(Mode::Anyone).unwrap();
+    let (alice, bob) = (Peer::start().await, Peer::start().await);
+    alice.ask(&running.did, &format!("{W}start"), json!({ "template_id": "community-create", "instance_id": "a1" })).await;
+    let made = alice.ask(&running.did, &format!("{W}advance"), json!({ "instance_id": "a1", "event": "create", "input": { "title": "One", "name": "the-one" } })).await;
+    assert!(made["body"]["artifacts"]["community"].is_string(), "{made}");
+    bob.ask(&running.did, &format!("{W}start"), json!({ "template_id": "community-create", "instance_id": "b1" })).await;
+    let refused = bob.ask(&running.did, &format!("{W}advance"), json!({ "instance_id": "b1", "event": "create", "input": { "title": "Two", "name": "the-two" } })).await;
+    assert!(refused["body"]["ui"].to_string().contains("this hour"), "{refused}");
+    assert!(running.host.registry.get("the-two").unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_hosted_community_is_held_to_its_posts_a_minute_and_the_room_its_store_has() {
     let running = start_host(600).await;
     let owner = Peer::start().await;
@@ -671,6 +691,8 @@ async fn a_community_is_backed_up_sealed_with_the_hosts_key_and_opens_whole() {
 async fn a_community_at_its_own_domain_once_proved_by_its_txt_record() {
     use wyvrn_community_host::domains;
     // A stand-in DNS-over-HTTPS resolver: what `_wyvrn.club.example.org` says.
+    // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+    didcomm_agent::allow_private_hosts();
     let dns = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dns_url = format!("http://{}/dns-query", dns.local_addr().unwrap());
     let record = Arc::new(std::sync::Mutex::new(String::new()));

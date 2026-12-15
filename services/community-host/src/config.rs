@@ -76,18 +76,22 @@ impl BackupsConfig {
 
 /// Making a community from the app: `closed` (host admins only), `codes` (with a
 /// code a host admin hands out) or `anyone`; as many as one person may have made
-/// here, and how long they wait between two.
+/// here, and how long they wait between two; and, since a person is only a DID
+/// and a new DID costs nothing, as many as one client address may launch in a day
+/// and the whole host in an hour (security review 2026-12, HOST-5). 0: no limit.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct CreatingConfig {
     pub mode: String,
     pub per_owner: i64,
     pub every_seconds: i64,
+    pub per_address_per_day: i64,
+    pub per_hour: i64,
 }
 
 impl Default for CreatingConfig {
     fn default() -> Self {
-        Self { mode: "closed".into(), per_owner: 3, every_seconds: 600 }
+        Self { mode: "closed".into(), per_owner: 3, every_seconds: 600, per_address_per_day: 3, per_hour: 10 }
     }
 }
 

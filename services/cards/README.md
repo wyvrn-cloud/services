@@ -59,6 +59,7 @@ Everything is optional:
 | `CARDS_OFFICIAL_DOMAINS` | The domains whose own `did:web` is official, separated by commas. The DID host. |
 | `CARDS_SITE_NAME` | What the links' site is called. `Wyvrn`. |
 | `CARDS_PUBLIC_URL` | Where the links point (`https://chat.example`), if not where the proxy says a request came to (`X-Forwarded-Proto`, `Host`). |
+| `CARDS_LOOKUPS_PER_MINUTE` | Addresses not remembered that one client (by its address, through the Docker gateway's `X-Forwarded-For`) may have looked up in a minute; past it, a card is `429`. `20`; `0` for no limit. |
 
 ## In front of the web app
 

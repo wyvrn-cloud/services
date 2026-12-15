@@ -65,12 +65,14 @@ impl Service for HostService {
         let received = incoming.received;
         // Nothing is done for someone nobody vouches for. (Such a message has been
         // turned away before it gets here, posted or carried by a mediator alike.)
-        let Some(kid) = incoming.sender_kid.as_deref() else {
+        // Who wrote it is decided by the key its envelope was decrypted with, never
+        // by looking the sender up again (SVC-R1).
+        let Some(key) = incoming.sender_key.as_deref() else {
             return Ok(None);
         };
         // A ping's answer, and anything else, is a holder saying it is still there:
         // noted before the automatic replies, which are otherwise all a ping gets.
-        self.0.host.note_sender(received, kid, now()).await?;
+        self.0.host.note_sender(received, key, now()).await?;
         if let Some(reply) = self.0.agent.auto_reply(received) {
             return Ok(Some(reply));
         }
@@ -78,13 +80,13 @@ impl Service for HostService {
             let Some(sender) = received.sender.as_deref() else {
                 return Ok(None);
             };
-            let is_admin = self.0.host.is_admin_by(sender, kid).await;
+            let is_admin = self.0.host.is_admin_by(sender, key).await;
             return Ok(self.0.admin.handle(self.0.as_ref(), is_admin, sender, &received.message, now()).map(|answer| match answer {
                 Ok((kind, body)) => received.reply(&kind, body),
                 Err(refusal) => received.reply(&format!("{}/problem-report", wyvrn_service::admin::PIURI), refusal.body()),
             }));
         }
-        let answer = self.0.host.handle(received, kid, now(), &self.0.agent).await;
+        let answer = self.0.host.handle(received, key, now(), &self.0.agent).await;
         // What the holder is to be told of what was just done, after it has had its answer.
         send_notices(&self.0, self.0.host.take_notices());
         answer

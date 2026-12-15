@@ -200,35 +200,19 @@ impl Host {
         }
     }
 
-    /// Who a message is from. `kid` is the id of the key it was authenticated with;
-    /// `None` if that id is not a key-agreement key of the DID it claims to be of.
-    async fn sender(&self, did: &str, kid: &str) -> Option<Sender> {
-        let document = match self.resolver.resolve(did).await {
-            Ok(document) => document,
-            Err(error) => {
-                tracing::debug!(%did, %error, "couldn't resolve a sender's DID");
-                return None;
-            }
-        };
-        let keys = keys::keys_for(&document, "keyAgreement");
-        let fragment = kid.rsplit('#').next().unwrap_or_default();
-        let key = document["verificationMethod"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|method| method["id"].as_str().is_some_and(|id| id == kid || id.rsplit('#').next() == Some(fragment)))
-            .and_then(|method| method["publicKeyMultibase"].as_str())
-            .filter(|key| keys.iter().any(|k| k == key))?;
-        Some(Sender { did: did.to_string(), key: key.to_string() })
+    /// Who a message is from: its sender's DID, and `key`, the key its envelope
+    /// was decrypted with (`Incoming::sender_key`). The sender's document isn't
+    /// looked up again to find the key by its id: a second fetch can be answered
+    /// with another document, naming a key the message was never written with
+    /// (security review 2026-12 (re-review), SVC-R1; its leftovers here).
+    fn sender(did: &str, key: &str) -> Sender {
+        Sender { did: did.to_string(), key: key.to_string() }
     }
 
-    /// Whether a message from `did`, authenticated with `kid`, is an admin's:
-    /// what lets them into the host's admin pages (crate::admin).
-    pub async fn is_admin_by(&self, did: &str, kid: &str) -> bool {
-        match self.sender(did, kid).await {
-            Some(sender) => self.is_admin(&sender).await,
-            None => false,
-        }
+    /// Whether a message from `did`, its envelope decrypted with `key`, is an
+    /// admin's: what lets them into the host's admin pages (crate::admin).
+    pub async fn is_admin_by(&self, did: &str, key: &str) -> bool {
+        self.is_admin(&Self::sender(did, key)).await
     }
 
     async fn is_admin(&self, sender: &Sender) -> bool {
@@ -260,9 +244,9 @@ impl Host {
 
     /// Notes that a holder has been heard from: by a key it has shown to be its
     /// own, that its document still lists.
-    pub async fn note_sender(&self, received: &Received, kid: &str, now: i64) -> anyhow::Result<()> {
+    pub async fn note_sender(&self, received: &Received, key: &str, now: i64) -> anyhow::Result<()> {
         let Some(did) = received.sender.as_deref() else { return Ok(()) };
-        let Some(sender) = self.sender(did, kid).await else { return Ok(()) };
+        let sender = Self::sender(did, key);
         for name in self.store.names_proven_with(&sender.key)? {
             if self.store.get(&name)?.is_some_and(|record| sender.holds(&record.holder_keys)) {
                 self.store.heard(&name, now)?;
@@ -413,19 +397,17 @@ impl Host {
         })
     }
 
-    /// Acts on one message, authenticated by its sender with the key `kid` names.
+    /// Acts on one message, authenticated by its sender with `key`.
     /// `None` for a message that isn't this protocol's, or whose sender's DID
     /// can't be read to see what that key is.
     ///
     /// `agent` is the host's own, which asks a sender what it is when a namespace
     /// is held for one kind of agent.
-    pub async fn handle(&self, received: &Received, kid: &str, now: i64, agent: &didcomm_agent::Agent) -> anyhow::Result<Option<Value>> {
+    pub async fn handle(&self, received: &Received, key: &str, now: i64, agent: &didcomm_agent::Agent) -> anyhow::Result<Option<Value>> {
         let Some(did) = received.sender.as_deref() else {
             return Ok(None);
         };
-        let Some(sender) = self.sender(did, kid).await else {
-            return Ok(None);
-        };
+        let sender = Self::sender(did, key);
         let sender = &sender;
         let body = &received.message["body"];
         let answer = match received.message_type() {
@@ -885,8 +867,8 @@ impl Host {
     /// `cosign`: the pending entry co-signed, and so witnessed and published at once.
     /// By a recovery key the last witnessed entry lists (`recovery_proof`), for any
     /// entry; or, for an entry held back only for giving the log its first recovery
-    /// key, by a second trusted device: an attachment `cosign` whose bytes are the
-    /// entry's `versionId`, signed (`jws`) by an update key of the last witnessed
+    /// key, by a second trusted device: an attachment `cosign` whose bytes are
+    /// `cosign:` and the entry's `versionId` ([`signed_for`]), signed (`jws`) by an update key of the last witnessed
     /// entry other than the one that wrote it. One device alone can't, or a thief
     /// holding one could give the address a recovery key of its own at once.
     async fn cosign(&self, sender: &Sender, message: &Value, now: i64) -> anyhow::Result<Answer> {
@@ -903,13 +885,10 @@ impl Host {
             }
         } else {
             let update_keys = witness::in_force(witnessed_log).update_keys;
-            let Some(by) = attachment(message, "cosign")
-                .filter(|(bytes, _)| bytes == pending.version_id.as_bytes())
-                .and_then(|(bytes, jws)| jws.and_then(|jws| keys::signer_among(&bytes, jws, &update_keys)).cloned())
-            else {
+            let Some(by) = signed_for(message, "cosign", &pending.version_id, &update_keys) else {
                 return Ok(Err(Refusal::new(
                     "e.p.msg.cosign-invalid",
-                    "A trusted device co-signs with an attachment \"cosign\" carrying the entry's versionId, signed (jws) by an update key of the last witnessed entry.",
+                    "A trusted device co-signs with an attachment \"cosign\" carrying \"cosign:\" and the entry's versionId, signed (jws) by an update key of the last witnessed entry.",
                 )));
             };
             if pending.proven.contains(&by) || witness::signers_of(&pending.entries).contains(&by) {
@@ -927,19 +906,16 @@ impl Host {
 
     /// `withdraw`: the holder drops its own pending entry. Authenticated by a key of
     /// the last witnessed entry's `updateKeys`: an attachment `withdraw` whose bytes
-    /// are the entry's `versionId`, signed (`jws`) by one, as everything uploaded
-    /// here is signed.
+    /// are `withdraw:` and the entry's `versionId` ([`signed_for`]), signed (`jws`)
+    /// by one, as everything uploaded here is signed.
     fn withdraw(&self, sender: &Sender, message: &Value, now: i64) -> anyhow::Result<Answer> {
         let (name, record, pending) = match self.pending_named(sender, &message["body"])? {
             Ok(found) => found,
             Err(refusal) => return Ok(Err(refusal)),
         };
         let update_keys = witness::in_force(record.log.as_deref().unwrap_or_default()).update_keys;
-        let signed = attachment(message, "withdraw")
-            .filter(|(bytes, _)| bytes == pending.version_id.as_bytes())
-            .and_then(|(bytes, jws)| jws.and_then(|jws| keys::signer_among(&bytes, jws, &update_keys)).cloned());
-        if signed.is_none() {
-            return Ok(Err(Refusal::new("e.p.msg.not-holder", "A withdraw carries the entry's versionId as an attachment \"withdraw\", signed (jws) by an update key of the last witnessed entry.")));
+        if signed_for(message, "withdraw", &pending.version_id, &update_keys).is_none() {
+            return Ok(Err(Refusal::new("e.p.msg.not-holder", "A withdraw carries \"withdraw:\" and the entry's versionId as an attachment \"withdraw\", signed (jws) by an update key of the last witnessed entry.")));
         }
         self.store.drop_pending(&name.as_did_path())?;
         tracing::info!(name = %name.as_did_path(), version = %pending.version_id, "a pending entry withdrawn");
@@ -1144,6 +1120,18 @@ impl Host {
 }
 
 /// An attachment's bytes, and its `jws` if it has one.
+/// The update key among `keys` that signed the attachment `purpose` of `message`
+/// over `<purpose>:<version_id>` (did-hosting/1.0, "Signed purposes"): a `cosign`'s
+/// and a `withdraw`'s signatures over the bare `versionId` were each good as the
+/// other (security review 2026-12, HOST-8). The bare form is still taken, from
+/// holders written before.
+fn signed_for(message: &Value, purpose: &str, version_id: &str, keys: &[String]) -> Option<String> {
+    let with_purpose = format!("{purpose}:{version_id}");
+    attachment(message, purpose)
+        .filter(|(bytes, _)| bytes == with_purpose.as_bytes() || bytes == version_id.as_bytes())
+        .and_then(|(bytes, jws)| jws.and_then(|jws| keys::signer_among(&bytes, jws, keys)).cloned())
+}
+
 fn attachment<'a>(message: &'a Value, id: &str) -> Option<(Vec<u8>, Option<&'a Value>)> {
     let attachment = message["attachments"].as_array()?.iter().find(|a| a["id"] == id)?;
     Some((attachment_bytes(attachment)?, attachment["data"].get("jws")))

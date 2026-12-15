@@ -30,6 +30,8 @@ impl Peer {
     }
 
     async fn start_as(identity: Identity) -> Self {
+        // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+        didcomm_agent::allow_private_hosts();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let agent = Arc::new(Agent::with_endpoint(identity, &url).unwrap());
@@ -120,6 +122,8 @@ impl didcomm_core::resolver::DIDResolver for Knowing {
 }
 
 async fn start_channel_resolving(admins: &[String], resolver: Box<dyn didcomm_core::resolver::DIDResolver>) -> Running {
+    // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let config: wyvrn_announce::config::Config = toml::from_str(&format!(
@@ -293,6 +297,8 @@ async fn a_subscriber_who_cannot_be_reached_is_left_where_they_were_to_be_tried_
     let channel = start_channel(&[admin.did()]).await;
     // Subscribed, at an address nothing is listening on.
     let away = Identity::generate().unwrap();
+    // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+    didcomm_agent::allow_private_hosts();
     let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dead_url = format!("http://{}/", dead.local_addr().unwrap());
     drop(dead);
@@ -317,6 +323,8 @@ async fn a_subscriber_who_cannot_be_reached_is_left_where_they_were_to_be_tried_
 /// holds no mailbox for (coordinate-mediation 3.1), counting them -- until `holds`
 /// is set, when it takes them.
 async fn mediator_without_a_mailbox() -> (String, Arc<std::sync::atomic::AtomicUsize>, Arc<std::sync::atomic::AtomicBool>) {
+    // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));

@@ -37,6 +37,8 @@ struct Peer {
 
 impl Peer {
     async fn start(server: &str) -> Self {
+        // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+        didcomm_agent::allow_private_hosts();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let agent = Arc::new(Agent::with_endpoint(Identity::generate().unwrap(), &url).unwrap());
@@ -82,6 +84,8 @@ async fn what_an_idle_community_and_a_catch_up_ask_the_database() {
     let database = format!("wyvrn_test_idle_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
     let mut meter = mysql::Conn::new(mysql::Opts::from_url(&server_url).unwrap()).unwrap();
 
+    // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let config: wyvrn_community::config::Config = toml::from_str(&format!(

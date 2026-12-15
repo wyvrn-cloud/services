@@ -24,6 +24,8 @@ impl Service for Echo {
 }
 
 async fn listen(router: Router) -> String {
+    // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -50,6 +52,8 @@ async fn the_sender_is_answered_before_the_reply_is_sent_and_never_told_what_its
     .await;
 
     // The service: answers every message, to the sender's own endpoint.
+    // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let service = Arc::new(Echo { agent: Agent::with_endpoint(Identity::generate().unwrap(), &url).unwrap() });

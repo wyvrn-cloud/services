@@ -414,9 +414,10 @@ mod tests {
         // Security review 2026-12, STORM-2: an unverified presentation's `iss` made
         // the server fetch any address, its own network's included.
         let lookups = Resolver::new(false);
-        for did in ["did:webvh:QmX:10.0.0.5%3A8443:a", "did:webvh:QmX:127.0.0.1:a", "did:webvh:QmX:169.254.169.254:latest"] {
+        // (An IP address is no did:web's host at all, HOST-7: refused before any lookup.)
+        for did in ["did:webvh:QmX:10.0.0.5%3A8443:a", "did:webvh:QmX:127.0.0.1:a", "did:webvh:QmX:169.254.169.254:latest", "did:webvh:QmX:localhost%3A8443:a"] {
             let refused = lookups.document(did).await.unwrap_err().to_string();
-            assert!(refused.contains("network"), "{did}: {refused}");
+            assert!(refused.contains("network") || refused.contains("not a did:web"), "{did}: {refused}");
         }
         let refused = lookups.status_list("http://192.168.1.1/list").await.unwrap_err().to_string();
         assert!(refused.contains("https://"), "{refused}");

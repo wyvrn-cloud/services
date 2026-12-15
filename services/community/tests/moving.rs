@@ -135,6 +135,8 @@ impl Old {
 /// A community with members, a channel and posts, packs, and files (one of
 /// several pieces), kept at `stores`.
 async fn old_server(root: &Path, stores: Stores) -> Old {
+    // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let config = config(root, &url);
@@ -531,6 +533,8 @@ async fn how_fast_a_move_goes() {
     let piece: usize = std::env::var("WYVRN_MOVE_PIECE_MIB").ok().and_then(|n| n.parse::<usize>().ok()).map(|n| n * 1024 * 1024).unwrap_or(moving::PIECE_BYTES);
     let root = folder("speed-old");
     let stores = files_of(&root);
+    // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let config = config(&root, &url);

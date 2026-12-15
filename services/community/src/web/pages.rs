@@ -1352,8 +1352,10 @@ async fn thread_page(State(state): State<Arc<AppState>>, Path((id, thread)): Pat
     let Some((channel, since)) = visible_channel(&state, &viewer, &id) else { return nothing() };
     let store = &state.community.store;
     let Some(root_post) = store.post_by_id(&thread).ok().flatten().filter(|p| p.channel == channel.id && shows(p, since)) else { return nothing() };
-    // A private thread is never on the web, signed in or not.
-    if store.is_private_thread(&thread).unwrap_or(true) {
+    // A private thread is never on the web, signed in or not. Nor is a post inside
+    // any thread asked for as if a thread grew from it (a post in a private thread
+    // was shown so: security review 2026-12, STORM-9), nor a root taken back.
+    if root_post.thread.is_some() || root_post.deleted || store.is_private_thread(&thread).unwrap_or(true) {
         return nothing();
     }
     let root = "../../../";

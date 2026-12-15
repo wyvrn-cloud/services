@@ -434,9 +434,28 @@ impl Community {
 
     /// The community's picture as Discord's webhook avatar takes it: at most
     /// `SMALL_PICTURE` pixels a side, and a PNG, JPEG or GIF (`media type, bytes`).
+    ///
+    /// Made once for each picture and kept: it is asked for by anyone, unsigned,
+    /// and decoding and scaling it on every request cost the server for nothing
+    /// (security review 2026-12, STORM-17).
     pub fn own_picture_small(&self) -> Option<(String, Vec<u8>)> {
+        type Made = std::collections::HashMap<String, Option<(String, Vec<u8>)>>;
+        static MADE: std::sync::Mutex<Option<Made>> = std::sync::Mutex::new(None);
+        /// Storms a host serves pictures for at once, before the kept ones are let go.
+        const KEPT: usize = 64;
         let picture = self.changed().picture?;
-        small_picture(&picture.media_type, &picture.base64)
+        let key = format!("{}\n{}", picture.media_type, picture_hash(&picture.base64));
+        if let Some(made) = MADE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_or_insert_with(Made::new).get(&key) {
+            return made.clone();
+        }
+        let made = small_picture(&picture.media_type, &picture.base64);
+        let mut kept = MADE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let kept = kept.get_or_insert_with(Made::new);
+        if kept.len() >= KEPT {
+            kept.clear();
+        }
+        kept.insert(key, made.clone());
+        made
     }
 
     /// Where the community's own picture is, if it has one, as `own_picture_small`

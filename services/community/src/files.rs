@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use axum::body::Bytes;
+use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -253,16 +253,47 @@ pub async fn upload_standing(State(state): State<Arc<AppState>>, Path(id): Path<
     }
 }
 
+/// Chunks read at once, from every uploader: what they hold in memory is at most
+/// this many of the host's `chunk_bytes`.
+const CHUNKS_AT_ONCE: usize = 8;
+
+fn chunks_at_once() -> &'static tokio::sync::Semaphore {
+    static CHUNKS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    CHUNKS.get_or_init(|| tokio::sync::Semaphore::new(CHUNKS_AT_ONCE))
+}
+
 /// `PUT /u/<id>` with `Upload-Offset`: one chunk, appended if it is the next.
-pub async fn put_chunk(State(state): State<Arc<AppState>>, Path(id): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
-    if state.community.files.is_none() {
-        return StatusCode::NOT_FOUND.into_response();
-    }
+///
+/// Nothing of the body is read until it is known to be the next chunk of an
+/// upload in progress, and then no more than that upload has room for, and only
+/// [`CHUNKS_AT_ONCE`] at a time: a body read first let anyone hold up to 64 MB
+/// of memory per request, for any id at all (security review 2026-12, STORM-8;
+/// as wyvrn-files' own `/u/`, SVC-R2).
+pub async fn put_chunk(State(state): State<Arc<AppState>>, Path(id): Path<String>, headers: HeaderMap, body: Body) -> Response {
+    let Some(files) = &state.community.files else { return StatusCode::NOT_FOUND.into_response() };
     let Some(offset) = headers.get("upload-offset").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok()) else {
         return (StatusCode::BAD_REQUEST, "Upload-Offset is missing or not a number").into_response();
     };
-    let lock = state.community.files.as_ref().expect("checked").upload_lock(&id);
+    let file = match files.host.upload_in_progress(&id, wyvrn_service::now()) {
+        Ok(file) => file,
+        Err(error) => return fetch_response(error),
+    };
+    let lock = files.upload_lock(&id);
     let _held = lock.lock().await;
+    let held = files.host.store.received(&id);
+    if offset != held {
+        return with_offset(StatusCode::CONFLICT, held);
+    }
+    let room = files.host.config.chunk_bytes.min(file.byte_count.saturating_sub(offset));
+    let length = headers.get(axum::http::header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
+    if length.is_some_and(|length| length > room) {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    let Ok(_reading) = chunks_at_once().acquire().await else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
+    // Longer than it said, or than there is room for, or broken off: nothing is taken.
+    let Ok(body) = axum::body::to_bytes(body, room as usize).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    };
     let writer = state.clone();
     let outcome = tokio::task::spawn_blocking(move || writer.community.files.as_ref().expect("checked").host.put_chunk(&id, offset, &body, wyvrn_service::now())).await;
     match outcome {
@@ -285,7 +316,11 @@ pub async fn fetch(State(state): State<Arc<AppState>>, Path(id): Path<String>, r
         Ok(file) => file,
         Err(error) => return fetch_response(error),
     };
-    wyvrn_files::serve::stored_file(&files.host.store, &file, request, wyvrn_files::serve::Answering { sandbox: false }).await
+    // Sandboxed, as the files service's own: these are served from the web view's
+    // origin (a shared host's, for every Storm on it), so a file must never be
+    // taken for one of its pages or scripts (security review 2026-12, STORM-16;
+    // its media type is held to pictures, sounds and videos by `served_type`).
+    wyvrn_files::serve::stored_file(&files.host.store, &file, request, wyvrn_files::serve::Answering { sandbox: true }).await
 }
 
 #[cfg(test)]

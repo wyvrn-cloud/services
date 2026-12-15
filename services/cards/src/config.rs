@@ -16,11 +16,15 @@ pub struct Config {
     /// The domains whose own `did:web` is marked official
     /// (`CARDS_OFFICIAL_DOMAINS`, separated by commas). Unset, the DID host.
     pub official_domains: Vec<String>,
+    /// Lookups of addresses not remembered that one client may set off in a minute
+    /// (`CARDS_LOOKUPS_PER_MINUTE`; 0, no limit): each fetches up to about eleven
+    /// files from a host the asker names (security review 2026-12, SVC-4).
+    pub lookups_per_minute: u32,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { bind: "0.0.0.0:8080".into(), site_name: "Wyvrn".into(), public_url: None, did_host: "id.wyvrn.app".into(), official_domains: vec!["id.wyvrn.app".into()] }
+        Self { bind: "0.0.0.0:8080".into(), site_name: "Wyvrn".into(), public_url: None, did_host: "id.wyvrn.app".into(), official_domains: vec!["id.wyvrn.app".into()], lookups_per_minute: 20 }
     }
 }
 
@@ -39,6 +43,7 @@ impl Config {
             public_url: env("CARDS_PUBLIC_URL").map(|url| url.trim_end_matches('/').to_string()),
             did_host,
             official_domains,
+            lookups_per_minute: env("CARDS_LOOKUPS_PER_MINUTE").and_then(|v| v.parse().ok()).unwrap_or(defaults.lookups_per_minute),
         }
     }
 }
