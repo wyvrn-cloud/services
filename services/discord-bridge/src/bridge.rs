@@ -1351,7 +1351,7 @@ impl Bridge {
         }
         self.max_file(community)?;
         let url = format!("{}/avatars/{user}/{hash}.png?size=128", self.cdn);
-        let (plain, _) = crate::files::fetch(&self.http, &url, MAX_AVATAR).await.ok()??;
+        let (plain, _) = crate::files::fetch_public(&self.guarded, &url, MAX_AVATAR).await.ok()??;
         let kept = self.keep_file(community, "avatar.png", "image/png", &plain, None).await.map_err(|error| tracing::debug!(%error, "keeping a picture")).ok()?;
         let avatar = json!({
             "links": kept.attachment["data"]["links"],
@@ -1375,7 +1375,7 @@ impl Bridge {
             let kept = if fits {
                 let name = file["filename"].as_str().unwrap_or("file");
                 let size = file["width"].as_u64().zip(file["height"].as_u64());
-                match crate::files::fetch(&self.http, url, most.unwrap_or(0)).await {
+                match crate::files::fetch_public(&self.guarded, url, most.unwrap_or(0)).await {
                     Ok(Some((plain, served))) => {
                         let media_type = file["content_type"].as_str().map(str::to_string).or(served).unwrap_or_else(|| "application/octet-stream".into());
                         self.keep_file(community, name, &media_type, &plain, size).await.map_err(|error| tracing::warn!(%error, "keeping a file from Discord")).ok()

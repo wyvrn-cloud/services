@@ -486,7 +486,7 @@ impl Bridge {
         let (id, hash) = (event["id"].as_str()?, event["image"].as_str()?);
         let url = format!("{}/guild-events/{id}/{hash}.png", self.cdn);
         let most = self.max_file(community)?;
-        let (bytes, _) = crate::files::fetch(&self.http, &url, most).await.ok()??;
+        let (bytes, _) = crate::files::fetch_public(&self.guarded, &url, most).await.ok()??;
         let kept = self.keep_file(community, "cover.png", "image/png", &bytes, None).await.map_err(|error| tracing::warn!(%error, "keeping an event's cover from Discord")).ok()?;
         Some(json!({ "media": [kept.item], "attachments": [kept.attachment] }))
     }
