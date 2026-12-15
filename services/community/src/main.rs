@@ -50,7 +50,8 @@ wyvrn-community [--config <path>] move-in [<code>]     move the community the co
 wyvrn-community [--config <path>] move-in --abandon    give up the move going on here, emptying what it brought
 wyvrn-community [--config <path>] move-back [<did>]     take a community moved here back to the server it came from, once that
                                                        server agrees (its DID where none is kept). Server running
-                                                       (its did:web is read from it), then restarted.
+                                                       (its did:web is read from it), then restarted. The owner's
+                                                       Move back page does it inside the running server.
 wyvrn-community [--config <path>] remove-moved         remove for good what is left of a community that moved away: its tables,
                                                        files and keys. Server stopped.
 

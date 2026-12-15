@@ -42,6 +42,7 @@ pub mod member_ids;
 pub mod moderation;
 pub mod moving;
 pub mod moving_in;
+pub mod moving_back;
 pub mod outgoing;
 pub mod picture_sizes;
 pub mod posting;

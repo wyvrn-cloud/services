@@ -361,6 +361,63 @@ async fn a_community_goes_back_only_at_the_word_of_the_server_it_moved_to() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_community_goes_back_from_its_owners_page_inside_the_running_server() {
+    use wyvrn_community::moving_back::{MoveBack, Progress, MOVE_BACK};
+    use wyvrn_service::admin::Pages;
+    let root = folder("old");
+    let old = old_server(&root, files_of(&root)).await;
+    let code = old.code(600);
+    let new_root = folder("new");
+    let (config, stores) = new_server(&new_root, None);
+    let outcome = moving_in::move_in(&config, &stores, Some(&code.text()), quick()).await.unwrap();
+    moved_whole(&old, &config, &stores, outcome).await;
+    let old_did = old.state.agent.did();
+
+    // The old server, moved away, offers no move back.
+    let there = MoveBack::new(Arc::new(Standalone::new(old.config.clone(), old.stores.clone())));
+    let _ = there.state.set(Arc::downgrade(&old.state));
+    assert!(there.pages().is_empty());
+
+    // The server it moved to, running, with the owner's page; its hold on its
+    // address (a stand-in) let go before anything is handed over.
+    let departure = Arc::new(Standalone::new(config.clone(), stores.clone()));
+    let page = Arc::new(MoveBack::new(departure.clone()));
+    let opening = Opening { owner_pages: Some(page.clone()), departure: Some(departure.clone()), ..Default::default() };
+    let new = serve::open(&config, &stores, opening).await.unwrap();
+    let _ = page.state.set(Arc::downgrade(&new.state));
+    let holding = tokio::spawn(std::future::pending::<()>());
+    *departure.holding.lock().unwrap() = Some(holding.abort_handle());
+    assert_eq!(page.pages().iter().map(|page| page.id).collect::<Vec<_>>(), vec![MOVE_BACK]);
+    assert!(page.view(MOVE_BACK, "did:owner", now()).unwrap().iter().any(|item| item["type"] == "button" && item["event"] == "move_back"));
+    assert!(!new.state.community.moving().unwrap());
+
+    page.act(MOVE_BACK, "move_back", &serde_json::json!({}), "did:owner", now()).unwrap();
+    let mut said = String::new();
+    for _ in 0..200 {
+        match page.progress() {
+            Progress::Done(done) => {
+                said = done;
+                break;
+            }
+            Progress::Failed(why) => panic!("failed: {why}"),
+            _ => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+    assert!(said.contains(&old.config.server.public_url), "{said}");
+    assert!(holding.await.unwrap_err().is_cancelled(), "its hold on the address let go");
+
+    // Open again at the old server; read-only here at once (no restart), naming it.
+    assert!(!old.state.community.moving().unwrap());
+    assert!(new.state.community.moving().unwrap());
+    let ana = new.state.community.store.member("did:peer:2.ana").unwrap().unwrap();
+    assert_eq!(new.state.community.community(&ana).unwrap()["moved_to"]["did"], old_did);
+    assert_eq!(new.state.community.store.setting(moving::MOVED_FROM_SETTING).unwrap(), None);
+    // The page says how it went, and there is nowhere left to go back to.
+    assert!(page.view(MOVE_BACK, "did:owner", now()).unwrap().iter().any(|item| item["text"].as_str() == Some(said.as_str())));
+    assert!(page.start().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_move_stopped_part_way_picks_up_where_it_left_off_after_either_side_restarts() {
     let root = folder("old");
     let old = old_server(&root, files_of(&root)).await;
