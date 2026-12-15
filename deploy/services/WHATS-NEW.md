@@ -118,7 +118,7 @@ COMMUNITY_WEB_TRUSTED_PROXIES=172.16.0.0/12
 
 `/oauth/authorize` and `/sign-in/*` are opened in the person's own browser and can stay behind the challenge.
 
-With an Anubis new enough for CEL expressions (1.18 and later), in its bot policy, above the catch-all rules:
+With an Anubis new enough for CEL expressions (1.18 and later), in its bot policy, above the catch-all rules. Ask whether the `Upgrade` header is there before reading it: Anubis 1.28.2 fails every request without one on `headers["Upgrade"]` alone (seen on a Storm moved to its own server, 2026-12-03). The line is in single quotes because it starts with a double quote.
 
 ```yaml
 - name: wyvrn-community-machines
@@ -126,7 +126,7 @@ With an Anubis new enough for CEL expressions (1.18 and later), in its bot polic
   expression:
     any:
       - method == "POST" && path == "/"
-      - headers["Upgrade"] == "websocket"
+      - '"Upgrade" in headers && headers["Upgrade"] == "websocket"'
       - path.startsWith("/.well-known/")
       - path.startsWith("/oauth/") && path != "/oauth/authorize"
       - path == "/voice/auth"
@@ -219,7 +219,7 @@ communities.wyvrn.app {
   expression:
     any:
       - method == "POST" && (path == "/" || path.matches("^/c/[^/]+/?$"))
-      - headers["Upgrade"] == "websocket"
+      - '"Upgrade" in headers && headers["Upgrade"] == "websocket"'
       - path.matches("^(/c/[^/]+)?/\\.well-known/")
       - path.matches("^(/c/[^/]+)?/oauth/") && !path.endsWith("/oauth/authorize")
       - path == "/voice/auth" || path.startsWith("/export/")
