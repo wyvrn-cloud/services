@@ -321,9 +321,15 @@ mod tests {
             let resolver = Flipping { documents: honest.clone(), later: Some(lying), fetched: AtomicUsize::new(0) };
             let service_side = messaging(&service, SERVICE, resolver);
             let opened = opened(&service_side, &packed).await;
-            assert_eq!(opened.kid.as_deref(), Some(&*format!("{ATTACKER}#key-2")));
-            // The key it was opened with is the attacker's own, whatever its document says now.
-            assert_eq!(opened.key, Some(key_of(&honest[ATTACKER])));
+            // The key it was opened with is the attacker's own, whatever its document
+            // says now; or, where the library itself looks the sender up more than
+            // once (as of wyvrn-didcomm 812f8ee, matching its key by absolute id), the
+            // two answers disagree and it isn't opened at all.
+            if opened.kid.is_some() {
+                assert_eq!(opened.kid.as_deref(), Some(&*format!("{ATTACKER}#key-2")));
+                assert_eq!(opened.key, Some(key_of(&honest[ATTACKER])));
+            }
+            assert_ne!(opened.key, Some(key_of(&honest[ADMIN])));
             let named = vec![ADMIN.to_string()];
             assert_eq!(holder_among(service_side.resolver.as_ref(), &named, ATTACKER, opened.key.as_deref()).await, None);
             // What deciding by a second fetch would have concluded (SVC-R1).

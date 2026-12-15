@@ -26,6 +26,8 @@ struct Peer {
 
 impl Peer {
     async fn start() -> Self {
+        // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+        didcomm_agent::allow_private_hosts();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let agent = Arc::new(Agent::with_endpoint(Identity::generate().unwrap(), &url).unwrap());
@@ -95,6 +97,8 @@ async fn start_host_with(idle_seconds: i64, mysql: &str) -> Running {
 
 /// The same, with more of the host's configuration (`[backups]`, say).
 async fn start_host_with_extra(idle_seconds: i64, mysql: &str, extra: &str) -> Running {
+    // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let dir = std::env::temp_dir().join(format!("wyvrn-host-test-{}-{}", std::process::id(), unique()));
@@ -687,6 +691,8 @@ async fn a_community_is_backed_up_sealed_with_the_hosts_key_and_opens_whole() {
 async fn a_community_at_its_own_domain_once_proved_by_its_txt_record() {
     use wyvrn_community_host::domains;
     // A stand-in DNS-over-HTTPS resolver: what `_wyvrn.club.example.org` says.
+    // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+    didcomm_agent::allow_private_hosts();
     let dns = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dns_url = format!("http://{}/dns-query", dns.local_addr().unwrap());
     let record = Arc::new(std::sync::Mutex::new(String::new()));

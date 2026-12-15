@@ -33,6 +33,8 @@ async fn start_host(admins: &[String]) -> Running {
 
 /// The same, with more `[host]` settings.
 async fn start_host_with(admins: &[String], more: &str) -> Running {
+    // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let admins = admins.iter().map(|did| format!("{did:?}")).collect::<Vec<_>>().join(", ");
@@ -1307,6 +1309,8 @@ async fn start_service(features: didcomm_agent::Features) -> Agent {
             Ok(self.0.auto_reply(incoming.received))
         }
     }
+    // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let identity = Identity::generate().unwrap();

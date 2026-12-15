@@ -31,6 +31,8 @@ struct Peer {
 
 impl Peer {
     async fn start(server: &Running) -> Self {
+        // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+        didcomm_agent::allow_private_hosts();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let agent = Arc::new(Agent::with_endpoint(Identity::generate().unwrap(), &url).unwrap());
@@ -123,6 +125,8 @@ impl Default for Options<'_> {
 }
 
 async fn start(options: Options<'_>) -> Running {
+    // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let web_line = options.web_url.map(|u| format!("public_url = \"{u}\"\n")).unwrap_or_default();
@@ -797,6 +801,8 @@ async fn custom_emoji_and_stickers_are_shown_through_the_community_and_gifs_from
     let picture = b"\x89PNG\r\n\x1a\na very small picture".to_vec();
     let stem: String = Sha256::digest(&picture).iter().map(|b| format!("{b:02x}")).collect::<String>()[..32].to_string();
     let liar = "0123456789abcdef0123456789abcdef";
+    // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pack = format!("http://{}/pack", listener.local_addr().unwrap());
     let fetched = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -881,6 +887,8 @@ async fn links_have_previews_runs_are_cozy_and_reactions_show_custom_emoji() {
     wyvrn_community::web::outside::allow_private_hosts();
     // A site with a page that says what it is, and its picture.
     let picture = b"\xFF\xD8\xFF\xE0 a small jpeg".to_vec();
+    // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let site = format!("http://{}", listener.local_addr().unwrap());
     let page = format!(

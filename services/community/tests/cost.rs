@@ -33,6 +33,8 @@ struct Peer {
 
 impl Peer {
     async fn start(server: &str) -> Self {
+        // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+        didcomm_agent::allow_private_hosts();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let agent = Arc::new(Agent::with_endpoint(Identity::generate().unwrap(), &url).unwrap());
@@ -59,6 +61,8 @@ impl Peer {
 }
 
 async fn start() -> (String, Arc<AppState>) {
+    // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let config: wyvrn_community::config::Config = toml::from_str(&format!(

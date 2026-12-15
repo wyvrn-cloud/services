@@ -34,6 +34,8 @@ struct Peer {
 
 impl Peer {
     async fn start(server: &str) -> Self {
+        // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+        didcomm_agent::allow_private_hosts();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let agent = Arc::new(Agent::with_endpoint(Identity::generate().unwrap(), &url).unwrap());
@@ -79,6 +81,8 @@ async fn a_post_with_the_database_far_away() {
     let database = format!("wyvrn_test_latency_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
     let mut trips = RoundTrips(mysql::Conn::new(mysql::Opts::from_url(&server_url).unwrap()).unwrap());
 
+    // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let config: wyvrn_community::config::Config = toml::from_str(&format!(

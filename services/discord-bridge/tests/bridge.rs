@@ -114,6 +114,8 @@ struct Peer {
 
 impl Peer {
     async fn start(server: &str) -> Self {
+        // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+        didcomm_agent::allow_private_hosts();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let agent = Arc::new(Agent::with_endpoint(Identity::generate().unwrap(), &url).unwrap());
@@ -194,6 +196,8 @@ impl World {
     }
 
     async fn start_with(files: bool, prepare: impl FnOnce(&wyvrn_community::store::Store), bridge_store: BridgeStore) -> Self {
+        // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+        didcomm_agent::allow_private_hosts();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let config: wyvrn_community::config::Config = toml::from_str(&format!(
@@ -213,11 +217,15 @@ impl World {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let fake = Arc::new(FakeDiscord::default());
+        // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+        didcomm_agent::allow_private_hosts();
         let discord_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", discord_listener.local_addr().unwrap());
         let discord_app = Router::new().route("/{*path}", any(fake_discord)).with_state(fake.clone());
         tokio::spawn(async move { axum::serve(discord_listener, discord_app).await.unwrap() });
 
+        // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+        didcomm_agent::allow_private_hosts();
         let bridge_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let bridge_url = format!("http://{}/", bridge_listener.local_addr().unwrap());
         let bridge_keys = Identity::generate().unwrap().to_json().unwrap();

@@ -63,6 +63,8 @@ struct Running {
 }
 
 async fn start_service(uploader: &str, bucket: &BucketConfig) -> Running {
+    // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let config: wyvrn_files::config::Config = toml::from_str(&format!(

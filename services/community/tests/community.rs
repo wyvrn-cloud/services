@@ -28,6 +28,8 @@ struct Peer {
 
 impl Peer {
     async fn start(server: &Running) -> Self {
+        // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+        didcomm_agent::allow_private_hosts();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let agent = Arc::new(Agent::with_endpoint(Identity::generate().unwrap(), &url).unwrap());
@@ -49,6 +51,8 @@ impl Peer {
     /// account with many devices has (its document says much more than one key and
     /// an endpoint: here, an endpoint with a long query).
     async fn start_long(server: &Running, identity: Identity, length: usize) -> Self {
+        // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+        didcomm_agent::allow_private_hosts();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/?{}", listener.local_addr().unwrap(), "p".repeat(length * 3 / 4));
         let did = identity.did(&url).unwrap();
@@ -141,6 +145,8 @@ async fn start_server(settings: &str) -> Running {
 
 /// A server, keeping the files members attach where `files` says so.
 async fn start_server_with(settings: &str, files: bool) -> Running {
+    // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let config: wyvrn_community::config::Config = toml::from_str(&format!(
@@ -1790,6 +1796,8 @@ async fn stand_in_model(answer: &'static str) -> (String, Arc<tokio::sync::Mutex
             }
         }),
     );
+    // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/v1/messages", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -3238,6 +3246,8 @@ fn discord_template(general_topic: &str, announcements: &str, with_old: bool) ->
 /// Discord's API, for templates: `/guilds/templates/TESTCODE1234` is `template`.
 async fn fake_discord(template: Arc<std::sync::Mutex<Value>>) -> String {
     use axum::{extract::Path, response::IntoResponse, routing::get};
+    // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let app = Router::new().route(
@@ -3689,6 +3699,8 @@ async fn events_go_out_signed_to_a_receiver_an_admin_names_naming_members_by_mem
             }
         }),
     );
+    // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = format!("http://{}/events", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, receiver).await.unwrap() });
@@ -4045,6 +4057,8 @@ async fn an_announcement_channel_is_followed_by_another_community_and_a_service_
             }
         }),
     );
+    // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let hook = format!("http://{}/hook", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, receiver).await.unwrap() });
@@ -4228,6 +4242,8 @@ async fn an_announcement_channels_posts_go_to_a_discord_webhook_as_discord_takes
                 }
             }),
         );
+    // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let webhook = format!("http://{}/api/webhooks/123/secret-token", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, discord).await.unwrap() });
@@ -4793,6 +4809,8 @@ async fn a_discord_follower_is_sent_the_files_kept_here_opened_is_renamed_and_an
             }
         }),
     );
+    // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let webhook = format!("http://{}/api/webhooks/123/secret-token", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, discord).await.unwrap() });
@@ -5533,6 +5551,8 @@ async fn a_member_nobody_takes_mail_for_is_passed_over_until_they_write() {
     server.admit(&[&admin]);
     let channel = open_channel(&admin, "general").await;
     // A member whose mediator holds no mailbox for them (coordinate-mediation 3.1).
+    // Peers here are on this machine: the agent POSTs to public addresses only, unless told (LIB-4).
+    didcomm_agent::allow_private_hosts();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
