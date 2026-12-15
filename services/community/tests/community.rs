@@ -1176,6 +1176,24 @@ impl Live {
             }
         }
     }
+
+    /// Whether no message of `message_type` comes within `wait`.
+    async fn none_typed(&mut self, peer: &Peer, message_type: &str, wait: Duration) -> bool {
+        use futures_util::StreamExt;
+        let until = tokio::time::Instant::now() + wait;
+        loop {
+            let Ok(frame) = tokio::time::timeout_at(until, self.socket.next()).await else { return true };
+            let bytes = match frame {
+                Some(Ok(reqwest_websocket::Message::Text(text))) => text.into_bytes(),
+                Some(Ok(reqwest_websocket::Message::Binary(bytes))) => bytes.to_vec(),
+                Some(Ok(_)) => continue,
+                _ => return true,
+            };
+            if peer.agent.receive(&bytes).await.is_ok_and(|received| received.message["type"] == message_type) {
+                return false;
+            }
+        }
+    }
 }
 
 async fn voice_server() -> Running {
@@ -1226,6 +1244,38 @@ async fn whoever_keeps_a_live_connection_is_told_who_comes_and_goes_by_member_id
     let gone = watching.next_typed(&alice, "https://wyvrn.app/community/1.0/member-presence").await;
     assert_eq!(gone["body"]["member"], member);
     assert!(gone["body"].get("presence").is_none(), "{gone}");
+}
+
+#[tokio::test]
+async fn a_stranger_or_a_banned_person_on_a_live_connection_is_told_nobodys_presence() {
+    let server = voice_server().await;
+    let (alice, bob, stranger, banned) = (Peer::start(&server).await, Peer::start(&server).await, Peer::start(&server).await, Peer::start(&server).await);
+    server.admit(&[&alice, &bob, &banned]);
+    let mut watching = Live::open(&alice, &server).await;
+    watching.send(&alice, "watch-presence", json!({})).await;
+    watching.next_of(&alice, "presence").await;
+    // Anyone with a DID may hold a live connection: its first message makes it theirs.
+    let mut outside = Live::open(&stranger, &server).await;
+    outside.send(&stranger, "watch-presence", json!({})).await;
+    let mut gone = Live::open(&banned, &server).await;
+    gone.send(&banned, "watch-presence", json!({})).await;
+    gone.next_of(&banned, "presence").await;
+    assert!(alice.community("ban", json!({ "did": banned.did() })).await["body"].get("code").is_none());
+    // (What either was sent before, while the banned one was a member, read and set aside.)
+    outside.none_typed(&stranger, "", Duration::from_millis(800)).await;
+    gone.none_typed(&banned, "", Duration::from_millis(800)).await;
+    let member = server.id(&bob);
+    let mut coming = Live::open(&bob, &server).await;
+    coming.send(&bob, "watch-presence", json!({})).await;
+    loop {
+        let told = watching.next_typed(&alice, "https://wyvrn.app/community/1.0/member-presence").await;
+        if told["body"]["member"] == member {
+            break;
+        }
+    }
+    let presence = "https://wyvrn.app/community/1.0/member-presence";
+    assert!(outside.none_typed(&stranger, presence, Duration::from_secs(1)).await, "a stranger was told who is online");
+    assert!(gone.none_typed(&banned, presence, Duration::from_secs(1)).await, "someone banned was told who is online");
 }
 
 #[tokio::test]
@@ -2477,6 +2527,18 @@ async fn polls_forums_media_search_and_the_member_list() {
     let rest = member.community("search-request", json!({ "query": "blue", "before": both["body"]["next"] })).await;
     assert_eq!(rest["body"]["messages"][0]["content"], "The Blue whale is big");
     assert_eq!(member.community("search-request", json!({ "query": "a" })).await["body"]["code"], "e.p.msg.invalid-query");
+    // A member searches at most SEARCHES_A_MINUTE times a minute (a search reads posts one by one).
+    let limit = wyvrn_community::posting::SEARCHES_A_MINUTE as usize;
+    let mut refused = None;
+    for n in 0..=2 * limit {
+        let answer = owner.community("search-request", json!({ "query": "blue" })).await;
+        if answer["body"]["code"] == "e.p.req.rate-limited" {
+            refused = Some(n);
+            break;
+        }
+    }
+    assert!(refused.is_some_and(|n| n >= limit), "{refused:?}");
+    assert!(member.community("search-request", json!({ "query": "blue" })).await["body"].get("code").is_none(), "another member's searches are their own");
     let around = member.community("history-request", json!({ "channel": general, "at": now - 3600, "limit": 4 })).await;
     assert_eq!(around["body"]["more"], false, "{around}");
     assert_eq!(around["body"]["newer"], true);
@@ -3789,6 +3851,43 @@ async fn a_webhook_calls_on_members_and_roles_as_allowed_mentions_says_and_autom
 }
 
 #[tokio::test]
+async fn a_webhook_calls_on_everyone_and_posts_only_as_its_maker_may_in_its_channel_now() {
+    let server = start_server_with("", true).await;
+    let (owner, maker, member) = (Peer::start(&server).await, Peer::start(&server).await, Peer::start(&server).await);
+    server.admit(&[&owner, &maker, &member]);
+    let general = open_channel(&owner, "general").await;
+    for peer in [&owner, &maker, &member] {
+        peer.community("join", json!({})).await;
+    }
+    let store = &server.state.community.store;
+    let hooks = wyvrn_community::store::RoleDef { id: "hooks".into(), name: "Hooks".into(), color: None, icon: None, position: 5, permissions: vec!["manage_webhooks".into(), "mention_everyone".into()], mentionable: false, hoist: false, self_assignable: false };
+    store.save_role(&hooks).unwrap();
+    store.give_role(&maker.did(), "hooks").unwrap();
+    let url = make_webhook(&maker, "w1", "Alerts", &general).await;
+    let http = reqwest::Client::new();
+    let calls_everyone = |got: &Value| got["mentions"].as_array().is_some_and(|m| m.iter().any(|m| m["who"] == "everyone"));
+    assert_eq!(http.post(&url).json(&json!({ "content": "@everyone up" })).send().await.unwrap().status(), 204);
+    let got = member.next_message().await;
+    assert!(calls_everyone(&got), "{got}");
+    // (STORM-12) Mention everyone denied its maker in this channel: shown, calling on nobody.
+    store.set_override(&general, "hooks", &[], &["mention_everyone".to_string()]).unwrap();
+    assert_eq!(http.post(&url).json(&json!({ "content": "@everyone again" })).send().await.unwrap().status(), 204);
+    let got = member.next_message().await;
+    assert_eq!(got["content"], "@everyone again");
+    assert!(!calls_everyone(&got), "{got}");
+    // Manage webhooks there taken from them: paused, as one whose maker left is.
+    store.set_override(&general, "hooks", &[], &["mention_everyone".to_string(), "manage_webhooks".to_string()]).unwrap();
+    assert_eq!(http.post(&url).json(&json!({ "content": "still here?" })).send().await.unwrap().status(), 403);
+    store.set_override(&general, "hooks", &[], &[]).unwrap();
+    // (Five posts in two seconds a webhook.)
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    assert_eq!(http.post(&url).json(&json!({ "content": "back" })).send().await.unwrap().status(), 204);
+    // And the channel hidden from them: the same.
+    store.set_override(&general, wyvrn_community::roles::EVERYONE_ROLE, &[], &["view_channel".to_string()]).unwrap();
+    assert_eq!(http.post(&url).json(&json!({ "content": "hidden" })).send().await.unwrap().status(), 403);
+}
+
+#[tokio::test]
 async fn a_webhook_posts_as_discords_do_and_changes_and_takes_back_its_own_posts() {
     let server = start_server_with("", true).await;
     let (owner, member) = (Peer::start(&server).await, Peer::start(&server).await);
@@ -3844,7 +3943,8 @@ async fn a_webhook_posts_as_discords_do_and_changes_and_takes_back_its_own_posts
     // Files, as a form: kept here, posted as attachments, an embed's image naming one.
     let form = reqwest::multipart::Form::new()
         .text("payload_json", json!({ "content": "Chart", "embeds": [{ "image": { "url": "attachment://chart.png" } }], "attachments": [{ "id": 0, "description": "This week" }] }).to_string())
-        .part("files[0]", reqwest::multipart::Part::bytes(b"PNGDATA".to_vec()).file_name("chart.png").mime_str("image/png").unwrap());
+        .part("files[0]", reqwest::multipart::Part::bytes(b"PNGDATA".to_vec()).file_name("chart.png").mime_str("image/png").unwrap())
+        .part("files[1]", reqwest::multipart::Part::bytes(b"the whole log".to_vec()).file_name("build.log").mime_str("text/plain").unwrap());
     // (Spaced past the rate limit: five a webhook in two seconds.)
     tokio::time::sleep(Duration::from_millis(2100)).await;
     let posted: Value = http.post(format!("{url}?wait=true")).multipart(form).send().await.unwrap().json().await.unwrap();
@@ -3860,6 +3960,21 @@ async fn a_webhook_posts_as_discords_do_and_changes_and_takes_back_its_own_posts
     };
     assert_eq!(got["attachments"][0]["description"], "This week");
     assert_eq!(got["media"][0]["attachment"], got["attachments"][0]["id"]);
+    // (The embed shows the chart by its address, so it is kept as it is.)
+    assert!(got["media"][0].get("ciphering").is_none(), "{got}");
+    // A file no embed shows is sealed as a member's app seals one: the host keeps
+    // ciphertext, and the key is in the post.
+    assert_eq!(got["media"][1]["attachment"], got["attachments"][1]["id"]);
+    let ciphering = got["media"][1]["ciphering"].clone();
+    assert_eq!(ciphering["algorithm"], "aes-256-gcm", "{got}");
+    let sealed = http.get(posted["attachments"][1]["url"].as_str().unwrap()).send().await.unwrap().bytes().await.unwrap();
+    assert_ne!(&sealed[..], b"the whole log");
+    assert_eq!(wyvrn_community::files::open_sealed(&sealed, &ciphering).as_deref(), Some(b"the whole log".as_slice()));
+    // Changed, keeping both: each keeps its media item, the seal's key with it.
+    let edited: Value = http.patch(format!("{url}/messages/{}", posted["id"].as_str().unwrap())).json(&json!({ "content": "Chart, again" })).send().await.unwrap().json().await.unwrap();
+    assert_eq!(edited["attachments"].as_array().map(Vec::len), Some(2), "{edited}");
+    let changed = server.state.community.store.post_by_id(posted["id"].as_str().unwrap()).unwrap().unwrap();
+    assert_eq!(changed.extra.unwrap()["media"][1]["ciphering"], ciphering);
 
     // Five in two seconds, then told to wait.
     let mut statuses = Vec::new();
@@ -4638,6 +4753,20 @@ async fn a_wiki_page_is_edited_together_each_change_kept_with_who_made_it_restor
     let child = owner.community("wiki-create-page", json!({ "channel": wiki, "title": "Moderation", "parent": page })).await["body"]["created"].as_str().unwrap().to_string();
     owner.community("wiki-update-page", json!({ "page": child, "parent": page })).await;
     assert_eq!(owner.community("wiki-update-page", json!({ "page": page, "parent": child })).await["body"]["code"], "e.p.msg.unknown-page");
+    // (STORM-14) A loop already in the store, as a race once could leave one: putting
+    // a page under it is refused, not walked round for ever.
+    let store = &server.state.community.store;
+    let (a, b) = (owner.community("wiki-create-page", json!({ "channel": wiki, "title": "A" })).await["body"]["created"].as_str().unwrap().to_string(), owner.community("wiki-create-page", json!({ "channel": wiki, "title": "B" })).await["body"]["created"].as_str().unwrap().to_string());
+    for (one, other) in [(&a, &b), (&b, &a)] {
+        let mut looped = store.wiki_page(one).unwrap().unwrap();
+        looped.parent = Some(other.clone());
+        store.save_wiki_page(&looped).unwrap();
+    }
+    let under = tokio::time::timeout(Duration::from_secs(10), owner.community("wiki-update-page", json!({ "page": child, "parent": a }))).await.expect("an answer, not a walk round the loop");
+    assert_eq!(under["body"]["code"], "e.p.msg.unknown-page", "{under}");
+    for gone in [&a, &b] {
+        owner.community("wiki-delete-page", json!({ "page": gone })).await;
+    }
     let left = owner.community("wiki-delete-page", json!({ "page": child })).await;
     assert_eq!(left["body"]["pages"].as_array().unwrap().len(), 1);
 }
@@ -5148,6 +5277,16 @@ async fn a_private_thread_is_read_only_by_those_in_it_and_whoever_manages_thread
     let changes = bob.community("changes-request", json!({ "after_rev": 0 })).await;
     assert!(!changes.to_string().contains("cake secret"), "{changes}");
     assert_eq!(bob.ask("https://wyvrn.app/message-reactions/1.0/reactions", json!({ "to": { "id": "p1" }, "emoji": ["👍"] })).await["body"]["code"], "e.p.msg.unknown-post");
+    // Answering a post in it: that post is unknown to him, as any other he can't read.
+    let answered = bob.community("post", json!({ "channel": channel, "content": "what secret?", "reply_to": { "id": "p1" } })).await;
+    assert_eq!(answered["body"]["code"], "e.p.msg.unknown-post", "{answered}");
+    // (STORM-15) Nor does voting on a poll in it give him the post.
+    let poll = json!({ "question": "Chocolate?", "answers": [{ "id": "a", "text": "Yes" }, { "id": "b", "text": "No" }], "ends_at": wyvrn_service::now() + 7200 });
+    assert_eq!(kind(&ann.community("post", json!({ "channel": channel, "id": "poll-secret", "content": "", "poll": poll, "thread": "root" })).await), "posted");
+    let voted = bob.community("vote", json!({ "to": { "id": "poll-secret" }, "answers": ["a"] })).await;
+    assert_eq!(voted["body"]["code"], "e.p.msg.unknown-post", "{voted}");
+    assert!(!voted.to_string().contains("Chocolate"), "{voted}");
+    assert_eq!(kind(&ann.community("vote", json!({ "to": { "id": "poll-secret" }, "answers": ["a"] })).await), "changed");
 
     // The admin manages threads: reads it.
     let read = admin.community("history-request", json!({ "channel": channel, "thread": "root" })).await;
@@ -6608,15 +6747,34 @@ async fn a_ban_follows_the_address_a_member_was_let_in_with_not_only_the_one_the
 
 #[test]
 fn a_followed_post_is_held_to_the_hosts_limits_and_carries_files_only_as_a_members_post_may() {
-    // security review 2026-12 (re-review), STORM-R3.
+    // (Each its own follow id: a follow's rate is kept for the whole process.)
+    followed_posts_held_to_the_hosts_limits(Store::in_memory().unwrap(), "f-sqlite");
+}
+
+#[test]
+fn followed_posts_are_held_for_later_in_mysql_too() {
+    let Some(url) = std::env::var("WYVRN_TEST_DATABASE_URL").ok().filter(|url| !url.is_empty()) else { return };
+    let server = url.trim_end_matches('/');
+    let database = format!("wyvrn_test_followed_{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+    {
+        let mut admin = mysql::Conn::new(mysql::Opts::from_url(server).unwrap()).unwrap();
+        mysql::prelude::Queryable::query_drop(&mut admin, format!("CREATE DATABASE {database}")).unwrap();
+    }
+    followed_posts_held_to_the_hosts_limits(Store::open(&wyvrn_service::db::Location::MySql(format!("{server}/{database}"))).unwrap(), "f-mysql");
+}
+
+/// security review 2026-12 (re-review), STORM-R3: a followed post is held to the
+/// host's limits, carries files only as a member's post may, and one that can't be
+/// taken now is held and taken later, in order.
+fn followed_posts_held_to_the_hosts_limits(store: Store, follow_id: &str) {
     use wyvrn_community::store::Follow;
     let config = wyvrn_community::config::CommunityConfig { max_community_posts_per_minute: 2, ..Default::default() };
-    let mut community = Community::new(Store::in_memory().unwrap(), config, None).unwrap();
+    let mut community = Community::new(store, config, None).unwrap();
     community.own = Some("did:example:annex".into());
     let now = chrono::Utc::now().timestamp();
     community.store.add_channel("lobby", "lobby", "", "did:example:owner", now).unwrap();
     let follow = Follow {
-        id: "f1".into(),
+        id: follow_id.into(),
         channel: "lobby".into(),
         source: "did:example:workshop".into(),
         name: "The Workshop".into(),
@@ -6629,7 +6787,7 @@ fn a_followed_post_is_held_to_the_hosts_limits_and_carries_files_only_as_a_membe
     };
     community.store.save_follow(&follow).unwrap();
     let announce = |post: Value| json!({ "type": wyvrn_community::announcements::ANNOUNCEMENT, "id": uuid::Uuid::new_v4().to_string(), "body": { "follow": "r1", "post": post } });
-    let copied = |source: &str| community.store.followed_post("f1", source).unwrap().and_then(|id| community.store.post_by_id(&id).unwrap());
+    let copied = |source: &str| community.store.followed_post(follow_id, source).unwrap().and_then(|id| community.store.post_by_id(&id).unwrap());
     let attachment = |extra: &str| json!({ "id": "a", "data": { "links": ["https://example.com/a.png"], "hash": "abc" }, "description": extra });
 
     // Files past what any post carries: the post comes, without them.
@@ -6646,6 +6804,30 @@ fn a_followed_post_is_held_to_the_hosts_limits_and_carries_files_only_as_a_membe
     community.set_moving(true).unwrap();
     community.handle("did:example:workshop", &announce(json!({ "id": "s1", "content": "one, changed" })), now).unwrap();
     assert_eq!(copied("s1").unwrap().content, "one");
+    // Neither is lost: each is held, and taken once it can be, in the order it came.
+    assert_eq!(community.store.followed_held_count(follow_id).unwrap(), 2);
+    assert!(community.take_held_followed(now).unwrap().is_empty(), "still moving");
+    community.set_moving(false).unwrap();
+    // (A new one comes behind those held.)
+    community.handle("did:example:workshop", &announce(json!({ "id": "s4", "content": "four" })), now).unwrap();
+    assert!(copied("s4").is_none());
+    let later = now + 120;
+    let taken = community.take_held_followed(later).unwrap();
+    assert!(taken.len() >= 2, "s3 and s1's change at least (s4 may wait on the five in two seconds)");
+    assert!(taken.iter().all(|(source, _)| source == "did:example:workshop"));
+    assert_eq!(copied("s3").expect("taken").content, "three");
+    assert_eq!(copied("s1").unwrap().content, "one, changed");
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    community.take_held_followed(later + 60).unwrap();
+    assert_eq!(copied("s4").expect("taken").content, "four");
+    assert_eq!(community.store.followed_held_count(follow_id).unwrap(), 0);
+    // One held past a week is let go.
+    community.set_moving(true).unwrap();
+    community.handle("did:example:workshop", &announce(json!({ "id": "s5", "content": "five" })), later).unwrap();
+    community.set_moving(false).unwrap();
+    assert!(community.take_held_followed(later + wyvrn_community::announcements::HELD_FOR).unwrap().is_empty());
+    assert_eq!(community.store.followed_held_count(follow_id).unwrap(), 0);
+    assert!(copied("s5").is_none());
 }
 
 #[tokio::test]

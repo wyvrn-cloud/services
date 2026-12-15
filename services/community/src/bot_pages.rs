@@ -76,6 +76,31 @@ impl Store {
     }
 }
 
+/// What a page's items name to be drawn from the web, by the item's type: an app
+/// draws a picture or a video as the page opens, and so its host would learn the
+/// opener's address and when they looked (the app's workflow pages).
+const DRAWN_FROM: &[(&str, &[&str])] = &[("image", &["url"]), ("tile", &["image", "url"]), ("video", &["video-url", "url"])];
+
+/// A bot's answer with no picture or video named from the web left in it: only
+/// a `data:` picture of its own. A bot never learns a DID from its pages, and it
+/// mustn't learn the address of whoever opens one (security review 2026-12
+/// (re-review), UI-R4, the server's side).
+pub fn without_remote_media(said: &mut Value) {
+    match said {
+        Value::Object(fields) => {
+            let drawn = fields.get("type").and_then(Value::as_str).and_then(|kind| DRAWN_FROM.iter().find(|(type_, _)| *type_ == kind)).map(|(_, keys)| *keys);
+            for key in drawn.unwrap_or_default() {
+                if fields.get(*key).is_some_and(|value| !value.as_str().is_some_and(|text| text.trim_start().get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:")))) {
+                    fields.remove(*key);
+                }
+            }
+            fields.values_mut().for_each(without_remote_media);
+        }
+        Value::Array(items) => items.iter_mut().for_each(without_remote_media),
+        _ => {}
+    }
+}
+
 /// One page of a bot's, as a member may open it.
 #[derive(Debug, Clone)]
 pub struct Page {
@@ -265,6 +290,31 @@ mod tests {
         );
         assert_eq!(pages_from(&json!([])), None);
         assert_eq!(pages_from(&json!("x")), None);
+    }
+
+    #[test]
+    fn a_bots_pictures_and_videos_from_the_web_are_left_out() {
+        let mut said = json!({ "ui": { "type": "column", "children": [
+            { "type": "image", "url": "https://bot.example/p.png?opener=m1", "label": "Chart" },
+            { "type": "image", "url": "data:image/png;base64,AAAA" },
+            { "type": "tile", "title": "Server", "image": "HTTP://bot.example/t.png", "url": "//bot.example/u.png" },
+            { "type": "video", "video-url": "https://bot.example/v.mp4", "url": "https://bot.example/v2.mp4" },
+            { "type": "web-link", "url": "https://bot.example/docs", "label": "Docs" },
+            { "type": "row", "items": [{ "type": "image", "url": " https://bot.example/nested.png" }] }
+        ] } });
+        without_remote_media(&mut said);
+        assert_eq!(
+            said,
+            json!({ "ui": { "type": "column", "children": [
+                { "type": "image", "label": "Chart" },
+                { "type": "image", "url": "data:image/png;base64,AAAA" },
+                { "type": "tile", "title": "Server" },
+                { "type": "video" },
+                // (A link is opened by a tap, not drawn: kept.)
+                { "type": "web-link", "url": "https://bot.example/docs", "label": "Docs" },
+                { "type": "row", "items": [{ "type": "image" }] }
+            ] } })
+        );
     }
 
     #[test]

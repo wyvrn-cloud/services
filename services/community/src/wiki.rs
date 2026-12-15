@@ -157,6 +157,10 @@ impl Community {
                 Ok(Some(Outcome::reply(reply_to(message, &format!("{P}wiki-pages"), self.pages_body(&channel)?))))
             }
             "wiki-create-page" | "wiki-update-page" | "wiki-delete-page" => {
+                // One page change at a time, as one text change: two re-parents at
+                // once could each pass the check below and together make a loop
+                // (security review 2026-12, STORM-14); two creations, pass the cap.
+                let _writing = self.wiki_writing.lock().unwrap_or_else(|p| p.into_inner());
                 let (mut page, channel) = if kind == "wiki-create-page" {
                     let Some(channel) = self.wiki_channel(did, body["channel"].as_str())? else { return refuse(message, "e.p.msg.unknown-channel", "There is no such wiki.").map(Some) };
                     if self.store.wiki_pages(&channel.id)?.iter().filter(|p| !p.deleted).count() >= MAX_PAGES {
@@ -187,10 +191,14 @@ impl Community {
                     if let Some(parent) = body.get("parent") {
                         page.parent = match parent.as_str() {
                             // Under a page of the same wiki, and never under itself or its own.
+                            // (A wiki has at most MAX_PAGES pages, so a walk up any longer is
+                            // going round a loop already there, which nothing is put under.)
                             Some(id) => {
                                 let mut at = Some(id.to_string());
+                                let mut steps = 0;
                                 while let Some(up) = at {
-                                    if up == page.id {
+                                    steps += 1;
+                                    if up == page.id || steps > MAX_PAGES {
                                         return refuse(message, "e.p.msg.unknown-page", "A page can't be under itself.").map(Some);
                                     }
                                     at = self.store.wiki_page(&up)?.filter(|p| p.channel == channel.id && !p.deleted).and_then(|p| p.parent);

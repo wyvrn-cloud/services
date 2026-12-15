@@ -309,7 +309,27 @@ pub fn read_tags(given: &Value, held: Option<&Value>) -> Result<Value, &'static 
     Ok(Value::Array(tags))
 }
 
+/// Searches one member may make a minute. Each reads posts one by one (there is no
+/// full-text index yet), so a member's app, or a script with a member's DID, is
+/// held to far fewer than the messages an address may send.
+pub const SEARCHES_A_MINUTE: u32 = 20;
+
 impl Community {
+    /// Counts a search of `did`'s: whether it may be made this minute.
+    fn may_search(&self, did: &str, now: i64) -> bool {
+        let minute = now.div_euclid(60);
+        let mut searched = self.searched.lock().unwrap_or_else(|p| p.into_inner());
+        if searched.len() > 10_000 {
+            searched.retain(|_, (at, _)| *at == minute);
+        }
+        let entry = searched.entry(did.to_string()).or_insert((minute, 0));
+        if entry.0 != minute {
+            *entry = (minute, 0);
+        }
+        entry.1 += 1;
+        entry.1 <= SEARCHES_A_MINUTE
+    }
+
     /// Who is seen online now, by DID: those who chose to be, with a live connection.
     pub fn seen_online(&self) -> anyhow::Result<HashMap<String, String>> {
         let live: Vec<String> = self.live.read().unwrap_or_else(|p| p.into_inner()).iter().filter(|(_, n)| **n > 0).map(|(did, _)| did.clone()).collect();
@@ -363,7 +383,9 @@ impl Community {
         let outcome = match message_type {
             VOTE => {
                 let id = body["to"]["id"].as_str().unwrap_or_default();
-                let Some(post) = self.store.post_by_id(id)?.filter(|post| body["to"]["author"].as_str().is_none_or(|author| author == post.author_did)).filter(|post| self.sees_id(sender, &post.channel).unwrap_or(false)) else {
+                let Some(post) = self.store.post_by_id(id)?.filter(|post| body["to"]["author"].as_str().is_none_or(|author| author == post.author_did)).filter(|post| self.reads_post_id(sender, post).unwrap_or(false)) else {
+                    // (Nor one in a private thread they aren't in: the answer is the
+                    // post itself, security review 2026-12, STORM-15.)
                     return refuse(message, "e.p.msg.unknown-post", "There is no such post.").map(Some);
                 };
                 let Some(poll) = post.extra.as_ref().and_then(|extra| extra.get("poll")).filter(|_| !post.deleted) else {
@@ -397,6 +419,9 @@ impl Community {
                 let words: Vec<String> = query.split_whitespace().take(8).map(str::to_string).collect();
                 if query.trim().chars().count() < 2 || words.is_empty() {
                     return refuse(message, "e.p.msg.invalid-query", "Search for at least two letters.").map(Some);
+                }
+                if !self.may_search(sender, now) {
+                    return refuse(message, "e.p.req.rate-limited", "That is more searching than a minute takes here. Wait a moment.").map(Some);
                 }
                 let limit = body["limit"].as_u64().map_or(20, |limit| (limit as usize).clamp(1, 50));
                 let before = body["before"].as_i64().or_else(|| body["before"].as_str().and_then(|b| b.parse().ok()));

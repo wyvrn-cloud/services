@@ -175,11 +175,18 @@ impl AppState {
         sent
     }
 
-    /// Puts `message` on every live connection open now.
+    /// Puts `message` on every live connection open now whose holder is a member
+    /// here, not banned: anyone with a DID may hold a live connection, and who is
+    /// online and who changed is for members only (security review 2026-12,
+    /// STORM-7).
     fn to_every_live(&self, message: &Value) {
-        let senders: Vec<mpsc::Sender<Value>> = self.live.lock().unwrap_or_else(|p| p.into_inner()).values().map(|(_, out)| out.clone()).collect();
-        for out in senders {
-            let _ = out.try_send(message.clone());
+        let open: Vec<(String, mpsc::Sender<Value>)> = self.live.lock().unwrap_or_else(|p| p.into_inner()).values().cloned().collect();
+        let now = now();
+        let mut here: HashMap<String, bool> = HashMap::new();
+        for (holder, out) in open {
+            if *here.entry(holder.clone()).or_insert_with(|| self.community.maker_here(&holder, now)) {
+                let _ = out.try_send(message.clone());
+            }
         }
     }
 }
@@ -501,6 +508,7 @@ async fn relay_page(state: &Arc<AppState>, sender: &str, message: &Value) -> any
                 state.pages.touch(&instance, at);
             }
             let mut said = body.clone();
+            crate::bot_pages::without_remote_media(&mut said);
             if kind != "problem-report" {
                 said["instance_id"] = json!(instance);
             }

@@ -370,6 +370,9 @@ pub struct Community {
     /// When each member was last told where the community went, once it has moved
     /// (`handle`'s re-telling): at most once an hour each.
     retold: std::sync::Mutex<std::collections::HashMap<String, i64>>,
+    /// Searches each member made this minute, by DID (posting.rs): a search reads
+    /// posts one by one, until there is a full-text index.
+    pub searched: std::sync::Mutex<std::collections::HashMap<String, (i64, u32)>>,
 }
 
 /// How often a member who keeps writing to a copy that moved is told again where
@@ -636,7 +639,7 @@ impl Community {
             Some(kept) => kept.load()?,
             None => Changed::default(),
         };
-        let community = Self { store, config, used_bytes: Default::default(), host_full: Default::default(), changed: std::sync::RwLock::new(changed), kept, voice: None, assistant: None, own: None, sealed_to: None, files: None, expressions: None, live: Default::default(), web_url: None, public_url: String::new(), speaks_as: None, importing: Default::default(), signing_seed: None, outbox: Default::default(), wiki_open: Default::default(), wiki_writing: Default::default(), wiki_blames: Default::default(), retold: Default::default() };
+        let community = Self { store, config, used_bytes: Default::default(), host_full: Default::default(), changed: std::sync::RwLock::new(changed), kept, voice: None, assistant: None, own: None, sealed_to: None, files: None, expressions: None, live: Default::default(), web_url: None, public_url: String::new(), speaks_as: None, importing: Default::default(), signing_seed: None, outbox: Default::default(), wiki_open: Default::default(), wiki_writing: Default::default(), wiki_blames: Default::default(), retold: Default::default(), searched: Default::default() };
         community.ensure_roles()?;
         // Bots from before approval was asked for (WYV-89), let be as they were.
         if let Ok(approved) = community.store.approve_bots_from_before(crate::gates::now()) {
@@ -1596,9 +1599,12 @@ impl Community {
         }
         // What it answers, and the thread it is in: both posts of this channel.
         let answered = match body.get("reply_to").filter(|reference| !reference.is_null()) {
+            // (One in a private thread they aren't in is as unknown as one that
+            // isn't there, and answered as one: not found out by the thread's
+            // refusal later.)
             Some(reference) => match self.referred(reference)?.filter(|post| post.channel == channel.id) {
-                Some(post) => Some(post),
-                None => return refuse(message, "e.p.msg.unknown-post", "The post that answers isn't in this channel."),
+                Some(post) if self.reads_post(sender, &self.powers(sender)?, &channel, &post)? => Some(post),
+                _ => return refuse(message, "e.p.msg.unknown-post", "The post that answers isn't in this channel."),
             },
             None => None,
         };

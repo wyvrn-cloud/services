@@ -1346,6 +1346,15 @@ const SQLITE: &str = "CREATE TABLE IF NOT EXISTS members (
         post TEXT NOT NULL,
         PRIMARY KEY (follow, source_post)
     );
+    -- Followed posts not taken yet (the Storm moving, or past the posts a minute
+    -- its host allows): each as it last came, taken in the order first held.
+    CREATE TABLE IF NOT EXISTS followed_held (
+        follow TEXT NOT NULL,
+        source_post TEXT NOT NULL,
+        post TEXT NOT NULL,
+        held_at INTEGER NOT NULL,
+        PRIMARY KEY (follow, source_post)
+    );
     CREATE TABLE IF NOT EXISTS post_extra (
         post TEXT PRIMARY KEY,
         extra TEXT NOT NULL
@@ -2186,6 +2195,13 @@ fn schema() -> Schema {
                 follow VARCHAR(64) NOT NULL,
                 source_post VARCHAR(255) NOT NULL,
                 post VARCHAR(255) NOT NULL,
+                PRIMARY KEY (follow, source_post)
+            ) {MYSQL_TABLE};
+            CREATE TABLE IF NOT EXISTS followed_held (
+                follow VARCHAR(64) NOT NULL,
+                source_post VARCHAR(255) NOT NULL,
+                post MEDIUMTEXT NOT NULL,
+                held_at BIGINT NOT NULL,
                 PRIMARY KEY (follow, source_post)
             ) {MYSQL_TABLE};
             CREATE TABLE IF NOT EXISTS post_extra (
@@ -5250,6 +5266,7 @@ impl Store {
     pub fn delete_follow(&self, id: &str) -> Result<()> {
         let mut db = self.db.lock();
         db.execute("DELETE FROM followed_posts WHERE follow = ?1", params![id])?;
+        db.execute("DELETE FROM followed_held WHERE follow = ?1", params![id])?;
         db.execute("DELETE FROM follows WHERE id = ?1", params![id])?;
         Ok(())
     }
@@ -5261,6 +5278,39 @@ impl Store {
 
     pub fn set_followed_post(&self, follow: &str, source_post: &str, post: &str) -> Result<()> {
         self.db.lock().execute("INSERT INTO followed_posts (follow, source_post, post) VALUES (?1, ?2, ?3)", params![follow, source_post, post])?;
+        Ok(())
+    }
+
+    /// Holds `post` (a followed post as it came, its files checked) of `follow`
+    /// for later: as it now stands, where it waited already, in its place.
+    pub fn hold_followed(&self, follow: &str, source_post: &str, post: &Value, now: i64) -> Result<()> {
+        let mut db = self.db.lock();
+        let text = post.to_string();
+        if db.execute("UPDATE followed_held SET post = ?3 WHERE follow = ?1 AND source_post = ?2", params![follow, source_post, text])? == 0 {
+            db.execute("INSERT INTO followed_held (follow, source_post, post, held_at) VALUES (?1, ?2, ?3, ?4)", params![follow, source_post, text, now])?;
+        }
+        Ok(())
+    }
+
+    /// Whether `source_post` of `follow` is held.
+    pub fn is_followed_held(&self, follow: &str, source_post: &str) -> Result<bool> {
+        Ok(self.db.lock().query_row("SELECT held_at FROM followed_held WHERE follow = ?1 AND source_post = ?2", params![follow, source_post], |row| row.get::<i64>(0))?.is_some())
+    }
+
+    /// How many posts of `follow` are held.
+    pub fn followed_held_count(&self, follow: &str) -> Result<i64> {
+        self.db.lock().query_value("SELECT COUNT(*) FROM followed_held WHERE follow = ?1", params![follow])
+    }
+
+    /// The posts held, oldest first, at most `limit`: `(follow, source_post, post, held_at)`.
+    pub fn held_followed(&self, limit: i64) -> Result<Vec<(String, String, Value, i64)>> {
+        let rows: Vec<(String, String, String, i64)> = self.db.lock().query("SELECT follow, source_post, post, held_at FROM followed_held ORDER BY held_at, follow, source_post LIMIT ?1", params![limit], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?;
+        Ok(rows.into_iter().map(|(follow, source, post, at)| (follow, source, serde_json::from_str(&post).unwrap_or(Value::Null), at)).collect())
+    }
+
+    /// `source_post` of `follow` is no longer held: taken, or given up.
+    pub fn release_followed(&self, follow: &str, source_post: &str) -> Result<()> {
+        self.db.lock().execute("DELETE FROM followed_held WHERE follow = ?1 AND source_post = ?2", params![follow, source_post])?;
         Ok(())
     }
 
