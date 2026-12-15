@@ -329,6 +329,25 @@ impl Community {
     pub fn from_server(&self, sender: &str, message: &Value, now: i64) -> anyhow::Result<Option<Outcome>> {
         let message_type = message["type"].as_str().unwrap_or_default();
         let body = &message["body"];
+        // Moving: read, and nothing changed (Community::handle), follows too. A
+        // `subscribe` is refused as any change is, its code left unused; a
+        // `subscribed` keeps nothing, and the source is told to drop its side, so
+        // that neither holds half a follow the other never kept. Whoever asked
+        // here asks again once it has moved (or is told after a week).
+        if self.moving()? {
+            match message_type {
+                SUBSCRIBE => return Ok(Some(Outcome::reply(self.moving_refusal(message)?))),
+                SUBSCRIBED => {
+                    let ours = message["thid"].as_str().map(|id| self.store.follow(id)).transpose()?.flatten().is_some_and(|f| f.pending && f.source == sender);
+                    let remote = body["follow"].as_str().filter(|id| !id.is_empty() && id.len() <= 64);
+                    return Ok(Some(match (ours, remote) {
+                        (true, Some(remote)) => Outcome::reply(json!({ "type": UNSUBSCRIBE, "id": uuid::Uuid::new_v4().to_string(), "body": { "follow": remote } })),
+                        _ => Outcome::default(),
+                    }));
+                }
+                _ => {}
+            }
+        }
         match message_type {
             SUBSCRIBE => {
                 let code = body["code"].as_str().unwrap_or_default();
