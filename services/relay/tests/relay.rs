@@ -47,12 +47,17 @@ async fn start_endpoint() -> String {
 
 /// The relay, allowed to reach this machine (where the stand-in is), and its DID.
 async fn start_relay(carries: Carries) -> String {
+    start_relay_with(RelayConfig { carries, ..Default::default() }).await
+}
+
+/// The same, with `config`'s carries and rates.
+async fn start_relay_with(config: RelayConfig) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let ws = format!("ws://{}/", listener.local_addr().unwrap());
     // A did:peer whose one endpoint is the socket, so a client finds it there.
     let agent = Agent::with_endpoint(Identity::generate().unwrap(), &ws).unwrap().with_features(Features::standard().with_protocol(PIURI, &["relay"]));
     let did = agent.did();
-    let config = RelayConfig { carries, open: true, allow: vec!["127.0.0.1".into()], max_bytes: 1024 * 1024, ..Default::default() };
+    let config = RelayConfig { open: true, allow: vec!["127.0.0.1".into()], max_bytes: 1024 * 1024, ..config };
     let state = Arc::new(AppState { agent, relay: Relay::new(config, Store::scratch().unwrap()).unwrap(), did_document: None });
     let app = server::router(state);
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -163,3 +168,34 @@ async fn a_relay_that_carries_sends_hands_back_answers_and_opens_nothing() {
     }
 }
 
+
+/// A voice channel's media through the relay sends dozens of frames a second;
+/// counted against the sends, its socket was closed within the minute
+/// (2026-12-12). Frames on a socket open count against nothing. (The budgets
+/// themselves, which a minute's turn would make flaky here, are relay.rs's tests.)
+#[tokio::test]
+async fn frames_on_an_open_socket_are_not_counted_against_the_sends_or_the_sockets() {
+    let endpoint = start_endpoint().await;
+    let relay = start_relay_with(RelayConfig { carries: Carries::All, per_minute: 3, sockets_per_minute: 2, ..Default::default() }).await;
+    let alice = client();
+    let mut socket = alice.connect_websocket(&relay).await.unwrap();
+    socket.request(&message("request", json!({}))).await.unwrap();
+
+    // The sends spent first, as an account's start-up spends them.
+    for _ in 0..3 {
+        let mut send = message("send", json!({ "endpoint": format!("http://{endpoint}/"), "content_type": "text/plain" }));
+        send["attachments"] = json!([{ "id": "message", "data": { "base64": STANDARD.encode("hi") } }]);
+        socket.request(&send).await.unwrap();
+    }
+    // A socket still opens, and carries far more frames than either budget.
+    let open = message("open", json!({ "endpoint": format!("ws://{endpoint}/ws") }));
+    socket.request(&open).await.unwrap();
+    for n in 0..200 {
+        let mut frame = json!({ "id": uuid::Uuid::new_v4().to_string(), "type": format!("{PIURI}/frame"), "thid": open["id"], "body": { "text": true } });
+        frame["attachments"] = json!([{ "id": "frame", "data": { "base64": STANDARD.encode(format!("f{n}")) } }]);
+        socket.send(&frame).await.unwrap();
+        let back = socket.next_message().await.unwrap().unwrap();
+        assert_eq!(back.message_type(), format!("{PIURI}/frame"), "frame {n}: {}", back.message);
+        assert_eq!(attachment_text(&back.message), format!("echo:f{n}"));
+    }
+}

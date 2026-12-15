@@ -220,6 +220,7 @@ async fn connection(state: Arc<AppState>, socket: WebSocket, client: Option<std:
 /// Opens what `open` asks for, and carries what comes back on it to the client
 /// as `frame`s, ending with a `close`.
 async fn open(state: &Arc<AppState>, received: &Received, sender: &str, tunnels: &mut HashMap<String, Tunnel>, out: mpsc::Sender<Vec<u8>>) -> Result<Value, Refusal> {
+    // The grant only; the socket is counted once, as it is opened (Relay::open).
     state.relay.granted(sender)?;
     tunnels.retain(|_, tunnel| !tunnel.reading.is_finished());
     if tunnels.len() >= MAX_TUNNELS {
@@ -280,7 +281,14 @@ async fn frame_out(state: &AppState, received: &Received, sender: &str, tunnels:
     let thid = received.message["thid"].as_str().unwrap_or_default().to_string();
     let gone = || Some(received.reply(CLOSE, json!({})));
     let Some(tunnel) = tunnels.get(&thid) else { return gone() };
+    // Only whether the client is still granted: a frame isn't counted against
+    // its sends or sockets a minute. Told `close`, it is closed here too, so the
+    // far end isn't left holding a connection nobody writes to.
     if state.relay.granted(sender).is_err() {
+        if let Some(tunnel) = tunnels.remove(&thid) {
+            tunnel.reading.abort();
+            let _ = tunnel.upstream.lock().await.close().await;
+        }
         return gone();
     }
     let bytes = attached(&received.message)?;

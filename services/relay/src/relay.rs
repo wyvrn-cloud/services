@@ -100,8 +100,10 @@ pub struct Relay {
     /// For WebSockets: the same, without the whole-request timeout, which would cap
     /// how long a socket may stay open.
     sockets: reqwest::Client,
-    /// What each client did this minute: so many sends and sockets a minute (WYV-23).
-    used: std::sync::Mutex<std::collections::HashMap<String, (i64, u32)>>,
+    /// What each client sent this minute, and the sockets it opened: each its own
+    /// budget (WYV-23). Frames on a socket it holds open count against neither.
+    sends: Budget,
+    sockets_opened: Budget,
     /// Whose X-Forwarded-For is believed.
     pub proxies: wyvrn_service::client_address::Proxies,
     /// The sockets open, by client address and in all (security review WYV-80).
@@ -111,6 +113,36 @@ pub struct Relay {
 /// Sockets one client address keeps open at once, and all clients together.
 pub const SOCKETS_PER_ADDRESS: usize = 16;
 pub const SOCKETS_IN_ALL: usize = 2_000;
+
+/// So many of something a minute, for each client (WYV-23).
+#[derive(Default)]
+struct Budget {
+    used: std::sync::Mutex<std::collections::HashMap<String, (i64, u32)>>,
+}
+
+impl Budget {
+    /// Counts one for `did` this minute, refused past `per_minute`.
+    fn spend(&self, did: &str, per_minute: u32) -> Result<(), Refusal> {
+        let minute = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64 / 60);
+        self.spend_at(did, per_minute, minute)
+    }
+
+    fn spend_at(&self, did: &str, per_minute: u32, minute: i64) -> Result<(), Refusal> {
+        let mut used = self.used.lock().unwrap_or_else(|p| p.into_inner());
+        if used.len() > 10_000 {
+            used.retain(|_, (at, _)| *at == minute);
+        }
+        let entry = used.entry(did.to_string()).or_insert((minute, 0));
+        if entry.0 != minute {
+            *entry = (minute, 0);
+        }
+        entry.1 += 1;
+        if entry.1 > per_minute.max(1) {
+            return Err(Refusal::new("e.p.req.rate-limited", "more than this relay carries a minute: wait a moment"));
+        }
+        Ok(())
+    }
+}
 
 /// What a `send` came to: the `sent` body, and the answer's bytes to attach.
 pub struct Posted {
@@ -159,7 +191,7 @@ impl Relay {
         } else {
             wyvrn_service::client_address::Proxies::parse(&config.trusted_proxies)?
         };
-        Ok(Self { config, store, guard, http, sockets, used: std::sync::Mutex::default(), proxies, open_sockets: std::sync::Mutex::default() })
+        Ok(Self { config, store, guard, http, sockets, sends: Budget::default(), sockets_opened: Budget::default(), proxies, open_sockets: std::sync::Mutex::default() })
     }
 
     /// Counts a socket from `client` in, if there is room for it (WYV-80); give it
@@ -196,30 +228,29 @@ impl Relay {
         self.config.open || self.config.clients.iter().any(|client| client == did)
     }
 
+    /// Whether `did` holds a grant. Nothing is counted: what a frame on a
+    /// socket already open asks (a voice channel's media sends dozens a second, and
+    /// counting them against the sends ended its socket within the minute,
+    /// 2026-12-12).
     pub fn granted(&self, did: &str) -> Result<(), Refusal> {
         match self.store.granted(did) {
-            Ok(true) if self.takes(did) => self.within_rate(did),
+            Ok(true) if self.takes(did) => Ok(()),
             _ => Err(Refusal::not_granted()),
         }
     }
 
-    /// At most `per_minute` (120 unless set) sends and sockets a minute from one client (WYV-23).
-    fn within_rate(&self, did: &str) -> Result<(), Refusal> {
-        let per_minute = self.config.per_minute.max(1);
-        let minute = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64 / 60);
-        let mut used = self.used.lock().unwrap_or_else(|p| p.into_inner());
-        if used.len() > 10_000 {
-            used.retain(|_, (at, _)| *at == minute);
-        }
-        let entry = used.entry(did.to_string()).or_insert((minute, 0));
-        if entry.0 != minute {
-            *entry = (minute, 0);
-        }
-        entry.1 += 1;
-        if entry.1 > per_minute {
-            return Err(Refusal::new("e.p.req.rate-limited", "more than this relay carries a minute: wait a moment"));
-        }
-        Ok(())
+    /// A grant, and a send within `per_minute` (120 unless set) a minute (WYV-23).
+    fn may_send(&self, did: &str) -> Result<(), Refusal> {
+        self.granted(did)?;
+        self.sends.spend(did, self.config.per_minute)
+    }
+
+    /// A grant, and a socket within `sockets_per_minute` (60 unless set) a minute:
+    /// a budget of their own, so an account's start-up sends don't keep its
+    /// live connections and a voice channel's media from opening.
+    fn may_open(&self, did: &str) -> Result<(), Refusal> {
+        self.granted(did)?;
+        self.sockets_opened.spend(did, self.config.sockets_per_minute)
     }
 
     pub fn request(&self, did: &str, now: i64) -> Result<Value, Refusal> {
@@ -238,7 +269,7 @@ impl Relay {
 
     /// Posts what `send` carries, for `did`.
     pub async fn send(&self, did: &str, message: &Value) -> Result<Posted, Refusal> {
-        self.granted(did)?;
+        self.may_send(did)?;
         let body = &message["body"];
         let endpoint = body["endpoint"].as_str().ok_or_else(|| Refusal::malformed("send needs an endpoint"))?;
         let content_type = body["content_type"].as_str().unwrap_or("application/didcomm-encrypted+json");
@@ -275,7 +306,7 @@ impl Relay {
 
     /// Opens the WebSocket an `open` asks for, for `did`.
     pub async fn open(&self, did: &str, message: &Value) -> Result<reqwest_websocket::WebSocket, Refusal> {
-        self.granted(did)?;
+        self.may_open(did)?;
         if self.config.carries != Carries::All {
             return Err(Refusal::not_carried("WebSockets"));
         }
@@ -367,6 +398,39 @@ mod tests {
         assert_eq!(all.disclosures(&asked), vec![json!({ "feature-type": "goal-code", "id": "app.wyvrn.relay.all" })]);
         let other = json!({ "queries": [{ "feature-type": "protocol", "match": "https://didcomm.org/*" }] });
         assert!(all.disclosures(&other).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    #[test]
+    fn sends_and_sockets_are_counted_apart_and_a_grant_alone_counts_nothing() {
+        let config = RelayConfig { open: true, per_minute: 2, sockets_per_minute: 1, ..Default::default() };
+        let relay = Relay::new(config, Store::scratch().unwrap()).unwrap();
+        relay.request("did:example:a", 1).unwrap();
+        // A socket's frames ask only whether it is granted: never refused for how many.
+        for _ in 0..1_000 {
+            relay.granted("did:example:a").unwrap();
+        }
+        assert!(relay.may_send("did:example:a").is_ok());
+        assert!(relay.may_send("did:example:a").is_ok());
+        assert_eq!(relay.may_send("did:example:a").unwrap_err().code, "e.p.req.rate-limited");
+        // The sends spent, a socket may still open, once.
+        assert!(relay.may_open("did:example:a").is_ok());
+        assert_eq!(relay.may_open("did:example:a").unwrap_err().code, "e.p.req.rate-limited");
+        // Each client its own.
+        relay.request("did:example:b", 1).unwrap();
+        assert!(relay.may_send("did:example:b").is_ok());
+    }
+
+    #[test]
+    fn a_budget_starts_again_each_minute() {
+        let budget = Budget::default();
+        assert!(budget.spend_at("a", 1, 10).is_ok());
+        assert!(budget.spend_at("a", 1, 10).is_err());
+        assert!(budget.spend_at("a", 1, 11).is_ok());
     }
 }
 
