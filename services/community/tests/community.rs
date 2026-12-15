@@ -2519,6 +2519,18 @@ async fn polls_forums_media_search_and_the_member_list() {
     let rest = member.community("search-request", json!({ "query": "blue", "before": both["body"]["next"] })).await;
     assert_eq!(rest["body"]["messages"][0]["content"], "The Blue whale is big");
     assert_eq!(member.community("search-request", json!({ "query": "a" })).await["body"]["code"], "e.p.msg.invalid-query");
+    // A member searches at most SEARCHES_A_MINUTE times a minute (a search reads posts one by one).
+    let limit = wyvrn_community::posting::SEARCHES_A_MINUTE as usize;
+    let mut refused = None;
+    for n in 0..=2 * limit {
+        let answer = owner.community("search-request", json!({ "query": "blue" })).await;
+        if answer["body"]["code"] == "e.p.req.rate-limited" {
+            refused = Some(n);
+            break;
+        }
+    }
+    assert!(refused.is_some_and(|n| n >= limit), "{refused:?}");
+    assert!(member.community("search-request", json!({ "query": "blue" })).await["body"].get("code").is_none(), "another member's searches are their own");
     let around = member.community("history-request", json!({ "channel": general, "at": now - 3600, "limit": 4 })).await;
     assert_eq!(around["body"]["more"], false, "{around}");
     assert_eq!(around["body"]["newer"], true);
