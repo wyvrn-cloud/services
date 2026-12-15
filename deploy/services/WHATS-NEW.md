@@ -6,6 +6,16 @@ The images themselves arrive with each run: `wyvrn-did-host`, `wyvrn-stickers`, 
 
 The full compose blocks are in `docker-compose.yml` beside this file in wyvrn-services. Below, each is given as it goes in a compose file of the server's own (images carried over, `image:` and no `build:`).
 
+## The outbound relay: closed unless `RELAY_OPEN=true`, and sockets have a budget of their own (new 2026-12-14, new image)
+
+`RELAY_OPEN` now defaults to `false` in this compose file and in the image's own config, as the code always did (security review HOST-6): only the DIDs in `RELAY_CLIENTS` may register. **Before running the new image, check the server's `.env`**: a relay the app's users are offered must have `RELAY_OPEN=true` there, or every client but those listed is refused (`e.p.req.not-allowed`), and voice channels' media through the relay with them.
+
+The frames on a socket a client holds open through the relay no longer count against its sends a minute: counted, they ended a voice channel's media within the minute. `RELAY_PER_MINUTE` (120) is the sends alone; the new `RELAY_SOCKETS_PER_MINUTE` (60) is how many sockets one client may open a minute. Add it to the compose block's `environment` only to change it:
+
+```yaml
+      RELAY_SOCKETS_PER_MINUTE: "${RELAY_SOCKETS_PER_MINUTE:-60}"
+```
+
 ## Trusted proxies: the name each service reads (checked 2026-12-03)
 
 Each service believes `X-Forwarded-For` only from its trusted proxies, and with none set falls back to the Docker networks' gateways (`172.16.0.1` to `172.31.0.1`). Caddy in the same compose network reaches the services from its own container address (`172.18.0.x`), not a gateway, so a service whose setting isn't read counts every client as Caddy: everyone shares one address's limits. The names read are:

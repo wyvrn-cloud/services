@@ -22,8 +22,10 @@ path = "data/relay.sqlite"
 # or "all" (that, and what a client says to its own mediator: collecting, and a
 # WebSocket for live delivery).
 carries = "all"
-# Whether anyone may register. Otherwise only the DIDs in `clients`.
-open = true
+# Whether anyone may register. Otherwise only the DIDs in `clients`. Closed
+# unless said (RELAY_OPEN=true): an open relay posts and opens sockets from this
+# machine's address for any DID that asks.
+open = false
 clients = []
 # Hosts or IP addresses it may reach although they are on a private network or
 # this machine: a mediator running beside it, say. Nothing private otherwise.

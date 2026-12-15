@@ -24,8 +24,11 @@ says it again.
 
 ## Who it takes
 
-With `RELAY_OPEN=true` (the default) anyone who asks is granted. Otherwise only
-the DIDs in `RELAY_CLIENTS`. A grant is kept until the client releases it, or:
+With `RELAY_OPEN=true` anyone who asks is granted. Otherwise (the default, in
+the code, `config/default.toml` and `deploy/services`) only the DIDs in
+`RELAY_CLIENTS`. An open relay posts and opens sockets from its machine's
+address for any DID that asks; the repository's own `docker-compose.yml`, for
+trying it on this machine, opens it. A grant is kept until the client releases it, or:
 
 ```sh
 docker compose exec relay wyvrn-relay grants
@@ -72,7 +75,8 @@ proxy must pass WebSocket upgrades on `/`.
 The frames on a socket already open count against neither budget: a voice
 channel's media sends dozens a second, and when they were counted with the sends
 the socket was closed within the minute. A client holds at most 16 sockets
-through the relay, each for at most four hours and ten minutes idle.
+through the relay, each kept at most four hours, or ten minutes with nothing
+from the far end.
 
 Without Docker: `cargo run` in this directory (it reads `config/default.toml`).
 
