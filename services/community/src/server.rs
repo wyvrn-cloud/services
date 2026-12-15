@@ -787,10 +787,16 @@ impl CommunityService {
             }
         }
         // Moving to another server: forms and files change it, and are refused as
-        // everything is but reading (Community::handle). Voice changes nothing kept.
+        // everything is but reading, in the same words (Community::handle): moved,
+        // with where it went in the report's `args`, and a member told again where
+        // it went (at most hourly). Voice changes nothing kept.
         let reads_forms = ["/discover", "/fetch-template", "/status"].iter().any(|kind| message_type.ends_with(kind));
         if ((message_type.starts_with(questions::PIURI) && !reads_forms) || crate::files::is_files(&received.message)) && state.community.moving()? {
-            return Ok(Some(community::problem(&received.message, "e.p.req.moving", "This Storm is moving to another server. It can be read, and nothing changed, until it has.")));
+            let mut outcome = community::Outcome::reply(state.community.moving_refusal(&received.message)?);
+            if let Some(notice) = state.community.retelling(&sender, &received.message, now())? {
+                outcome.notices.push((sender.clone(), notice));
+            }
+            return Ok(carry_out(state, &sender, outcome));
         }
         // A bot's admin page: passed on to the bot, and its answers back.
         if let Some(answer) = relay_page(state, &sender, &received.message).await? {

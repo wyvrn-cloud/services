@@ -257,6 +257,31 @@ async fn a_community_moves_to_another_server_with_everything_and_the_old_one_sta
     let outcome = moving_in::move_in(&config, &stores, Some(&code.text()), quick()).await.unwrap();
     moved_whole(&old, &config, &stores, outcome).await;
 
+    // A member's form or file (refused by the server, not Community::handle) is
+    // told where it went, as anything else refused is, and the member is told
+    // again in a `community` (marked as told: not again within the hour).
+    let old_did = old.state.agent.did();
+    let moved_to: serde_json::Value = serde_json::from_str(&old.state.community.store.setting(moving::MOVED_TO_SETTING).unwrap().unwrap()).unwrap();
+    let new_did = moved_to["did"].as_str().unwrap().to_string();
+    assert!(!new_did.is_empty() && new_did != old_did);
+    let member = didcomm_agent::Agent::with_endpoint(didcomm_agent::Identity::generate().unwrap(), "http://127.0.0.1:9/").unwrap();
+    let left = &old.state.community;
+    left.store.set_member(&member.did(), Role::Member, now()).unwrap();
+    left.store.set_joined(&member.did(), true).unwrap();
+    for kind in ["https://wyvrn.app/files/1.0/put", "https://didcomm.org/workflow/1.0/start"] {
+        let asked = serde_json::json!({ "type": kind, "id": unique(), "body": {} });
+        match member.request(&old_did, &asked).await {
+            Err(didcomm_agent::AgentError::Problem { code, report, .. }) => {
+                assert_eq!(code, "e.p.req.moving", "{kind}");
+                assert_eq!(report["body"]["args"], serde_json::json!([new_did, config.server.public_url]), "{kind}");
+                assert!(report["body"]["comment"].as_str().unwrap().contains("has moved"), "{kind}");
+            }
+            other => panic!("{kind} not refused: {other:?}"),
+        }
+    }
+    let post = serde_json::json!({ "id": unique(), "type": "https://wyvrn.app/community/1.0/post", "body": { "channel": "general" } });
+    assert!(left.handle(&member.did(), &post, now()).unwrap().notices.iter().all(|(did, _)| *did != member.did()), "already told by the refusal");
+
     // The code is spent: another server with it is refused, and keeps nothing.
     let other = folder("other");
     let (config, stores) = new_server(&other, None);
