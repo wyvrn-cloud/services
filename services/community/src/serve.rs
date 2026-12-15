@@ -261,8 +261,11 @@ pub async fn serve(config: Config, assistant: Option<Assistant>) -> anyhow::Resu
     // taken up once the service is serving, and kept up to date from then on.
     let address = Address::from_env("COMMUNITY")?;
     let departure = Arc::new(crate::moving::Standalone::new(config.clone(), stores.clone()));
-    let opening = Opening { profile_env: Some("COMMUNITY"), address, voice_tokens: String::new(), assistant, owner_pages: None, departure: Some(departure.clone()) };
+    // The owner's page for taking a Storm moved here back where it came from.
+    let move_back = Arc::new(crate::moving_back::MoveBack::new(departure.clone()));
+    let opening = Opening { profile_env: Some("COMMUNITY"), address, voice_tokens: String::new(), assistant, owner_pages: Some(move_back.clone()), departure: Some(departure.clone()) };
     let Opened { state, holding } = open(&config, &stores, opening).await?;
+    let _ = move_back.state.set(Arc::downgrade(&state));
     if let Some(mediator) = &config.mediator {
         wyvrn_service::mediator::register(&state.agent, mediator).await?;
     }

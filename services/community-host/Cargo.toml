@@ -44,3 +44,7 @@ tracing = { workspace = true }
 mysql = { workspace = true }
 rusqlite = { workspace = true }
 reqwest = { workspace = true }
+# The hand-over test: a DID host, and every service over HTTPS at .localhost names
+# with a development CA (tests/handover.rs).
+wyvrn-did-host = { path = "../did-host" }
+wyvrn-service = { workspace = true, features = ["test-tls"] }

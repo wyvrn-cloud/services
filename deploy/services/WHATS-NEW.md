@@ -6,6 +6,12 @@ The images themselves arrive with each run: `wyvrn-did-host`, `wyvrn-stickers`, 
 
 The full compose blocks are in `docker-compose.yml` beside this file in wyvrn-services. Below, each is given as it goes in a compose file of the server's own (images carried over, `image:` and no `build:`).
 
+## A Storm run on its own moves back from its owner's pages (new 2026-12-15, new image)
+
+The owner of a Storm that moved to a server of its own has a **Move back** page among its admin pages there, listed while that server keeps where the Storm came from. It does what `wyvrn-community move-back` does, inside the running server: the server lets go of its public address first (so it can't write an entry of its own while the address is handed over), goes read-only at once, and tells its members where the Storm went once the old server has taken it back. No restart is needed. The CLI still works as before, and is the way for a Storm that moved before where it came from was kept.
+
+A public address at a DID host that witnesses its names (id.wyvrn.app does) may have the change held back for up to a day, as the host holds back any change of where mail goes. That is kept, not worked around: until it is published, the address still names the server the Storm went back from, which answers read-only and says where it went. Both `move-back` and the page say so.
+
 ## The outbound relay: closed unless `RELAY_OPEN=true`, and sockets have a budget of their own (new 2026-12-14, new image)
 
 `RELAY_OPEN` now defaults to `false` in this compose file and in the image's own config, as the code always did (security review HOST-6): only the DIDs in `RELAY_CLIENTS` may register. **Before running the new image, check the server's `.env`**: a relay the app's users are offered must have `RELAY_OPEN=true` there, or every client but those listed is refused (`e.p.req.not-allowed`), and voice channels' media through the relay with them.

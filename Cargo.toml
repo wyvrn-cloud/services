@@ -26,6 +26,7 @@ didcomm-crypto-askar = { git = "https://github.com/wyvrn-cloud/didcomm", rev = "
 didcomm-diddoc = { git = "https://github.com/wyvrn-cloud/didcomm", rev = "812f8ee0307f4f44ad72125a87c2f499bba305ec" }
 didcomm-quickstart = { git = "https://github.com/wyvrn-cloud/didcomm", rev = "812f8ee0307f4f44ad72125a87c2f499bba305ec" }
 didcomm-resolver-peer = { git = "https://github.com/wyvrn-cloud/didcomm", rev = "812f8ee0307f4f44ad72125a87c2f499bba305ec" }
+didcomm-resolver-web = { git = "https://github.com/wyvrn-cloud/didcomm", rev = "812f8ee0307f4f44ad72125a87c2f499bba305ec" }
 didcomm-resolver-webvh = { git = "https://github.com/wyvrn-cloud/didcomm", rev = "812f8ee0307f4f44ad72125a87c2f499bba305ec" }
 
 anyhow = "1"
@@ -59,3 +60,4 @@ ed25519-dalek = "2"
 sha2 = "0.10"
 # Dates in credentials, compared. No clock: the caller says what time it is.
 chrono = { version = "0.4", default-features = false, features = ["alloc"] }
+

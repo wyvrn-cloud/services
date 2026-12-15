@@ -584,9 +584,77 @@ struct Asking {
 /// and the old server told (`returned`), which opens it again there. Run beside
 /// the server running (the old server reads its `did:web` document from it), and
 /// restart it after: it goes read-only as it starts. Run again to carry on where
-/// it stopped. `to` is the old
-/// server's DID where this server wasn't told it (a move from before it kept it).
+/// it stopped. `to` is the old server's DID where this server wasn't told it (a
+/// move from before it kept it). The owner's "Move back" page does the same inside
+/// the running server ([`move_back_running`]).
 pub async fn move_back(config: &Config, stores: &Stores, to: Option<&str>) -> anyhow::Result<String> {
+    let handed = hand_back(config, stores, to, |store, url, did| {
+        // Read-only here from now on (where it goes back to kept, for running
+        // again to carry on).
+        if store.setting(crate::moving::MOVED_TO_SETTING)?.is_none() {
+            store.set_setting(crate::moving::MOVED_TO_SETTING, &json!({ "url": url, "did": did }).to_string())?;
+            store.set_setting(crate::community::MOVING_SETTING, "1")?;
+        }
+        Ok(())
+    })
+    .await?;
+    // Every member told where it went (by the server running, or once it starts
+    // again), now that it is open there: none follows it before.
+    crate::store::Store::open(&stores.community)?.ask_to_tell_members()?;
+    Ok(format!(
+        "back at {} ({}), with its keys as they are now: read-only here from now on. Anything written here since it moved in stays here, and isn't carried back. Restart this server so it goes read-only and its members are told, and remove it once they have moved{}",
+        handed.url,
+        handed.did,
+        handed.address_note()
+    ))
+}
+
+/// [`move_back`] inside the running server (the owner's "Move back" page,
+/// moving_back.rs): its hold on its public address let go first (`stop_holding`),
+/// so it writes no entry of its own in between, and read-only at once, before the
+/// address is handed over; its members told where it went only once the old
+/// server has taken it back, so that none follows it there before it is open. No
+/// restart needed.
+pub async fn move_back_running(state: &Arc<crate::server::AppState>, config: &Config, stores: &Stores, stop_holding: impl FnOnce()) -> anyhow::Result<String> {
+    let handed = hand_back(config, stores, None, |_, _, _| {
+        stop_holding();
+        crate::server::set_moving(state, true)
+    })
+    .await?;
+    state.community.store.set_setting(crate::moving::MOVED_TO_SETTING, &json!({ "url": handed.url, "did": handed.did }).to_string())?;
+    crate::server::tell_members_community(state)?;
+    Ok(format!(
+        "Back at {} ({}), with its keys as they are now. It is read-only here from now on, and every member has been told where it went. Anything written here since it moved in stays here, and isn't carried back.{}",
+        handed.url,
+        handed.did,
+        handed.address_note()
+    ))
+}
+
+/// What a move back did.
+struct HandedBack {
+    url: String,
+    did: String,
+    /// Whether the community's public address was handed back with it.
+    address: bool,
+}
+
+impl HandedBack {
+    /// What is said of the address handed back: its DID host may hold the entry
+    /// back for a day (community-move/1.0, "Going back"; did-hosting/1.0's
+    /// witnessing), which is kept so, not worked around.
+    fn address_note(&self) -> &'static str {
+        match self.address {
+            true => ". Its public address now names the old server. A DID host that witnesses its names (as id.wyvrn.app does) may hold that change back for up to a day, as it holds back any change of where mail goes: until it is published, the address still names this server, which answers read-only and says where the Storm went, and the old server's own next change to the address waits behind it",
+            false => "",
+        }
+    }
+}
+
+/// The move back itself: asked of the old server, `freeze` (with where it goes
+/// back to) once it says yes and before anything else changes here, its address
+/// handed over and `returned` sent.
+async fn hand_back(config: &Config, stores: &Stores, to: Option<&str>, freeze: impl FnOnce(&crate::store::Store, &str, &str) -> anyhow::Result<()>) -> anyhow::Result<HandedBack> {
     let store = crate::store::Store::open(&stores.community)?;
     let moved: Option<Value> = store.setting(crate::moving::MOVED_TO_SETTING)?.and_then(|text| serde_json::from_str(&text).ok());
     let came_from = store.setting(crate::moving::MOVED_FROM_SETTING)?;
@@ -616,13 +684,8 @@ pub async fn move_back(config: &Config, stores: &Stores, to: Option<&str>) -> an
     let url = ready["url"].as_str().filter(|url| url.starts_with("https://") || url.starts_with("http://")).ok_or_else(|| anyhow::anyhow!("the old server said nowhere to go back to"))?;
     let did = ready["did"].as_str().filter(|did| did.starts_with("did:")).unwrap_or(to.as_str());
 
-    // Read-only here from now on, every member told where it went once this server
-    // starts again.
-    if moved.is_none() {
-        store.set_setting(crate::moving::MOVED_TO_SETTING, &json!({ "url": url, "did": did }).to_string())?;
-        store.set_setting(crate::community::MOVING_SETTING, "1")?;
-        store.ask_to_tell_members()?;
-    }
+    // Read-only here from now on.
+    freeze(&store, url, did)?;
 
     // Its public address, handed to the old server: written from here, by the
     // keys that may update it now; and the community's keys as they are now.
@@ -657,12 +720,13 @@ pub async fn move_back(config: &Config, stores: &Stores, to: Option<&str>) -> an
     ask("returned", returned).await?;
     // Its address's log as the old server published it, so nothing here writes
     // after it (this server's keys no longer may).
+    let address = handed.is_some();
     if let Some((address, log)) = handed {
         wyvrn_service::hosted_address::Kept::open(&stores.community, "community")?.save(&address, &log)?;
     }
     store.delete_setting(crate::moving::MOVED_FROM_SETTING)?;
     tracing::warn!(to = %did, "the community went back to the server it came from: read-only here");
-    Ok(format!("back at {url} ({did}), with its keys as they are now: read-only here from now on. Anything written here since it moved in stays here, and isn't carried back. Restart this server so it goes read-only and its members are told, and remove it once they have moved"))
+    Ok(HandedBack { url: url.to_string(), did: did.to_string(), address })
 }
 
 impl Asking {

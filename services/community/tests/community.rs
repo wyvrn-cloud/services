@@ -6830,6 +6830,60 @@ fn followed_posts_held_to_the_hosts_limits(store: Store, follow_id: &str) {
     assert!(copied("s5").is_none());
 }
 
+/// A Storm that is moving keeps no follow rows, either side: a `subscribe` is
+/// refused and its code left for later, and a `subscribed` keeps nothing, the
+/// source told to drop its side.
+#[test]
+fn a_storm_moving_keeps_no_follows_either_side() {
+    use wyvrn_community::announcements::{SUBSCRIBE, SUBSCRIBED, UNSUBSCRIBE};
+    use wyvrn_community::store::Follow;
+    let now = chrono::Utc::now().timestamp();
+
+    // The source, moving: refused, nobody's follower kept, the code still good.
+    let source = Community::new(Store::in_memory().unwrap(), Default::default(), None).unwrap();
+    source.store.set_member("did:example:fan", wyvrn_community::store::Role::Member, now).unwrap();
+    source.store.add_channel("news", "news", "", "did:example:fan", now).unwrap();
+    source.store.set_announcement("news", true).unwrap();
+    source.store.add_follow_code("code1", "news", "did:example:fan", now + 600).unwrap();
+    source.set_moving(true).unwrap();
+    let asked = json!({ "type": SUBSCRIBE, "id": "s1", "body": { "code": "code1", "name": "The Annex", "channel": { "name": "lobby" } } });
+    let refused = source.handle("did:example:annex", &asked, now).unwrap().reply.expect("refused");
+    assert_eq!(refused["body"]["code"], "e.p.req.moving", "{refused}");
+    assert!(source.store.followers().unwrap().is_empty());
+    source.set_moving(false).unwrap();
+    let taken = source.handle("did:example:annex", &asked, now).unwrap().reply.expect("answered");
+    assert_eq!(taken["type"], SUBSCRIBED, "{taken}");
+    assert_eq!(source.store.followers().unwrap().len(), 1);
+
+    // The follower, moving when the source's answer comes: nothing kept, the
+    // follow still pending, and the source told to drop its side.
+    let annex = Community::new(Store::in_memory().unwrap(), Default::default(), None).unwrap();
+    annex.store.add_channel("lobby", "lobby", "", "did:example:owner", now).unwrap();
+    let pending = Follow {
+        id: "f1".into(),
+        channel: "lobby".into(),
+        source: "did:example:workshop".into(),
+        name: String::new(),
+        channel_name: String::new(),
+        remote: None,
+        asked_by: "did:example:owner".into(),
+        asked_thid: None,
+        pending: true,
+        created_at: now,
+    };
+    annex.store.save_follow(&pending).unwrap();
+    annex.set_moving(true).unwrap();
+    let answered = json!({ "type": SUBSCRIBED, "id": "a1", "thid": "f1", "body": { "follow": "r1", "name": "The Workshop", "channel": { "name": "news" } } });
+    // From anyone but the source asked: nothing at all.
+    assert!(annex.handle("did:example:other", &answered, now).unwrap().reply.is_none());
+    let told = annex.handle("did:example:workshop", &answered, now).unwrap();
+    let dropped = told.reply.expect("the source told to drop it");
+    assert_eq!((dropped["type"].as_str(), dropped["body"]["follow"].as_str()), (Some(UNSUBSCRIBE), Some("r1")), "{dropped}");
+    let kept = annex.store.follow("f1").unwrap().unwrap();
+    assert!(kept.pending && kept.remote.is_none(), "{kept:?}");
+    assert!(!told.channels_changed);
+}
+
 #[tokio::test]
 async fn a_pages_blame_is_worked_out_once_for_each_change_and_a_few_at_once() {
     // security review 2026-12 (re-review), STORM-R8.

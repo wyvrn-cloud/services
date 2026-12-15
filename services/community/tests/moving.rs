@@ -257,6 +257,31 @@ async fn a_community_moves_to_another_server_with_everything_and_the_old_one_sta
     let outcome = moving_in::move_in(&config, &stores, Some(&code.text()), quick()).await.unwrap();
     moved_whole(&old, &config, &stores, outcome).await;
 
+    // A member's form or file (refused by the server, not Community::handle) is
+    // told where it went, as anything else refused is, and the member is told
+    // again in a `community` (marked as told: not again within the hour).
+    let old_did = old.state.agent.did();
+    let moved_to: serde_json::Value = serde_json::from_str(&old.state.community.store.setting(moving::MOVED_TO_SETTING).unwrap().unwrap()).unwrap();
+    let new_did = moved_to["did"].as_str().unwrap().to_string();
+    assert!(!new_did.is_empty() && new_did != old_did);
+    let member = didcomm_agent::Agent::with_endpoint(didcomm_agent::Identity::generate().unwrap(), "http://127.0.0.1:9/").unwrap();
+    let left = &old.state.community;
+    left.store.set_member(&member.did(), Role::Member, now()).unwrap();
+    left.store.set_joined(&member.did(), true).unwrap();
+    for kind in ["https://wyvrn.app/files/1.0/put", "https://didcomm.org/workflow/1.0/start"] {
+        let asked = serde_json::json!({ "type": kind, "id": unique(), "body": {} });
+        match member.request(&old_did, &asked).await {
+            Err(didcomm_agent::AgentError::Problem { code, report, .. }) => {
+                assert_eq!(code, "e.p.req.moving", "{kind}");
+                assert_eq!(report["body"]["args"], serde_json::json!([new_did, config.server.public_url]), "{kind}");
+                assert!(report["body"]["comment"].as_str().unwrap().contains("has moved"), "{kind}");
+            }
+            other => panic!("{kind} not refused: {other:?}"),
+        }
+    }
+    let post = serde_json::json!({ "id": unique(), "type": "https://wyvrn.app/community/1.0/post", "body": { "channel": "general" } });
+    assert!(left.handle(&member.did(), &post, now()).unwrap().notices.iter().all(|(did, _)| *did != member.did()), "already told by the refusal");
+
     // The code is spent: another server with it is refused, and keeps nothing.
     let other = folder("other");
     let (config, stores) = new_server(&other, None);
@@ -333,6 +358,63 @@ async fn a_community_goes_back_only_at_the_word_of_the_server_it_moved_to() {
     assert_eq!(back.state.community.community(&ana).unwrap()["moved_to"]["did"], old_did);
     let again = moving_in::move_back(&config, &stores, None).await.unwrap_err();
     assert!(format!("{again:#}").contains("isn't kept here") || format!("{again:#}").contains("e.p.req.not-moved"), "{again:#}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_community_goes_back_from_its_owners_page_inside_the_running_server() {
+    use wyvrn_community::moving_back::{MoveBack, Progress, MOVE_BACK};
+    use wyvrn_service::admin::Pages;
+    let root = folder("old");
+    let old = old_server(&root, files_of(&root)).await;
+    let code = old.code(600);
+    let new_root = folder("new");
+    let (config, stores) = new_server(&new_root, None);
+    let outcome = moving_in::move_in(&config, &stores, Some(&code.text()), quick()).await.unwrap();
+    moved_whole(&old, &config, &stores, outcome).await;
+    let old_did = old.state.agent.did();
+
+    // The old server, moved away, offers no move back.
+    let there = MoveBack::new(Arc::new(Standalone::new(old.config.clone(), old.stores.clone())));
+    let _ = there.state.set(Arc::downgrade(&old.state));
+    assert!(there.pages().is_empty());
+
+    // The server it moved to, running, with the owner's page; its hold on its
+    // address (a stand-in) let go before anything is handed over.
+    let departure = Arc::new(Standalone::new(config.clone(), stores.clone()));
+    let page = Arc::new(MoveBack::new(departure.clone()));
+    let opening = Opening { owner_pages: Some(page.clone()), departure: Some(departure.clone()), ..Default::default() };
+    let new = serve::open(&config, &stores, opening).await.unwrap();
+    let _ = page.state.set(Arc::downgrade(&new.state));
+    let holding = tokio::spawn(std::future::pending::<()>());
+    *departure.holding.lock().unwrap() = Some(holding.abort_handle());
+    assert_eq!(page.pages().iter().map(|page| page.id).collect::<Vec<_>>(), vec![MOVE_BACK]);
+    assert!(page.view(MOVE_BACK, "did:owner", now()).unwrap().iter().any(|item| item["type"] == "button" && item["event"] == "move_back"));
+    assert!(!new.state.community.moving().unwrap());
+
+    page.act(MOVE_BACK, "move_back", &serde_json::json!({}), "did:owner", now()).unwrap();
+    let mut said = String::new();
+    for _ in 0..200 {
+        match page.progress() {
+            Progress::Done(done) => {
+                said = done;
+                break;
+            }
+            Progress::Failed(why) => panic!("failed: {why}"),
+            _ => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
+    assert!(said.contains(&old.config.server.public_url), "{said}");
+    assert!(holding.await.unwrap_err().is_cancelled(), "its hold on the address let go");
+
+    // Open again at the old server; read-only here at once (no restart), naming it.
+    assert!(!old.state.community.moving().unwrap());
+    assert!(new.state.community.moving().unwrap());
+    let ana = new.state.community.store.member("did:peer:2.ana").unwrap().unwrap();
+    assert_eq!(new.state.community.community(&ana).unwrap()["moved_to"]["did"], old_did);
+    assert_eq!(new.state.community.store.setting(moving::MOVED_FROM_SETTING).unwrap(), None);
+    // The page says how it went, and there is nowhere left to go back to.
+    assert!(page.view(MOVE_BACK, "did:owner", now()).unwrap().iter().any(|item| item["text"].as_str() == Some(said.as_str())));
+    assert!(page.start().is_err());
 }
 
 #[tokio::test(flavor = "multi_thread")]

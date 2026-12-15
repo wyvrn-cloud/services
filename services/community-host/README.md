@@ -111,3 +111,7 @@ Every Storm shares one moq-relay. Its `[auth] url` is `<public_url>voice/auth`. 
 ## Deploying
 
 `docker compose --profile communities up -d`, behind HTTPS with `COMMUNITY_HOST_DID_METHOD=web` (did:web resolves over HTTPS only; `peer` is for a host without it).
+
+## Testing as deployed
+
+`tests/handover.rs` runs a hosted community's move to its owner's server the way it is deployed: a DID host, the community host and the owner's `wyvrn-community`, each over HTTPS at its own name under `wyvrn.localhost`, each the `did:web` there. `wyvrn_service::test_tls` (feature `test-tls`) makes a development CA per test process and points `SSL_CERT_FILE` at it, so that process trusts that CA and nothing else; nothing is installed. Every name under `.localhost` is the machine itself (at `::1`). The wildcard is `*.wyvrn.localhost`, not `*.localhost`, because a wildcard needs two labels after it. A did:webvh at such a name is fetched over plain HTTP, which the same ports answer.
