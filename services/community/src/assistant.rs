@@ -80,6 +80,9 @@ impl AssistantConfig {
 /// How long the counted period of tokens is.
 pub const PERIOD_SECS: i64 = 30 * 24 * 60 * 60;
 
+/// The longest the model is waited for, answer and all.
+const ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_secs(180);
+
 pub struct Assistant {
     pub config: AssistantConfig,
     http: reqwest::Client,
@@ -94,7 +97,16 @@ pub struct Turn {
 
 impl Assistant {
     pub fn new(config: AssistantConfig) -> Self {
-        Self { config, http: reqwest::Client::new() }
+        // A model that never answers held a request open for good (security review
+        // 2026-12, STORM-17). The address is the operator's own (`api_url`), never a
+        // member's, and is followed nowhere else.
+        let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(ANSWER_WITHIN)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_default();
+        Self { config, http }
     }
 
     /// What `community` says of it (community/1.0's `assistant`).

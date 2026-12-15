@@ -75,6 +75,13 @@ fn signature(secret: &str, address: &str) -> String {
     super::keyed(secret, &format!("outside\n{address}"))[..32].to_string()
 }
 
+/// This server's signature on a preview's picture at `address`: under a label of
+/// its own, so a pack file's (`x/`) is never good for a picture (`i/`) or the
+/// other way round (security review 2026-12, STORM-17).
+fn picture_signature(secret: &str, address: &str) -> String {
+    super::keyed(secret, &format!("outside-picture\n{address}"))[..32].to_string()
+}
+
 /// Where a page shows the pack file at `address`: this server's `x/<file>`, signed.
 /// `None` for anything that isn't a pack file it would fetch.
 pub fn href(secret: &str, root: &str, address: &str) -> Option<String> {
@@ -87,7 +94,7 @@ pub fn href(secret: &str, root: &str, address: &str) -> Option<String> {
 /// Whether `key` is this server's signature on `address` for `file`.
 pub fn signed(secret: &str, file: &str, address: &str, key: &str) -> bool {
     let Some(url) = fetchable(address) else { return false };
-    url.path_segments().and_then(|mut segments| segments.next_back()) == Some(file) && signature(secret, url.as_str()) == key
+    url.path_segments().and_then(|mut segments| segments.next_back()) == Some(file) && super::sign_in::constant_eq(&signature(secret, url.as_str()), key)
 }
 
 /// What a picture's first bytes say it is: PNG, GIF or WebP, and nothing else.
@@ -225,7 +232,7 @@ pub const MAX_PREVIEW_PICTURE: usize = 5 * 1024 * 1024;
 pub fn picture_href(secret: &str, root: &str, address: &str) -> Option<String> {
     let url = url::Url::parse(address).ok().filter(|u| matches!(u.scheme(), "https" | "http"))?;
     let from: String = url::form_urlencoded::byte_serialize(url.as_str().as_bytes()).collect();
-    Some(format!("{root}i/{}?from={from}&key={}", picture_key(url.as_str()), signature(secret, url.as_str())))
+    Some(format!("{root}i/{}?from={from}&key={}", picture_key(url.as_str()), picture_signature(secret, url.as_str())))
 }
 
 /// The key a picture from elsewhere is kept under.
@@ -236,7 +243,7 @@ pub fn picture_key(address: &str) -> String {
 
 /// Whether `key` is this server's signature on the picture at `address`, kept as `name`.
 pub fn picture_signed(secret: &str, name: &str, address: &str, key: &str) -> bool {
-    url::Url::parse(address).is_ok() && picture_key(address) == name && signature(secret, address) == key
+    url::Url::parse(address).is_ok() && picture_key(address) == name && super::sign_in::constant_eq(&picture_signature(secret, address), key)
 }
 
 /// A preview's picture fetched: up to three redirects, at most

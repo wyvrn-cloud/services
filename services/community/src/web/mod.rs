@@ -191,15 +191,20 @@ pub fn public_choice(store: &Store) -> String {
 /// history): those an admin chose, and with `everyone`, every open text channel
 /// everyone may see -- each for as long as they may.
 pub fn public_channels(community: &crate::community::Community) -> anyhow::Result<std::collections::HashMap<String, i64>> {
-    let mut public = community.store.web_channels()?;
-    let channels = community.store.channels()?;
-    // (A voice channel chosen is in the same list: it is `public_voice`'s.)
-    public.retain(|id, _| !channels.iter().any(|c| c.id == *id && c.voice.is_some()));
-    if public_choice(&community.store) == "everyone" {
-        for channel in channels {
-            if !channel.closed && channel.voice.is_none() && community.everyone_sees(&channel)? {
-                public.entry(channel.id).or_insert(0);
-            }
+    let chosen = community.store.web_channels()?;
+    let everyone = public_choice(&community.store) == "everyone";
+    let mut public = std::collections::HashMap::new();
+    // Chosen or not, only an open text channel everyone may see now: one an admin
+    // chose and then hid from everyone is no longer public, so the sitemap and the
+    // pages agree on it (security review 2026-12, STORM-10). (A voice channel
+    // chosen is in the same list: it is `public_voice`'s.)
+    for channel in community.store.channels()? {
+        if channel.closed || channel.voice.is_some() {
+            continue;
+        }
+        let since = chosen.get(&channel.id).copied();
+        if (since.is_some() || everyone) && community.everyone_sees(&channel)? {
+            public.insert(channel.id, since.unwrap_or(0));
         }
     }
     Ok(public)
@@ -311,12 +316,23 @@ async fn guard(State(state): State<Arc<AppState>>, request: Request, next: Next)
             return page_error(StatusCode::TOO_MANY_REQUESTS, "Slow down", "Too many requests from here just now. Try again in a minute.");
         }
     }
-    let path = request.uri().path().to_string();
-    let open = path.contains("/oauth/") || path.ends_with("/.well-known/openid-configuration") || path.ends_with("/.well-known/oauth-authorization-server");
-    if request.method() == Method::POST && !open && !same_origin(web, request.headers()) {
+    if request.method() == Method::POST && !open_to_websites(web, request.uri().path()) && !same_origin(web, request.headers()) {
         return page_error(StatusCode::FORBIDDEN, "Not from here", "That came from another website, so it was refused.");
     }
     next.run(request).await
+}
+
+/// The identity provider's endpoints a website's server `POST`s to, from the web
+/// view's root: these alone may come from anywhere.
+const OPEN_POSTS: [&str; 4] = ["oauth/token", "oauth/userinfo", "oauth/revoke", "oauth/register"];
+
+/// Whether `path` is one of [`OPEN_POSTS`], at the root or under the web view's
+/// path: exactly, never any path with `/oauth/` in it (security review 2026-12,
+/// STORM-17), so the consent form (`oauth/authorize`) is held to the origin too.
+fn open_to_websites(web: &Web, path: &str) -> bool {
+    let prefix = web.path.trim_end_matches('/');
+    let under = (!prefix.is_empty()).then(|| path.strip_prefix(prefix)).flatten();
+    [Some(path), under].into_iter().flatten().filter_map(|p| p.strip_prefix('/')).any(|p| OPEN_POSTS.contains(&p))
 }
 
 /// Whether a `POST` came from the web view's own origin: `Origin`, or failing

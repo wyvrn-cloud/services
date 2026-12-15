@@ -684,6 +684,10 @@ async fn a_website_signs_a_member_in_with_the_community() {
     let fields = [("client_id", "wiki"), ("redirect_uri", "https://wiki.example/cb"), ("response_type", "code"), ("scope", "openid profile roles did"), ("state", "s1"), ("nonce", "n1"), ("code_challenge", challenge.as_str()), ("code_challenge_method", "S256"), ("csrf", csrf.as_str()), ("decision", "allow")];
     let forged = server.http.post(format!("{}oauth/authorize", server.url)).header(header::COOKIE, &cookie).header(header::ORIGIN, server.url.trim_end_matches('/')).form(&[("csrf", "wrong"), ("decision", "allow")]).send().await.unwrap();
     assert_eq!(forged.status(), 403);
+    // The consent form is held to the web view's origin, as every form is (STORM-17).
+    let elsewhere = server.http.post(format!("{}oauth/authorize", server.url)).header(header::COOKIE, &cookie).header(header::ORIGIN, "https://evil.example").form(&fields).send().await.unwrap();
+    assert_eq!(elsewhere.status(), 403);
+    assert!(elsewhere.text().await.unwrap().contains("Not from here"));
     let allowed = server.http.post(format!("{}oauth/authorize", server.url)).header(header::COOKIE, &cookie).header(header::ORIGIN, server.url.trim_end_matches('/')).form(&fields).send().await.unwrap();
     assert_eq!(allowed.status(), 303);
     let back = query_of(allowed.headers()[header::LOCATION].to_str().unwrap());
@@ -1065,11 +1069,41 @@ async fn a_private_threads_posts_are_never_on_the_web() {
     member.community("create-thread", json!({ "to": { "id": "root" }, "name": "hush", "private": true })).await;
     let inside = member.community("post", json!({ "channel": general, "id": "in", "content": "whispered words", "thread": "root" })).await;
     let seq = inside["body"]["seq"].as_i64().unwrap();
-    for path in [format!("ch/{general}/m/{seq}"), "m/in".to_string(), format!("ch/{general}/t/root"), "media/in/0".to_string()] {
+    // (Nor is a post inside it asked for as a thread's root: STORM-9.)
+    for path in [format!("ch/{general}/m/{seq}"), "m/in".to_string(), format!("ch/{general}/t/root"), format!("ch/{general}/t/in"), "media/in/0".to_string()] {
         assert_eq!(server.text(&path).await.0, 404, "{path}");
     }
     let (_, found) = server.text("search?q=whispered").await;
     assert!(!found.contains("whispered words"));
+}
+
+#[tokio::test]
+async fn a_thread_page_is_only_ever_a_live_roots() {
+    // Security review 2026-12, STORM-9: a post in a public thread, or a root taken
+    // back, was drawn as a thread's root when asked for by its own id.
+    let server = start(Options { public: "everyone", ..Options::default() }).await;
+    let (_admin, member) = with_channels(&server).await;
+    let general = server.channel_id("general");
+    member.community("post", json!({ "channel": general, "id": "open", "content": "open root" })).await;
+    member.community("create-thread", json!({ "to": { "id": "open" }, "name": "chat" })).await;
+    member.community("post", json!({ "channel": general, "id": "reply", "content": "a reply in it", "thread": "open" })).await;
+    assert_eq!(server.text(&format!("ch/{general}/t/open")).await.0, 200);
+    assert_eq!(server.text(&format!("ch/{general}/t/reply")).await.0, 404);
+    server.state.community.store.delete_post("open", None, false).unwrap();
+    assert_eq!(server.text(&format!("ch/{general}/t/open")).await.0, 404);
+}
+
+#[tokio::test]
+async fn a_chosen_channel_everyone_may_no_longer_see_leaves_the_sitemap() {
+    // Security review 2026-12, STORM-10.
+    let server = start(Options::default()).await;
+    let (admin, _member) = with_channels(&server).await;
+    let secret = server.channel_id("secret");
+    admin.community("update-channel", json!({ "channel": secret, "web": { "public": true } })).await;
+    assert!(server.text("sitemap.xml").await.1.contains(&secret));
+    server.state.community.store.set_override(&secret, "everyone", &[], &["view_channel".to_string()]).unwrap();
+    assert!(!server.text("sitemap.xml").await.1.contains(&secret));
+    assert_eq!(server.text(&format!("ch/{secret}/secret")).await.0, 404);
 }
 
 #[tokio::test]
